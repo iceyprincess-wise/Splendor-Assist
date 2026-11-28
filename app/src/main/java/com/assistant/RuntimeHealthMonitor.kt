@@ -39,7 +39,7 @@ object RuntimeHealthMonitor {
         val boosterAlive: Boolean,
         val degradedReasons: List<String>,
         val lastEvaluatedMs: Long,
-        val systemView: SystemView? = null
+        val systemView: DiagnosticsAuthority.SystemView? = null
     )
 
     // No68-E1-D36: snapshot() reads and writes prevFrames/framesProgressMs
