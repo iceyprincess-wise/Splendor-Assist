@@ -440,7 +440,7 @@ object GestureExecutionAuthority {
         }
         lastAccepted = result
         lastBackendUsed = backendUsed
-        result
+        return result
     }
 
     fun executionRuntimeSnapshot(): Map<String, Any> = mapOf(
