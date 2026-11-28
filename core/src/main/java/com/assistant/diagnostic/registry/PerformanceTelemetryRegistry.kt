@@ -87,6 +87,27 @@ object PerformanceTelemetryRegistry {
             t.carrier + "|" + t.transport + "|" + t.updatedMs)
     }
 
+    // ---- SYSTEM VIEW (Phase 2, DiagnosticsAuthority) ----
+    // One-line current value + bounded history, mirroring publishNet /
+    // publishActionWindow. The authority publishes one summary line per
+    // (throttled) collection; the full view lives in
+    // deathwatch/systemview.txt.
+    @Volatile private var systemView = "none"
+    @Volatile private var systemViewMs = 0L
+    @Volatile private var svfile: File? = null
+
+    @JvmStatic
+    fun publishSystemView(summary: String) {
+        val s = pipeSafe(summary)
+        systemView = s; systemViewMs = System.currentTimeMillis()
+        ensureFile()
+        try {
+            if (svfile == null) svfile = file?.parentFile?.let { File(it, "perf_systemview.txt") }
+            svfile?.writeText(s + "|" + systemViewMs)
+        } catch (_: Throwable) { }
+        appendHistory("perf_systemview_history.txt", s + "|" + systemViewMs)
+    }
+
     /** Non-blocking. Never touches the network, never waits on an adapter. */
     @JvmStatic
     fun currentNet(): NetTelemetry {

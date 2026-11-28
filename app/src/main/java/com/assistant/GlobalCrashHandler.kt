@@ -163,6 +163,12 @@ class GlobalCrashHandler(
             sb.appendLine("--- FEATURE HEALTH AUDIT ---")
             sb.appendLine(probeFeatures(ctx))
             sb.appendLine()
+            // Phase 2 (DiagnosticsAuthority): SYSTEM VIEW from the
+            // in-memory cache — a crash report never runs a live
+            // collection. probeFeatures() is untouched.
+            sb.appendLine("--- SYSTEM VIEW (SHIZUKU, last collected) ---")
+            sb.appendLine(DiagnosticsAuthority.cachedSystemView()?.formatForReport() ?: "not collected (Shizuku not bound or no staleness trigger fired)")
+            sb.appendLine()
             sb.appendLine("--- END ---")
             return sb.toString()
         }

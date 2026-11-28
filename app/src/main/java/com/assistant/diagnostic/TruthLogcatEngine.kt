@@ -111,4 +111,21 @@ object TruthLogcatEngine {
             }
         } catch (_: Throwable) {}
     }
+
+    /**
+     * Phase 2 (DiagnosticsAuthority): append one system-log line to
+     * Truth_logcat.txt, prefixed SYSLOG. Same file and same fail-open
+     * write as [writeTruth]; the caller caps the volume (max 10 lines
+     * per collection) so the 256-deep RuntimeLogger queue is never
+     * touched by the system tail.
+     */
+    fun writeSystemLine(line: String) {
+        try {
+            resolveTruthFile()?.let {
+                java.io.FileOutputStream(it, true).use { fos ->
+                    fos.write(("SYSLOG " + line + "\n").toByteArray(Charsets.UTF_8))
+                }
+            }
+        } catch (_: Throwable) {}
+    }
 }

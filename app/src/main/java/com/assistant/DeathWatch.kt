@@ -286,6 +286,17 @@ object DeathWatch {
             sb.appendLine("--- NATIVE CRASH DETAILED FORENSICS ---")
             sb.appendLine(nativeCrashDetails)
         }
+        // Phase 2 (DiagnosticsAuthority): SYSTEM VIEW from the last
+        // collection before the death, persisted to the deathwatch dir.
+        // Additive only — the verdict and all existing lines are unchanged.
+        val persistedSystemView = DiagnosticsAuthority.readPersistedSystemView()
+        sb.appendLine()
+        sb.appendLine("--- SYSTEM VIEW (last collected before death) ---")
+        if (persistedSystemView != null) {
+            sb.appendLine(persistedSystemView)
+        } else {
+            sb.appendLine("not collected — no systemview.txt (Shizuku not bound, or no staleness trigger fired before the death)")
+        }
         sb.appendLine("==================================")
 
         val text = sb.toString()

@@ -38,7 +38,8 @@ object RuntimeHealthMonitor {
         val gameplayAlive: Boolean,
         val boosterAlive: Boolean,
         val degradedReasons: List<String>,
-        val lastEvaluatedMs: Long
+        val lastEvaluatedMs: Long,
+        val systemView: SystemView? = null
     )
 
     // No68-E1-D36: snapshot() reads and writes prevFrames/framesProgressMs
@@ -162,6 +163,15 @@ object RuntimeHealthMonitor {
         if (!boosterAlive) degraded += "booster-not-ready"
         if (emergencyRejected > 0L) degraded += "emergency-rejected"
 
+        // Phase 2 (DiagnosticsAuthority): SYSTEM VIEW is cached only —
+        // snapshot() never runs dumpsys (100ms–seconds); collection is
+        // throttled and async, triggered here by staleness. The trigger
+        // call only spawns a thread; the cached read is a volatile read.
+        val sysView = DiagnosticsAuthority.cachedSystemView()
+        if (degraded.isNotEmpty()) {
+            DiagnosticsAuthority.requestCollection("snapshot:" + degraded.joinToString(","))
+        }
+
         return HealthState(
             accessibilityAlive = accessibilityAlive,
             overlayAlive = overlayAlive,
@@ -172,7 +182,8 @@ object RuntimeHealthMonitor {
             gameplayAlive = gameplayAlive,
             boosterAlive = boosterAlive,
             degradedReasons = degraded,
-            lastEvaluatedMs = lastEvaluatedMs
+            lastEvaluatedMs = lastEvaluatedMs,
+            systemView = sysView
         )
     }
 
@@ -189,6 +200,7 @@ object RuntimeHealthMonitor {
             "boosterAlive" to state.boosterAlive,
             "degradedReasons" to state.degradedReasons.joinToString(","),
             "lastEvaluatedMs" to state.lastEvaluatedMs,
+            "systemView" to (state.systemView?.summary() ?: "none"),
             "evaluations" to evaluations.get()
         )
     }
