@@ -5,6 +5,7 @@ import com.assistant.diagnostic.RuntimeLogger
 import com.assistant.execution.ExecutionSource
 import com.assistant.execution.ExecutionRequest
 import com.assistant.execution.HybridExecutionTerminal
+import com.assistant.overlay.interceptor.PerSourceTouchPolicy
 import com.assistant.runtime.ActionClass
 import android.accessibilityservice.AccessibilityService
 import kotlin.math.atan2
@@ -158,7 +159,11 @@ class ActiveGestureController(
         // while Ed is holding a control (autopilot dribble/skill is
         // defined as while holding dash+pressure). Deliberately NOT the
         // bypass: bypass ON must not re-open autonomous movement.
-        if (!UserTouchState.isUserTouchAuthorizing()) {
+        // Phase 1 piece 3: backend-aware authorization — the shell
+        // backend's own authorization satisfies the touch requirement
+        // when the live signal is starved. The legacy vector is
+        // SMART_ASSIST-sourced (see the ExecutionRequest below).
+        if (!PerSourceTouchPolicy.isAuthorizationSatisfied(ExecutionSource.SMART_ASSIST)) {
             ActiveGestureControllerDiagnostics.blocked(
                 "no user touch before controller execution"
             )

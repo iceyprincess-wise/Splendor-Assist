@@ -8,6 +8,7 @@ import com.assistant.execution.ContributionRegistry
 import com.assistant.execution.ExecutionRequest
 import com.assistant.execution.ExecutionSource
 import com.assistant.execution.HybridExecutionTerminal
+import com.assistant.overlay.interceptor.PerSourceTouchPolicy
 import com.assistant.runtime.ActionClass
 import com.assistant.runtime.EngineContribution
 import com.assistant.runtime.GameplayEngineRegistry
@@ -229,7 +230,13 @@ object RuntimeDecisionLoop {
         // the touch flag sticks true without a fresh START, so a hold
         // extends briefly after release instead of cutting dead. Checked
         // BEFORE recordDispatch so a held request leaves no pending entry.
-        if (HybridExecutionTerminal.isMovementHold(terminalRequest) && !UserTouchState.isUserTouchAuthorizing()) {
+        // Phase 1 piece 3: the touch check is now
+        // PerSourceTouchPolicy.isAuthorizationSatisfied(terminalRequest.source)
+        // — the shell backend's own authorization (executor READY +
+        // service bound) satisfies the touch requirement when the live
+        // signal is starved. NOT the bypass: the bypass switch still
+        // plays no role here.
+        if (HybridExecutionTerminal.isMovementHold(terminalRequest) && !PerSourceTouchPolicy.isAuthorizationSatisfied(terminalRequest.source)) {
             moveHeldNoTouch.incrementAndGet()
             lastAction = "idle-no-touch-move"
             return false
@@ -494,7 +501,11 @@ object RuntimeDecisionLoop {
     // DIRECT_DISPATCH line is its record — a MOVE to the aim direction
     // immediately before each SHOT dispatch is the falsifier.
     private fun routeShotAimSteer(best: EngineContribution, shotRequest: ExecutionRequest, frame: RuntimeFrame) {
-        if (!UserTouchState.isUserTouchAuthorizing()) return
+        // Phase 1 piece 3: backend-aware authorization — the shell
+        // backend's own authorization satisfies the touch requirement
+        // when the live signal is starved. The pre-steer MOVE is
+        // SMART_ASSIST-sourced (see the ExecutionRequest below).
+        if (!PerSourceTouchPolicy.isAuthorizationSatisfied(ExecutionSource.SMART_ASSIST)) return
         if (frame.userIntentMask and UserIntentVision.slotBit(0) != 0) return
         val originX = best.aimOriginX ?: frame.ballX
         val originY = best.aimOriginY ?: frame.ballY

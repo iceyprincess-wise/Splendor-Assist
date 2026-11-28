@@ -1,5 +1,7 @@
 package com.assistant.overlay.interceptor
 
+import com.assistant.ShizukuShellExecutor
+import com.assistant.UserTouchState
 import com.assistant.execution.ExecutionSource
 
 /**
@@ -63,4 +65,62 @@ object PerSourceTouchPolicy {
             ExecutionSource.SMART_ASSIST, ExecutionSource.STUTTER -> true
         }
     }
+
+    /**
+     * Backend-aware authorization (Phase 1 piece 3): whether an action
+     * from [source] may proceed without a live authorizing touch.
+     *
+     * Three legs, in order. The first two are the behaviour as it
+     * stood; the third is the piece-3 addition:
+     * 1. The policy exempts the source ([requiresTouch] false) —
+     *    GOALKEEPER / INTERCEPTION with the ModMenu bypass switch ON.
+     * 2. The user is authorizing a touch right now
+     *    ([UserTouchState.isUserTouchAuthorizing]) — the 500 ms
+     *    post-lift retention and 5 s stuck-true cap apply.
+     * 3. The shell backend is available ([isShellBackendAvailable]).
+     *    The touch signal is starved at the event level (A11Y_FLOW
+     *    all -1 in batch 9) even with the mask re-asserted, so a
+     *    missing touch proves nothing about whether the user is
+     *    holding a control. The shell path carries its own
+     *    authorization instead: the user deliberately set Shizuku up
+     *    (installed, server running, permission granted), the service
+     *    is bound, and the app's own gates (package deny, game
+     *    foreground, UiExecutionGate) still run in front of BOTH
+     *    backends in GestureExecutionAuthority.execute().
+     *
+     * When the shell backend is NOT available this reduces exactly to
+     * the old condition: requiresTouch(source) &&
+     * !isUserTouchAuthorizing(). Behaviour with the Accessibility
+     * backend is unchanged.
+     *
+     * HONEST LIMIT: shell availability is a setup-time authorization,
+     * not a live "user is touching" signal. It cannot distinguish a
+     * user holding the stick from a user who has let go. The
+     * mitigations that remain are the app's own gates above, the
+     * upstream never-fight gates (UserIntentVision slot holds — the
+     * assist never steers against the user's own drag), and backend 1
+     * still being attempted first in execute(). Ghost movement on
+     * the shell path is an on-device proof item for Ed's test of the
+     * shipped build, not something this piece can prove in the sandbox.
+     */
+    fun isAuthorizationSatisfied(source: ExecutionSource): Boolean {
+        if (!requiresTouch(source)) return true
+        if (UserTouchState.isUserTouchAuthorizing()) return true
+        return isShellBackendAvailable()
+    }
+
+    /**
+     * Shell-backend availability (Phase 1): the shell UserService is
+     * bound. [ShizukuShellExecutor.bindShellService] refuses unless
+     * the connection state is READY, and the binder-death /
+     * disconnect listeners clear the bound flag — so the volatile
+     * flag IS the synchronous "executor READY + shell service bound"
+     * signal: no Context needed at the gate, and no binder IPC on
+     * the hot path (a live pingBinder per gate check would be an IPC
+     * per frame). Fail-closed: unbound reads false. The actual
+     * injection still goes through the executor's own bound check
+     * in runCommand, so a stale-true flag can only authorize an
+     * attempt, never an injection.
+     */
+    fun isShellBackendAvailable(): Boolean = ShizukuShellExecutor.isShellServiceBound()
 }

@@ -1,5 +1,7 @@
 package com.assistant
 
+import com.assistant.execution.ExecutionSource
+import com.assistant.overlay.interceptor.PerSourceTouchPolicy
 import com.assistant.runtime.*
 
 import java.util.Locale
@@ -680,7 +682,11 @@ object MagneticFeetContributor : GameplayContributor {
             return null
         }
         // (iv) STICK WINDOW — same conditions the RDL gates check.
-        if (!UserTouchState.isUserTouchAuthorizing()) {
+        // Phase 1 piece 3: backend-aware authorization — the shell
+        // backend's own authorization satisfies the touch requirement
+        // when the live signal is starved. The chase MOVE is
+        // SMART_ASSIST-sourced at the RDL output stage.
+        if (!PerSourceTouchPolicy.isAuthorizationSatisfied(ExecutionSource.SMART_ASSIST)) {
             prevChaseActive = false
             return null
         }

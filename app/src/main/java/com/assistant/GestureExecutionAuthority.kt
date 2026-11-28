@@ -276,8 +276,13 @@ object GestureExecutionAuthority {
         // and undeclared sources always require touch. Touch signal is
         // isUserTouchAuthorizing() (Split-boolean piece, Phase 0 #2) — the
         // 500 ms post-lift retention and 5 s stuck-true cap apply.
+        // Phase 1 piece 3: the gate now consults
+        // isAuthorizationSatisfied() — the shell backend's own
+        // authorization (executor READY + service bound) satisfies the
+        // touch requirement when the live signal is starved. With the
+        // shell backend unavailable this is exactly the old condition.
         val effectiveSource = source ?: ExecutionSource.SMART_ASSIST
-        if (PerSourceTouchPolicy.requiresTouch(effectiveSource) && !UserTouchState.isUserTouchAuthorizing()) {
+        if (!PerSourceTouchPolicy.isAuthorizationSatisfied(effectiveSource)) {
             RuntimeLogger.log(
                 "Gesture blocked: no active user touch "
                     + "(source=$effectiveSource, "

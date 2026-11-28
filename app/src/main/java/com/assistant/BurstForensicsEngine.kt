@@ -1,5 +1,8 @@
 package com.assistant
 
+import com.assistant.execution.ExecutionSource
+import com.assistant.overlay.interceptor.PerSourceTouchPolicy
+
 
 
 
@@ -238,7 +241,11 @@ object BurstForensicsEngine {
         // hold. If the user is not touching a control, extending that
         // hold is the app moving the phone on its own. Skip it; the
         // short authorization window covers a brief lift.
-        if (!UserTouchState.isUserTouchAuthorizing()) {
+        // Phase 1 piece 3: backend-aware authorization — the shell
+        // backend's own authorization satisfies the touch requirement
+        // when the live signal is starved. The re-assert is
+        // STUTTER-sourced (see the ExecutionRequest below).
+        if (!PerSourceTouchPolicy.isAuthorizationSatisfied(ExecutionSource.STUTTER)) {
             reassertNoTouch++
             RuntimeLogger.log("STUTTER re-assert skipped: no user touch (noTouch=$reassertNoTouch)", "STUTTER")
             return
