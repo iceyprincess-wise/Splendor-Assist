@@ -23,6 +23,12 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <!-- Phase 1 foundation: READ_LOGS is signature|privileged — the user
+         cannot grant it and it is never requested at runtime. It is
+         declared here so the Shizuku shell executor can grant it with
+         `pm grant` (pm grant refuses permissions the app has not
+         declared). The executor grants it; the log reader reads logcat. -->
+    <uses-permission android:name="android.permission.READ_LOGS" />
 
 
     <application android:gwpAsanMode="always" tools:targetApi="r"
@@ -65,6 +71,19 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <!-- Phase 1 foundation: Shizuku provider (api 13.1.5). Required by
+             the Shizuku API to acquire the shell binder — without it the
+             Shizuku calls throw IllegalStateException. Entry is verbatim
+             from the Shizuku-API README; the INTERACT_ACROSS_USERS_FULL
+             permission protects this provider from normal apps. -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
         <!-- UI-2: the launch splash is now the LAUNCHER — it shows the
              logo page loading, then proceeds to MainActivity (and, from
