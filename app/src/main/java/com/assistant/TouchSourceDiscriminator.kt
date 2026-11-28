@@ -89,6 +89,38 @@ object TouchSourceDiscriminator {
         windows[actionId]?.let { it.endMs = endMs }
     }
 
+    // Phase 1 piece 2 — timer-based close for backends WITHOUT a
+    // completion callback (shell input). The window closes on a timer
+    // (stroke duration + guard margin) instead of on a callback. A
+    // daemon thread owns the timer; on any scheduler failure the
+    // window closes immediately (fail-closed: a stuck window would
+    // suppress genuine touches for the 5 s stale timeout).
+    private val timerExecutor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "TouchSourceDiscriminator-Timer").apply { isDaemon = true }
+    }
+
+    /**
+     * Register a dispatch window whose close is driven by a timer.
+     * Use for backend 2 (shell input), which has no completion
+     * callback. The window is live from [startMs] until
+     * startMs + [durationMs] + guard margin, then closes. Backend 1
+     * keeps [registerDispatch] + callback close, unchanged.
+     */
+    fun registerDispatchWithTimer(actionId: String, startMs: Long, durationMs: Long) {
+        registerDispatch(actionId, startMs)
+        val endMs = startMs + durationMs.coerceAtLeast(0L)
+        val delayMs = (durationMs + GESTURE_END_GUARD_MS).coerceAtLeast(0L)
+        try {
+            timerExecutor.schedule(
+                { try { completeDispatch(actionId, endMs) } catch (_: Throwable) {} },
+                delayMs,
+                java.util.concurrent.TimeUnit.MILLISECONDS
+            )
+        } catch (_: Throwable) {
+            completeDispatch(actionId, endMs)
+        }
+    }
+
     /**
      * True while any registered dispatch window is live at `now` — from
      * its start until its end plus the guard margin. A window with no end

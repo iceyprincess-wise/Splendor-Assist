@@ -103,6 +103,16 @@ object GestureExecutionAuthority {
     private val rejected = AtomicLong(0L)
     private val failed = AtomicLong(0L)
     private val correlationCounter = AtomicLong(1000L)
+    // Phase 1 piece 2 — backend-2 (shell input) accounting. `failed`
+    // stays a gesture-outcome counter (a gesture that ultimately
+    // failed); a backend-1 exception that backend 2 recovers is
+    // counted in backend1Exceptions, not in `failed`.
+    private val backend1Accepted = AtomicLong(0L)
+    private val backend2Accepted = AtomicLong(0L)
+    private val backendFallbacks = AtomicLong(0L)
+    private val backend1Exceptions = AtomicLong(0L)
+    @Volatile private var lastBackendUsed: String = ShellInputBackend.BACKEND_ACCESSIBILITY
+    @Volatile private var lastFallbackReason: String = "none"
 
     @Volatile private var lastOrigin: String = "none"
     @Volatile private var lastAccepted: Boolean = false
@@ -135,7 +145,8 @@ object GestureExecutionAuthority {
             "GESTURE_CANCELLED" to telemetry.gestureCancelled,
             "GESTURE_FAILED" to telemetry.gestureFailed,
             "EFFECT_OBSERVED" to telemetry.effectObserved,
-            "EFFECT_NOT_OBSERVED" to telemetry.effectNotObserved
+            "EFFECT_NOT_OBSERVED" to telemetry.effectNotObserved,
+            "DISPATCH_EVIDENCE" to telemetry.dispatchEvidence
         )
     }
 
@@ -166,7 +177,13 @@ object GestureExecutionAuthority {
         val gestureCancelled: Boolean = false,
         val gestureFailed: Boolean = false,
         val effectObserved: Boolean = false,
-        val effectNotObserved: Boolean = false
+        val effectNotObserved: Boolean = false,
+        // Phase 1 piece 2 — what proves the dispatch happened:
+        // "ACCESSIBILITY_CALLBACK" (backend 1, OS callback) or
+        // "SHELL_EXIT_0_WEAK" (backend 2, shell exit 0 — proves the
+        // command ran, NOT that the game received it; the frame-effect
+        // compare remains the arbiter).
+        val dispatchEvidence: String = ShellInputBackend.EVIDENCE_ACCESSIBILITY_CALLBACK
     )
 
     fun createCorrelationId(): String = "ACT-${System.currentTimeMillis()}-${correlationCounter.incrementAndGet()}"
@@ -276,75 +293,154 @@ object GestureExecutionAuthority {
             return false
         }
 
-        return try {
-            // TOUCHSOURCE-DISCRIMINATOR (Phase 0 #1): capture the dispatch
-            // start so the window covers the whole live gesture.
-            val dispatchStartMs = System.currentTimeMillis()
-            val result = service.dispatchGesture(gesture, wrappedCallback, handler)
+        // Phase 1 piece 2 — ExecutionAuthority backends, least-privileged
+        // first. Backend 1 (Accessibility dispatchGesture, as today) is
+        // attempted first; backend 2 (shell input via the Shizuku
+        // executor) runs ONLY when backend 1 fails (false or exception).
+        // Backend 2 is the SLOW path by measurement (114–281ms/call on
+        // Ed's phone) and has no delivery callback — see
+        // ShellInputBackend for the limits. The gates above (package
+        // deny, game foreground, UiExecutionGate, per-source touch gate)
+        // stay in front of BOTH backends: shell input does not check
+        // the foreground package.
+        // TOUCHSOURCE-DISCRIMINATOR (Phase 0 #1): capture the dispatch
+        // start so the window covers the whole live gesture.
+        val dispatchStartMs = System.currentTimeMillis()
+        var backendUsed = ShellInputBackend.BACKEND_ACCESSIBILITY
+        var osAccepted = false
+        var gestureDone = false
+        var evidence = ShellInputBackend.EVIDENCE_ACCESSIBILITY_CALLBACK
+        var b1Threw: Exception? = null
+        try {
+            val b1Result = service.dispatchGesture(gesture, wrappedCallback, handler)
             // SPLENDOR_F31_EVIDENCE: dispatch boundary state for every attempt.
             RuntimeLogger.log(
-                "dispatchGesture result=$result actionId=$actionId "
+                "dispatchGesture result=$b1Result actionId=$actionId "
                     + "source=$effectiveSource "
                     + "isTouching=${UserTouchState.isTouching()} "
                     + "GestureExecutionAuthority.kt dispatchGesture boundary",
                 "SMART_ASSIST"
             )
-            if (result) {
+            if (b1Result) {
                 accepted.incrementAndGet()
+                backend1Accepted.incrementAndGet()
                 // Anchor outcome verification to actual dispatch boundary
                 ActionOutcomeVerifier.confirmDispatch(actionId)
                 // TOUCHSOURCE-DISCRIMINATOR (Phase 0 #1): register the
                 // dispatch window. Only on result==true — a rejected
                 // dispatch never becomes a live gesture.
                 TouchSourceDiscriminator.registerDispatch(actionId, dispatchStartMs)
-            } else {
-                rejected.incrementAndGet()
+                osAccepted = true
             }
-            
-            val telemetry = ActionTelemetry(
-                actionId = actionId,
-                engine = origin,
-                contributor = origin,
-                actionClass = "TOUCH_GESTURE",
-                intent = "DYNAMIC_STROBE_INJECTION",
-                requestCreated = lastUpdatedMs,
-                busAccepted = busAcceptedParam,
-                busConsumed = busConsumedParam,
-                backendSelected = "ACCESSIBILITY_DISPATCH",
-                backendInvoked = true,
-                osDispatchAccepted = result,
-                gestureCompleted = false,
-                gestureCancelled = false,
-                gestureFailed = !result,
-                effectObserved = false,
-                effectNotObserved = false
-            )
-            updateTelemetryMap(telemetry)
-
-            try {
-                com.assistant.events.GameplayEventHub.emit(
-                    if (result) "dispatch-accepted" else "dispatch-rejected",
-                    "origin=$origin,actionId=$actionId"
-                )
-            } catch (_: Throwable) {
-            }
-            lastAccepted = result
-            // CAPTUREFIX-3: the OS refused the gesture (or the dispatch
-            // returned false without the touch gate firing).
-            if (!result) lastRejectReason = "dispatch-false"
-            result
         } catch (e: Exception) {
-            failed.incrementAndGet()
-            lastAccepted = false
+            b1Threw = e
+            backend1Exceptions.incrementAndGet()
             // CAPTUREFIX-3: name the refusing gate for the BUS_DISPATCH
-            // reason field.
+            // reason field. (The value is overwritten with
+            // "shell-failed" below if backend 2 also fails; the
+            // backend-1 reason is in the BACKEND_FALLBACK line.)
             lastRejectReason = "exception"
             RuntimeLogger.log(
                 "Gesture execution failed origin=$origin, actionId=$actionId: ${e.message}",
                 "SMART_ASSIST"
             )
-            false
         }
+
+        var result = osAccepted
+        if (!osAccepted) {
+            // Backend 1 failed — fall back to backend 2. The fallback
+            // announces itself: this log line plus the snapshot
+            // counters (backendFallbacks / lastBackendUsed /
+            // lastFallbackReason), read by the control-room activities.
+            backendFallbacks.incrementAndGet()
+            val shell = ShellInputBackend.dispatch(service, gesture)
+            val fallbackReason = if (b1Threw != null) "exception" else "dispatch-false"
+            lastFallbackReason = fallbackReason
+            RuntimeLogger.log(
+                "BACKEND_FALLBACK backend=SHELL_INPUT actionId=$actionId "
+                    + "reason=$fallbackReason "
+                    + "shellOk=${shell.ok} shellExit=${shell.exitCode} shellReason=${shell.reason} "
+                    + "shellMs=${shell.durationMs}",
+                "SMART_ASSIST"
+            )
+            if (shell.ok) {
+                accepted.incrementAndGet()
+                backend2Accepted.incrementAndGet()
+                backendUsed = ShellInputBackend.BACKEND_NAME
+                evidence = ShellInputBackend.EVIDENCE_SHELL_EXIT_0_WEAK
+                osAccepted = true
+                gestureDone = true
+                result = true
+                // confirmDispatch decision (option A — recorded in
+                // DIFF_SUMMARY): exit-0 counts as "dispatched" so the
+                // frame-effect compare still judges the outcome. The
+                // evidence kind above is the "say so": a shell exit
+                // code is weaker than a callback, and the verdict
+                // comes from the frame effect, not from this claim.
+                ActionOutcomeVerifier.confirmDispatch(actionId)
+                // Timer-based close: shell input has no completion
+                // callback, so the dispatch window closes on a timer
+                // (stroke duration + guard margin). The wrapped
+                // callback fired below ALSO closes the window; the
+                // second close of the same window is harmless.
+                TouchSourceDiscriminator.registerDispatchWithTimer(
+                    actionId, dispatchStartMs, ShellInputBackend.gestureDurationMs(gesture)
+                )
+                // Release the SAAE dispatch latch via the existing
+                // callback path: the shell command returning IS the
+                // gesture completing (`input` injects synchronously).
+                // Firing it here releases the latch at shell-return
+                // time (~172ms mean), inside the 250ms latch budget;
+                // the bus loop's stuck-grace force-release stays as
+                // the backstop for a lost callback. The latch itself
+                // is backend-agnostic, so no SAAE change was needed.
+                try {
+                    wrappedCallback.onCompleted(gesture)
+                } catch (_: Throwable) {
+                }
+            } else {
+                if (b1Threw != null) {
+                    failed.incrementAndGet()
+                } else {
+                    rejected.incrementAndGet()
+                }
+                // Terminal reason: both backends failed. The backend-1
+                // reason is in the BACKEND_FALLBACK line above.
+                lastRejectReason = "shell-failed"
+            }
+        }
+
+        val telemetry = ActionTelemetry(
+            actionId = actionId,
+            engine = origin,
+            contributor = origin,
+            actionClass = "TOUCH_GESTURE",
+            intent = "DYNAMIC_STROBE_INJECTION",
+            requestCreated = lastUpdatedMs,
+            busAccepted = busAcceptedParam,
+            busConsumed = busConsumedParam,
+            backendSelected = backendUsed,
+            backendInvoked = true,
+            osDispatchAccepted = osAccepted,
+            gestureCompleted = gestureDone,
+            gestureCancelled = false,
+            gestureFailed = !result,
+            effectObserved = false,
+            effectNotObserved = false,
+            dispatchEvidence = evidence
+        )
+        updateTelemetryMap(telemetry)
+
+        try {
+            com.assistant.events.GameplayEventHub.emit(
+                if (result) "dispatch-accepted" else "dispatch-rejected",
+                "origin=$origin,actionId=$actionId"
+            )
+        } catch (_: Throwable) {
+        }
+        lastAccepted = result
+        lastBackendUsed = backendUsed
+        result
     }
 
     fun executionRuntimeSnapshot(): Map<String, Any> = mapOf(
@@ -352,6 +448,12 @@ object GestureExecutionAuthority {
         "accepted" to accepted.get(),
         "rejected" to rejected.get(),
         "failed" to failed.get(),
+        "backend1Accepted" to backend1Accepted.get(),
+        "backend2Accepted" to backend2Accepted.get(),
+        "backendFallbacks" to backendFallbacks.get(),
+        "backend1Exceptions" to backend1Exceptions.get(),
+        "lastBackendUsed" to lastBackendUsed,
+        "lastFallbackReason" to lastFallbackReason,
         "lastOrigin" to lastOrigin,
         "lastAccepted" to lastAccepted,
         "lastUpdatedMs" to lastUpdatedMs,
@@ -363,6 +465,12 @@ object GestureExecutionAuthority {
         accepted.set(0L)
         rejected.set(0L)
         failed.set(0L)
+        backend1Accepted.set(0L)
+        backend2Accepted.set(0L)
+        backendFallbacks.set(0L)
+        backend1Exceptions.set(0L)
+        lastBackendUsed = ShellInputBackend.BACKEND_ACCESSIBILITY
+        lastFallbackReason = "none"
         currentActionTelemetry = null
         lastActionTelemetry = null
         lastOrigin = "none"
