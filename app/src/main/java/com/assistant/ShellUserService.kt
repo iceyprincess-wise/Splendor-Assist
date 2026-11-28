@@ -1,5 +1,7 @@
 package com.assistant
 
+import java.io.ByteArrayOutputStream
+
 /**
  * Phase 1 foundation: the Shizuku UserService that runs shell commands.
  *
