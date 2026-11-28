@@ -109,6 +109,8 @@ object GestureExecutionAuthority {
     // counted in backend1Exceptions, not in `failed`.
     private val backend1Accepted = AtomicLong(0L)
     private val backend2Accepted = AtomicLong(0L)
+    // Phase 1 piece 4 — backend-3 (binder injection) accounting.
+    private val backend3Accepted = AtomicLong(0L)
     private val backendFallbacks = AtomicLong(0L)
     private val backend1Exceptions = AtomicLong(0L)
     @Volatile private var lastBackendUsed: String = ShellInputBackend.BACKEND_ACCESSIBILITY
@@ -300,13 +302,14 @@ object GestureExecutionAuthority {
 
         // Phase 1 piece 2 — ExecutionAuthority backends, least-privileged
         // first. Backend 1 (Accessibility dispatchGesture, as today) is
-        // attempted first; backend 2 (shell input via the Shizuku
-        // executor) runs ONLY when backend 1 fails (false or exception).
-        // Backend 2 is the SLOW path by measurement (114–281ms/call on
-        // Ed's phone) and has no delivery callback — see
-        // ShellInputBackend for the limits. The gates above (package
+        // attempted first; backend 3 (binder injection,
+        // ShellBinderBackend) runs when backend 1 fails; backend 2
+        // (shell input via the Shizuku executor) runs ONLY when backends
+        // 1 and 3 both fail. Backend 2 is the SLOW path by measurement
+        // (114–281ms/call on Ed's phone) and has no delivery callback —
+        // see ShellInputBackend for the limits. The gates above (package
         // deny, game foreground, UiExecutionGate, per-source touch gate)
-        // stay in front of BOTH backends: shell input does not check
+        // stay in front of ALL backends: shell input does not check
         // the foreground package.
         // TOUCHSOURCE-DISCRIMINATOR (Phase 0 #1): capture the dispatch
         // start so the window covers the whole live gesture.
@@ -353,11 +356,62 @@ object GestureExecutionAuthority {
 
         var result = osAccepted
         if (!osAccepted) {
-            // Backend 1 failed — fall back to backend 2. The fallback
-            // announces itself: this log line plus the snapshot
-            // counters (backendFallbacks / lastBackendUsed /
-            // lastFallbackReason), read by the control-room activities.
+            // Phase 1 piece 4 — backend 3 (binder injection) is tried
+            // BEFORE backend 2: it is the fast path (no fork per gesture;
+            // binder round-trips only), while backend 2 (shell `input`)
+            // measured 114–281ms/call and stays the last resort. The
+            // fallback announces itself (this log line plus the snapshot
+            // counters), read by the control-room activities.
             backendFallbacks.incrementAndGet()
+            val fallbackReason = if (b1Threw != null) "exception" else "dispatch-false"
+            lastFallbackReason = fallbackReason
+            val binder = ShellBinderBackend.dispatch(service, gesture)
+            RuntimeLogger.log(
+                "BACKEND_FALLBACK backend=SHELL_BINDER actionId=$actionId "
+                    + "reason=$fallbackReason "
+                    + "binderOk=${binder.ok} binderExit=${binder.exitCode} binderReason=${binder.reason} "
+                    + "binderMs=${binder.durationMs}",
+                "SMART_ASSIST"
+            )
+            if (binder.ok) {
+                accepted.incrementAndGet()
+                backend3Accepted.incrementAndGet()
+                backendUsed = ShellBinderBackend.BACKEND_NAME
+                evidence = ShellBinderBackend.EVIDENCE_SHELL_BINDER_RESULT
+                osAccepted = true
+                gestureDone = true
+                result = true
+                // confirmDispatch decision (piece 4): the binder boolean is
+                // a real delivery signal — the inputflinger accepted the
+                // event for dispatch to the focused window — so it anchors
+                // confirmDispatch like dispatchGesture's result==true.
+                // Stronger than shell exit-0 (SHELL_EXIT_0_WEAK), weaker
+                // than the accessibility callback (no OS gesture
+                // lifecycle); the frame-effect compare remains the arbiter.
+                ActionOutcomeVerifier.confirmDispatch(actionId)
+                // Timer-based close: binder injection has no completion
+                // callback, so the dispatch window closes on a timer
+                // (stroke duration + guard margin), exactly as backend 2.
+                TouchSourceDiscriminator.registerDispatchWithTimer(
+                    actionId, dispatchStartMs, ShellInputBackend.gestureDurationMs(gesture)
+                )
+                // Release the SAAE dispatch latch via the existing
+                // callback path: the inject returning IS the gesture
+                // completing (synchronous injection).
+                try {
+                    wrappedCallback.onCompleted(gesture)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        if (!osAccepted) {
+            // Backend 1 and backend 3 both failed — fall back to
+            // backend 2, the last resort. The fallback announces
+            // itself: this log line plus the snapshot counters
+            // (backendFallbacks / lastBackendUsed / lastFallbackReason),
+            // read by the control-room activities. (backendFallbacks
+            // was already incremented in the backend-3 block above —
+            // one increment per backend-1 failure.)
             val shell = ShellInputBackend.dispatch(service, gesture)
             val fallbackReason = if (b1Threw != null) "exception" else "dispatch-false"
             lastFallbackReason = fallbackReason
@@ -455,6 +509,7 @@ object GestureExecutionAuthority {
         "failed" to failed.get(),
         "backend1Accepted" to backend1Accepted.get(),
         "backend2Accepted" to backend2Accepted.get(),
+        "backend3Accepted" to backend3Accepted.get(),
         "backendFallbacks" to backendFallbacks.get(),
         "backend1Exceptions" to backend1Exceptions.get(),
         "lastBackendUsed" to lastBackendUsed,
@@ -472,6 +527,7 @@ object GestureExecutionAuthority {
         failed.set(0L)
         backend1Accepted.set(0L)
         backend2Accepted.set(0L)
+        backend3Accepted.set(0L)
         backendFallbacks.set(0L)
         backend1Exceptions.set(0L)
         lastBackendUsed = ShellInputBackend.BACKEND_ACCESSIBILITY
