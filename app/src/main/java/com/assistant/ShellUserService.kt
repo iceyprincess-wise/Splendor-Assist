@@ -1,7 +1,6 @@
 package com.assistant
 
 import android.os.Build
-import android.view.Display
 import android.view.InputDevice
 import android.view.MotionEvent
 import java.io.ByteArrayOutputStream
@@ -233,9 +232,15 @@ class ShellUserService : IShellService.Stub {
     private fun newTouchEvent(downTime: Long, eventTime: Long, action: Int, x: Int, y: Int): MotionEvent {
         val event = MotionEvent.obtain(downTime, eventTime, action, x.toFloat(), y.toFloat(), 0)
         event.source = InputDevice.SOURCE_TOUCHSCREEN
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            event.setDisplayId(Display.DEFAULT_DISPLAY)
-        }
+        // No setDisplayId call: MotionEvent.obtain already initialises the
+        // event with Display.DEFAULT_DISPLAY (AOSP MotionEvent.java: the
+        // 6-arg obtain at line 2303 delegates through the 12-arg overload,
+        // which passes DEFAULT_DISPLAY to nativeInitialize), so setting it
+        // to 0 afterwards would be a no-op. setDisplayId itself is
+        // @hide/@TestApi and absent from the API 34 stubs — it does not
+        // resolve at compile time (CI run 46193748872). Do not re-add it;
+        // reflection would only reach a hidden API to set a value that is
+        // already correct.
         return event
     }
 
