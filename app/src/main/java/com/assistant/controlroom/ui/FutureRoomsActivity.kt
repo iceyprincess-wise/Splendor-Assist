@@ -1,6 +1,5 @@
 package com.assistant.controlroom.ui
 
-
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
@@ -8,12 +7,17 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
+import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.graphics.toColorInt
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.assistant.CaptureAuthority
 import com.assistant.DiagnosticsAuthority
 import com.assistant.ShizukuConnectionState
@@ -26,19 +30,36 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * PHASE4 UPGRADE: FutureRoomsActivity
+ * SPLENDOR ROOMS — the settings page for this app.
  *
- * Room directory: app info, the Permissions room, and the Shizuku
- * shell-channel status — the settings page for this app.
+ * Rebuilt (Ed, 29 Nov 2026) on the Permissions room's UI pattern:
+ * programmatic cards — purple section headers, SURFACE cards with a
+ * status dot, a name, a description, and a coloured status pill —
+ * instead of the bare TextViews the page used before. Same pattern,
+ * same helpers, same button styles as PermissionsRoomActivity.
  *
- * (Ed, 29 Nov 2026: the rooms directory was trimmed to what is
- * actually wired. The unwired rooms list and the duplicate monitor
- * button were removed from this page; the monitor itself still
- * lives in AgentHubActivity.)
+ * Page order (Ed-approved, do not reorder): SPLENDOR ROOMS header →
+ * APP INFO → Permissions button + statement → SHIZUKU section →
+ * divider → Back.
+ *
+ * Status-bar fix (Ed, 29 Nov 2026): the old page had no edge-to-edge
+ * handling, so the App Info rows started under the status-bar clock.
+ * This page now calls enableEdgeToEdge() and applies the systemBars
+ * insets to the ScrollView — the same two lines PermissionsRoomActivity
+ * uses — so no row ever sits under the clock.
+ *
+ * Every Shizuku row is read LIVE every time the page is built — state
+ * from ShizukuShellExecutor.state(), READ_LOGS from
+ * isReadLogsGranted(), the bound flag from isShellServiceBound(), the
+ * capture backend from CaptureAuthority.currentBackend, diagnostics
+ * from DiagnosticsAuthority.cachedSystemView(), and the setup steps
+ * from ShizukuSetupGuide.steps(state). Nothing is hardcoded: the word
+ * "Active" appears only inside the READY branch.
  *
  * App info: read-only app details (name, version, package, SDKs,
- * install dates, update channel, in-app update history) at the top —
- * UI piece 2. Every value is read live at runtime; no toggles here.
+ * install dates, update channel, in-app update history) — every value
+ * read live at runtime; no toggles here. No sensitive info (no
+ * keystore, signing, or token details) is shown here.
  *
  * Navigation: launched plain from the home card (MainActivity).
  * No intent extra is read: the old "room_label" extra (single value
@@ -47,22 +68,12 @@ import java.util.Locale
  */
 class FutureRoomsActivity : AppCompatActivity() {
 
-    // Q61-2/Q66-B4 (batch 5b): the themed palette, resolved once from this
-    // activity's theme — the theme is the source of truth, the ThemeTokens
-    // hex values are fallbacks for any attribute the theme does not define.
-    // Roles with no theme attribute (TEXT_DIM, WARN, BUTTON_NEUTRAL) keep
-    // their hex constants. Other ThemeTokens users (Goalkeeper/Interception/
-    // AgentHub/GameplayRoom activities, ModMenuController) stay on hex for
-    // now — the resolver exists; they adopt one by one.
-    private val paletteBg by lazy { ThemeTokens.bg(this) }
-    private val paletteText by lazy { ThemeTokens.text(this) }
-    private val paletteTextMuted by lazy { ThemeTokens.textMuted(this) }
-    private val paletteSuccess by lazy { ThemeTokens.success(this) }
-    private val paletteButton by lazy { ThemeTokens.button(this) }
-    private val paletteButtonAlt by lazy { ThemeTokens.buttonAlt(this) }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Status-bar fix: edge-to-edge + systemBars insets (same two
+        // lines as PermissionsRoomActivity) so content never starts
+        // under the clock.
+        enableEdgeToEdge()
         showHome()
     }
 
@@ -80,29 +91,38 @@ class FutureRoomsActivity : AppCompatActivity() {
     }
 
     // ─────────────────────────────────────────────────────────────────────
-    // Shared UI helpers
+    // Shared UI helpers — the Permissions room's pattern, copied here
     // ─────────────────────────────────────────────────────────────────────
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun page(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(16), dp(24), dp(16), dp(32))
-        setBackgroundColor(paletteBg)
+        setPadding(dp(14), dp(20), dp(14), dp(40))
+        setBackgroundColor(ThemeTokens.BG)
     }
 
     private fun mount(v: LinearLayout) {
-        setContentView(ScrollView(this).apply {
-            setBackgroundColor(paletteBg)
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(ThemeTokens.BG)
             addView(v, ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ))
-        })
+        }
+        // Status-bar fix, second half: the ScrollView takes the
+        // systemBars insets as its padding (same as
+        // PermissionsRoomActivity.buildUi).
+        ViewCompat.setOnApplyWindowInsetsListener(scroll) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+        setContentView(scroll)
     }
 
     private fun text(list: LinearLayout, t: String, size: Float = 13f,
-                     bold: Boolean = false, color: Int = paletteText): TextView {
+                     bold: Boolean = false, color: Int = ThemeTokens.TEXT): TextView {
         val tv = TextView(this).apply {
             text = t; textSize = size; setTextColor(color)
             if (bold) setTypeface(typeface, Typeface.BOLD)
@@ -112,13 +132,86 @@ class FutureRoomsActivity : AppCompatActivity() {
         return tv
     }
 
+    private fun section(list: LinearLayout, title: String) {
+        list.addView(TextView(this).apply {
+            text = title; textSize = 13f
+            setTextColor(ThemeTokens.ACCENT_TEXT)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(12), 0, dp(4))
+        })
+        list.addView(android.view.View(this).apply {
+            setBackgroundColor(ThemeTokens.SURFACE)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+            lp.setMargins(0, 0, 0, dp(6)); layoutParams = lp
+        })
+    }
+
+    /**
+     * One card row in the Permissions room's pattern: SURFACE card, a
+     * coloured dot, a bold name, a muted description, and an optional
+     * bold status pill on the right. Info rows pass no pill; status
+     * rows pass a pill whose text and colour come from a live read.
+     */
+    private fun cardRow(
+        list: LinearLayout,
+        name: String,
+        what: String,
+        dotColor: Int = ThemeTokens.TEXT_MUTED,
+        pill: String? = null,
+        pillColor: Int = ThemeTokens.SUCCESS,
+        onClick: (() -> Unit)? = null
+    ) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(ThemeTokens.SURFACE)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.setMargins(0, 0, 0, dp(6)); layoutParams = lp
+            if (onClick != null) {
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onClick() }
+            }
+        }
+        row.addView(TextView(this).apply {
+            text = "●"; textSize = 14f
+            setTextColor(dotColor)
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.marginEnd = dp(8); layoutParams = lp
+        })
+        val mid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = lp
+        }
+        mid.addView(TextView(this).apply {
+            text = name; textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ThemeTokens.TEXT)
+        })
+        mid.addView(TextView(this).apply {
+            text = what; textSize = 11f
+            setTextColor(ThemeTokens.TEXT_MUTED)
+        })
+        row.addView(mid)
+        if (pill != null) {
+            row.addView(TextView(this).apply {
+                text = pill; textSize = 11f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(pillColor)
+            })
+        }
+        list.addView(row)
+    }
+
     private fun btn(list: LinearLayout, label: String,
-                    bg: Int = paletteButton, onClick: () -> Unit) {
+                    bg: Int = ThemeTokens.BUTTON, onClick: () -> Unit) {
         list.addView(Button(this).apply {
             text = label; isAllCaps = false; setBackgroundColor(bg)
-            // No66-D23: white text on BUTTON_ALT was 2.38:1; alt buttons
-            // (now brand cyan #00E5FF) take dark text — 12.79:1.
-            setTextColor(if (bg == paletteButtonAlt) paletteBg else Color.WHITE); textSize = 14f
+            setTextColor(Color.WHITE); textSize = 14f
             val lp = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             lp.setMargins(0, dp(5), 0, dp(5))
@@ -138,34 +231,8 @@ class FutureRoomsActivity : AppCompatActivity() {
     }
 
     // ─────────────────────────────────────────────────────────────────────
-    // APP INFO — read-only app details (UI piece 2)
+    // APP INFO — read-only app details, one card row per item
     // ─────────────────────────────────────────────────────────────────────
-    // Every value is read LIVE at runtime (PackageManager /
-    // UpdateChecker / UpdateActivity history) — nothing is hardcoded, so
-    // nothing goes stale when a new release lands. No toggles, no
-    // controls: this is an info page, not an admin page. No sensitive
-    // info (no keystore, signing, or token details) is shown here.
-    private fun infoRow(list: LinearLayout, label: String, value: String) {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT)
-            setPadding(0, dp(2), 0, dp(2))
-        }
-        row.addView(TextView(this).apply {
-            text = label; textSize = 12f; setTextColor(ThemeTokens.TEXT_DIM)
-            layoutParams = LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        row.addView(TextView(this).apply {
-            text = value; textSize = 12f; setTextColor(paletteText)
-            layoutParams = LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f)
-        })
-        list.addView(row)
-    }
-
     private fun packageInfo(): PackageInfo? {
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -184,7 +251,7 @@ class FutureRoomsActivity : AppCompatActivity() {
         SimpleDateFormat("d MMM yyyy, HH:mm", Locale.US).format(Date(millis))
 
     private fun showAppInfo(root: LinearLayout) {
-        text(root, "APP INFO", 13f, bold = true, color = paletteSuccess)
+        section(root, "APP INFO")
 
         val pi = packageInfo()
         val appName = try {
@@ -192,19 +259,19 @@ class FutureRoomsActivity : AppCompatActivity() {
         } catch (e: Exception) {
             packageName
         }
-        infoRow(root, "App", appName)
+        cardRow(root, "App", appName)
         val versionName = pi?.versionName ?: "Unknown"
         val versionCode = UpdateChecker.installedVersionCode(this)
-        infoRow(root, "Version",
+        cardRow(root, "Version",
             if (versionCode >= 0) "$versionName ($versionCode)" else versionName)
-        infoRow(root, "Package", packageName)
-        infoRow(root, "Target SDK", applicationInfo.targetSdkVersion.toString())
-        infoRow(root, "Minimum SDK", applicationInfo.minSdkVersion.toString())
+        cardRow(root, "Package", packageName)
+        cardRow(root, "Target SDK", applicationInfo.targetSdkVersion.toString())
+        cardRow(root, "Minimum SDK", applicationInfo.minSdkVersion.toString())
         if (pi != null) {
-            infoRow(root, "Installed", fmtTime(pi.firstInstallTime))
-            infoRow(root, "Last updated", fmtTime(pi.lastUpdateTime))
+            cardRow(root, "Installed", fmtTime(pi.firstInstallTime))
+            cardRow(root, "Last updated", fmtTime(pi.lastUpdateTime))
         }
-        infoRow(root, "Updates", "GitHub releases")
+        cardRow(root, "Updates", "GitHub releases")
 
         // Update history, newest first — recorded by the in-app updater
         // (UpdateActivity.readHistory). Empty until the first update
@@ -212,22 +279,20 @@ class FutureRoomsActivity : AppCompatActivity() {
         val history = UpdateActivity.readHistory(this)
         if (history.isEmpty()) {
             text(root, "   No updates installed through the in-app updater yet",
-                11f, color = paletteTextMuted)
+                11f, color = ThemeTokens.TEXT_MUTED)
         } else {
-            text(root, "   Recent updates", 12f, color = paletteTextMuted)
+            text(root, "   Recent updates", 12f, color = ThemeTokens.TEXT_MUTED)
             for ((version, at) in history.take(3)) {
                 text(root, "   v$version — ${fmtTime(at)}",
-                    11f, color = paletteTextMuted)
+                    11f, color = ThemeTokens.TEXT_MUTED)
             }
         }
-
-        divider(root)
     }
 
     /**
      * The Shizuku status line, from the live state — never hardcoded.
      * READY also names the server uid (2000) and version when the
-     * server answers them.
+     * server answers them. "Active" appears ONLY in this READY branch.
      */
     private fun shizukuStatusLine(state: ShizukuConnectionState): String {
         return when (state) {
@@ -252,6 +317,17 @@ class FutureRoomsActivity : AppCompatActivity() {
         }
     }
 
+    /** The pill text for the live Shizuku state — one branch per state. */
+    private fun shizukuPill(state: ShizukuConnectionState): String {
+        return when (state) {
+            ShizukuConnectionState.READY -> "READY"
+            ShizukuConnectionState.NOT_INSTALLED -> "NOT INSTALLED"
+            ShizukuConnectionState.SERVER_STOPPED -> "STOPPED"
+            ShizukuConnectionState.PERMISSION_DENIED -> "NO PERMISSION"
+            ShizukuConnectionState.PERMISSION_RATIONALE -> "DENIED"
+        }
+    }
+
     /**
      * The capture-backend line, read LIVE from the authority every time
      * this page is built. CaptureAuthority.currentBackend is a public
@@ -268,29 +344,34 @@ class FutureRoomsActivity : AppCompatActivity() {
         CaptureAuthority.CaptureBackend.NONE -> "no capture"
     }
 
+    /** The pill text for the live capture backend — one branch per value. */
+    private fun captureBackendPill(): String = when (CaptureAuthority.currentBackend) {
+        CaptureAuthority.CaptureBackend.MEDIA_PROJECTION -> "FULL RATE"
+        CaptureAuthority.CaptureBackend.SCREENCAP -> "~1 FPS"
+        CaptureAuthority.CaptureBackend.NONE -> "NONE"
+    }
+
     // ─────────────────────────────────────────────────────────────────────
-    // HOME SCREEN — Room Cards
+    // HOME SCREEN — header, App Info, Permissions, Shizuku, Back
     // ─────────────────────────────────────────────────────────────────────
     private fun showHome() {
         val root = page()
 
         text(root, "SPLENDOR ROOMS", 22f, bold = true, color = Color.WHITE)
-        text(root, "Control centers for every subsystem", 12f, color = ThemeTokens.TEXT_DIM)
+        text(root, "Control centers for every subsystem", 10f, color = ThemeTokens.TEXT_MUTED)
 
-        divider(root)
-
-        // UI piece 2: app info/details first — the details a settings
-        // room for this app needs (all read live, no toggles).
+        // App info/details first — the details a settings room for
+        // this app needs (all read live, no toggles).
         showAppInfo(root)
 
         // F-PERMS3: the Permissions room — every permission the app needs
         // with granted / missing status, tap a missing one to open its
         // settings page. Lives here because the Settings card opens this
         // page (the full Settings page is a later piece).
-        btn(root, "🔐   Permissions", paletteButtonAlt) {
+        btn(root, "🔐   Permissions") {
             startActivity(Intent(this, PermissionsRoomActivity::class.java))
         }
-        text(root, "   Every permission the app needs, with granted / missing status. Tap a missing one to open its settings page — the system's App info page only lists Notifications and Phone.", 11f, color = paletteTextMuted)
+        text(root, "   Every permission the app needs, with granted / missing status. Tap a missing one to open its settings page — the system's App info page only lists Notifications and Phone.", 11f, color = ThemeTokens.TEXT_MUTED)
 
         // SHIZUKU (Phase 2 update fix; Ed 29 Nov: complete, not
         // minimal): everything Shizuku-relevant the app can show,
@@ -305,26 +386,53 @@ class FutureRoomsActivity : AppCompatActivity() {
         // The permission button appears only when an in-app request
         // can be shown (PERMISSION_DENIED); after the request,
         // onResume rebuilds the page so the new state shows.
-        text(root, "SHIZUKU", 13f, bold = true, color = paletteSuccess)
+        section(root, "SHIZUKU")
         val shizukuState = ShizukuShellExecutor.state(this)
-        text(root, "   " + shizukuStatusLine(shizukuState), 12f, color = paletteText)
+        val shizukuReady = shizukuState == ShizukuConnectionState.READY
+        cardRow(root, "Shizuku server", shizukuStatusLine(shizukuState),
+            dotColor = if (shizukuReady) ThemeTokens.SUCCESS else "#FFC107".toColorInt(),
+            pill = shizukuPill(shizukuState),
+            pillColor = if (shizukuReady) ThemeTokens.SUCCESS else "#FFC107".toColorInt())
         val readLogsGranted = ShizukuShellExecutor.isReadLogsGranted(this)
-        text(root, "   READ_LOGS: " + if (readLogsGranted) "granted — system log lines available" else "not granted — system log lines unavailable", 11f, color = paletteText)
+        cardRow(root, "READ_LOGS",
+            if (readLogsGranted) "granted — system log lines available" else "not granted — system log lines unavailable",
+            dotColor = if (readLogsGranted) ThemeTokens.SUCCESS else "#FFC107".toColorInt(),
+            pill = if (readLogsGranted) "GRANTED" else "MISSING",
+            pillColor = if (readLogsGranted) ThemeTokens.SUCCESS else "#FFC107".toColorInt())
         val shellBound = ShizukuShellExecutor.isShellServiceBound()
-        text(root, "   Shell service: " + if (shellBound) "bound — commands can run" else "not bound", 11f, color = paletteText)
+        cardRow(root, "Shell service",
+            if (shellBound) "bound — commands can run" else "not bound",
+            dotColor = if (shellBound) ThemeTokens.SUCCESS else "#FFC107".toColorInt(),
+            pill = if (shellBound) "BOUND" else "NOT BOUND",
+            pillColor = if (shellBound) ThemeTokens.SUCCESS else "#FFC107".toColorInt())
         val backendStatus = if (shellBound) "ready — shell service bound" else "unavailable — shell service not bound"
-        text(root, "   Shell input (backend 2): $backendStatus", 11f, color = paletteText)
-        text(root, "   Binder injection (backend 3): $backendStatus", 11f, color = paletteText)
-        text(root, "   Capture backend: " + captureBackendLine(), 11f, color = paletteText)
+        cardRow(root, "Shell input (backend 2)", backendStatus,
+            dotColor = if (shellBound) ThemeTokens.SUCCESS else "#FFC107".toColorInt(),
+            pill = if (shellBound) "READY" else "UNAVAILABLE",
+            pillColor = if (shellBound) ThemeTokens.SUCCESS else "#FFC107".toColorInt())
+        cardRow(root, "Binder injection (backend 3)", backendStatus,
+            dotColor = if (shellBound) ThemeTokens.SUCCESS else "#FFC107".toColorInt(),
+            pill = if (shellBound) "READY" else "UNAVAILABLE",
+            pillColor = if (shellBound) ThemeTokens.SUCCESS else "#FFC107".toColorInt())
+        val captureIsFullRate =
+            CaptureAuthority.currentBackend == CaptureAuthority.CaptureBackend.MEDIA_PROJECTION
+        cardRow(root, "Capture backend", captureBackendLine(),
+            dotColor = if (captureIsFullRate) ThemeTokens.SUCCESS else "#FFC107".toColorInt(),
+            pill = captureBackendPill(),
+            pillColor = if (captureIsFullRate) ThemeTokens.SUCCESS else "#FFC107".toColorInt())
         val lastView = DiagnosticsAuthority.cachedSystemView()
-        text(root, "   Diagnostics (system view): " + if (lastView == null) "not collected yet" else "last collected " + fmtTime(lastView.collectedMs), 11f, color = paletteText)
+        cardRow(root, "Diagnostics (system view)",
+            if (lastView == null) "not collected yet" else "last collected " + fmtTime(lastView.collectedMs),
+            dotColor = if (lastView == null) "#FFC107".toColorInt() else ThemeTokens.SUCCESS,
+            pill = if (lastView == null) "NOT COLLECTED" else "COLLECTED",
+            pillColor = if (lastView == null) "#FFC107".toColorInt() else ThemeTokens.SUCCESS)
         for (step in ShizukuSetupGuide.steps(shizukuState)) {
             val mark = if (step.done) "✓" else "○"
-            text(root, "   $mark ${step.title}", 11f, color = paletteText)
-            text(root, "      ${step.detail}", 11f, color = paletteTextMuted)
+            text(root, "   $mark ${step.title}", 11f, color = ThemeTokens.TEXT)
+            text(root, "      ${step.detail}", 11f, color = ThemeTokens.TEXT_MUTED)
         }
         if (shizukuState == ShizukuConnectionState.PERMISSION_DENIED) {
-            btn(root, "Request Shizuku permission", paletteButtonAlt) {
+            btn(root, "Request Shizuku permission") {
                 shizukuRefreshPending = true
                 ShizukuShellExecutor.requestPermission()
             }
@@ -332,7 +440,7 @@ class FutureRoomsActivity : AppCompatActivity() {
 
         divider(root)
 
-        btn(root, "←  Back", ThemeTokens.BUTTON_NEUTRAL) { finish() }
+        btn(root, "←  Back", ThemeTokens.SURFACE) { finish() }
         mount(root)
     }
 }
