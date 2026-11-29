@@ -72,6 +72,7 @@ class App : Application() {
         // No65-D10: LogMirror.init() takes no Context any more.
         LogMirror.init()
         GlobalCrashHandler.install(this)
+        ShizukuShellExecutor.registerListeners()
         OverrideStore.initialize(this)
         EngineCreditStore.initialize(this)
         installF47CrashMirror()
