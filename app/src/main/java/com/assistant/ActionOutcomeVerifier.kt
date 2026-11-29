@@ -45,6 +45,15 @@ object ActionOutcomeVerifier {
     private val policy = com.assistant.execution.OutcomePolicy()
     private var dispatched = 0L; private var macroObserved = 0L; private var heuristicFailure = 0L
     private var effectConfirmedCount = 0L; private var effectFailedCount = 0L
+    // NEXT-FIX (2026-11-29): expired-but-never-confirmed dispatches.
+    // The 800 ms sweep below used to drop them silently — in v331 the
+    // bus carried zero outfield actions, so every direct DEFEND aged
+    // out here with no trace. Count them by action class (observation
+    // only, no verdict changed): the next session's dump shows whether
+    // direct dispatches confirm or expire.
+    private val expiredUnconfirmed = mutableMapOf<String, Long>()
+    private var expiredUnconfirmedCount = 0L
+    @Volatile private var lastExpiredLogMs = 0L
     @Synchronized fun recordDispatch(request: ExecutionRequest, frame: RuntimeFrame) {
         if (pending.size >= 64) cancelDispatch(pending.keys.first())
         if (!pending.containsKey(request.actionId)) pending[request.actionId] = Pending(request, frame)
@@ -130,6 +139,23 @@ object ActionOutcomeVerifier {
         // 800ms matches the OutcomePolicy observe window: dropping at 500ms
         // discarded entries the policy could still judge, so confirmDispatch
         // after the drop never reached the policy (no cooling / no update).
+        // NEXT-FIX (2026-11-29): count the sweep's victims by action
+        // class before dropping them (see the expiredUnconfirmed note
+        // at the counters above). Observation only.
+        val expired = pending.entries.filter { now - it.value.at > 800_000_000L }
+        if (expired.isNotEmpty()) {
+            for ((_, item) in expired) {
+                val key = (item.request.actionClass ?: item.request.source).toString()
+                expiredUnconfirmed[key] = (expiredUnconfirmed[key] ?: 0L) + 1L
+            }
+            expiredUnconfirmedCount += expired.size
+            if (now - lastExpiredLogMs >= 5_000L) {
+                lastExpiredLogMs = now
+                try {
+                    RuntimeLogger.log("AOV-EXPIRED unconfirmed=${expired.size} total=$expiredUnconfirmedCount byClass=${expiredUnconfirmed.entries.joinToString(",") { "${it.key}=${it.value}" }}", "FEEDBACK")
+                } catch (_: Throwable) { }
+            }
+        }
         pending.entries.removeAll { now - it.value.at > 800_000_000L }
         // L5 (batch 1): confirmed pre-frames are consumed by the loop
         // below; leftovers the policy never observes are evicted FIFO at
@@ -232,11 +258,18 @@ object ActionOutcomeVerifier {
     // D3 rebase merge (live 8e550c43): reset() clears BOTH live's
     // actionEngines (PerEngineCredit) AND the hybrid's confirmedTargets
     // + arrival counters — neither reset is lost.
-    @Synchronized fun reset() { pending.clear(); confirmedPreFrames.clear(); confirmedTargets.clear(); actionEngines.clear(); policy.reset(); dispatched = 0; macroObserved = 0; heuristicFailure = 0; effectConfirmedCount = 0; effectFailedCount = 0; passArrivedCount = 0; passNotArrivedCount = 0; defendArrivedCount = 0; defendNotArrivedCount = 0 }
+    @Synchronized fun reset() { pending.clear(); confirmedPreFrames.clear(); confirmedTargets.clear(); actionEngines.clear(); policy.reset(); dispatched = 0; macroObserved = 0; heuristicFailure = 0; effectConfirmedCount = 0; effectFailedCount = 0; passArrivedCount = 0; passNotArrivedCount = 0; defendArrivedCount = 0; defendNotArrivedCount = 0; expiredUnconfirmed.clear(); expiredUnconfirmedCount = 0 }
     @Synchronized fun diagnostics(): Map<String, Any> = mapOf("dispatched" to dispatched,
         "macroObserved" to macroObserved, "heuristicFailure" to heuristicFailure,
         "effectConfirmed" to effectConfirmedCount, "effectFailed" to effectFailedCount,
         "passArrived" to passArrivedCount, "passNotArrived" to passNotArrivedCount,
         "defendArrived" to defendArrivedCount, "defendNotArrived" to defendNotArrivedCount,
+        // NEXT-FIX (2026-11-29): trainedSlots (item 4 — the RDL
+        // snapshot already had it, the periodic AOV dump did not) +
+        // trainingDone + the expired-unconfirmed counts (item 5).
+        "trainedSlots" to ControlMappingTrainer.trainedSlots(),
+        "trainingDone" to ControlMappingTrainer.isTrainingDone(),
+        "expiredUnconfirmed" to expiredUnconfirmedCount,
+        "expiredByClass" to expiredUnconfirmed.toMap(),
         "pending" to pending.size, "evidenceKind" to "macro-state-correlation-not-internal-success")
 }

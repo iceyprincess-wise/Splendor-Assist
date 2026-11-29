@@ -13,12 +13,12 @@ enum class ActionClass { PASS, SHOT, CROSS, DEFEND, EVADE, KEEPER, MOVE, NONE, T
      * TACKLE = tap the Tackle button (slot 2, the Shoot button in attack
      * — ControlMappingTrainer SlotDef 2 defend label "Tackle",
      * ButtonMappingEngine TACKLE_SHOOT). PRESSURE_CALL = Call for
-     * Pressure: flick the Pressure button UP (slot 1 — the Match-up
-     * button, ButtonMappingEngine MATCHUP_THROUGH defend label
-     * "Match-up", the Pressure-button gesture per Konami; the game
-     * drives the arrow-marked second man while the joystick steers
-     * the controlled man). Both route through requiredControlSlot
-     * (TACKLE -> 2, PRESSURE_CALL -> 1) and are gated on the slot
+     * Pressure: flick the Pressure button UP (slot 4 — the Dash &
+     * Pressure button, ButtonMappingEngine DASH defend label
+     * "Dash & Pressure"; the game drives the arrow-marked second
+     * man while the joystick steers the controlled man). Both route
+     * through requiredControlSlot
+     * (TACKLE -> 2, PRESSURE_CALL -> 4) and are gated on the slot
      * being trained, like SHOT/THROUGH. NOTE the SLOTS defend labels
      * disagree with ButtonMappingEngine on slots 1/3 (SLOTS says slot
      * 1 defend = "Switch"); the measured engine + d7SlotButton win

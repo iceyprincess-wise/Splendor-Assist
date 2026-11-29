@@ -437,6 +437,93 @@ object ControlMappingTrainer {
 
     fun isSlotTrained(id: Int): Boolean = id in 1..4 && slotHits[id] >= 3
 
+    // NEXT-FIX (2026-11-29): ONE-TIME training (item 2). slotHits
+    // lived only in memory (a process singleton, zero persistence) —
+    // any service / process restart wiped it, so Ed would have
+    // re-trained every session. Trained hits + positions now persist
+    // in SharedPreferences (EngineCreditStore / OverrideStore pattern:
+    // nullable prefs, fail-safe in-memory-only when never
+    // initialized). Learned training survives restarts AND reset() —
+    // like engine credit, it is a learned device fact, not session
+    // state. Landscape centres always resolve from
+    // ButtonMappingEngine; the persisted positions are the portrait
+    // fallback. Call initialize() once from App.onCreate.
+    private const val TRAINING_PREFS = "splendor_slot_training"
+    @Volatile private var trainingPrefs: android.content.SharedPreferences? = null
+    private val lastTrainingPersistMs = LongArray(5)
+    private val trainingPersisted = BooleanArray(5)
+
+    @JvmStatic fun initialize(context: android.content.Context) {
+        try {
+            trainingPrefs = context.applicationContext.getSharedPreferences(TRAINING_PREFS, android.content.Context.MODE_PRIVATE)
+            loadTrainingFromPrefs()
+        } catch (_: Throwable) { }
+    }
+
+    private fun loadTrainingFromPrefs() {
+        val p = trainingPrefs ?: return
+        try {
+            for (s in SLOTS) {
+                val hits = p.getInt("hits:" + s.id, 0)
+                if (hits > 0) {
+                    slotHits[s.id] = hits.coerceAtMost(1_000)
+                    val px = p.getFloat("posX:" + s.id, Float.NaN)
+                    val py = p.getFloat("posY:" + s.id, Float.NaN)
+                    if (px.isFinite() && py.isFinite()) { slotX[s.id] = px; slotY[s.id] = py }
+                    if (slotHits[s.id] >= 3) trainingPersisted[s.id] = true
+                }
+            }
+        } catch (_: Throwable) { }
+    }
+
+    private fun persistTrainingSlot(id: Int) {
+        val p = trainingPrefs ?: return
+        if (slotHits[id] >= 3 && trainingPersisted[id]) return
+        val now = System.currentTimeMillis()
+        if (slotHits[id] < 3 && now - lastTrainingPersistMs[id] < 1_000L) return
+        lastTrainingPersistMs[id] = now
+        try {
+            p.edit().putInt("hits:" + id, slotHits[id])
+                .putFloat("posX:" + id, slotX[id]).putFloat("posY:" + id, slotY[id]).apply()
+            if (slotHits[id] >= 3) trainingPersisted[id] = true
+        } catch (_: Throwable) { }
+    }
+
+    // NEXT-FIX (2026-11-29): button-config page + done signal
+    // (items 7-8, Ed's requirements). His flow is Settings → Play
+    // Settings → button configuration, Attacking tab then Defending
+    // tab. Page signature: the settings markers (tabGray + backBlue)
+    // AND all four slot discs green at once — a generic settings
+    // page never shows four green button discs at the slot centres.
+    // UNVERIFIED (stated, not hidden): the trainer cannot
+    // pixel-distinguish the Attacking tab from the Defending tab —
+    // both tabs show the same four discs at the same centres and
+    // only the labels differ, and no OCR is wired into this
+    // per-frame probe (ML Kit OCR exists in OverlayService but is not
+    // plumbed here). The signal therefore means "all four buttons
+    // seen on the button-config page", which is the truthful
+    // authority for leaving: the positions are identical across
+    // tabs, so training on either tab trains the slot. Ed's
+    // attacking-then-defending flow still verifies both label sets.
+    // TRAINING-PAGE log lines carry the raw probes so the next
+    // session can verify the page was recognised.
+    private val configPageHits = IntArray(5)
+    private var configPageSessions = 0
+    private var configPageActive = false
+    @Volatile private var trainingDonePending = false
+    @Volatile private var trainingSignalled = false
+    @Volatile private var lastTrainingPageLogMs = 0L
+
+    /** Take-once event: true once when training completes on the button-config page. Consumed by OverlayService. */
+    fun takeTrainingDoneEvent(): Boolean {
+        if (!trainingDonePending) return false
+        trainingDonePending = false
+        return true
+    }
+
+    /** True once all four slots are trained (any path) and the done signal has fired. */
+    fun isTrainingDone(): Boolean = trainingSignalled
+
     fun slotCenter(id: Int): Pair<Float, Float> {
         // D7: resolve through the engine on the live capture dims;
         // portrait falls back to the trained arrays (see d7SlotCenter).
@@ -579,8 +666,13 @@ object ControlMappingTrainer {
             else -> UiMode.UNKNOWN
         }
         uiMode = next
+        // NEXT-FIX (2026-11-29): leaving settings ends the
+        // button-config page session (a missed frame inside settings
+        // does NOT — the page is still up, only a non-config frame).
+        if (next != UiMode.SETTINGS) configPageActive = false
         if (next == UiMode.SETTINGS) {
             settingsFrames.incrementAndGet()
+            val hitThisFrame = BooleanArray(5)
             for (s in SLOTS) {
                 // D7: search around the RESOLVED centre, not the stale
                 // SLOTS constants — the old ±0.02 window around (0.760,
@@ -606,6 +698,41 @@ object ControlMappingTrainer {
                         slotY[s.id] = slotY[s.id] * 0.7f + bestNy * 0.3f
                         slotHits[s.id]++
                     }
+                    persistTrainingSlot(s.id)
+                    hitThisFrame[s.id] = true
+                }
+            }
+            // NEXT-FIX (2026-11-29): button-config page session + done
+            // signal (items 7-8). All four discs green on one frame =
+            // the button-config page (see the page-signature note at
+            // the configPage fields). Hits accumulate per session; a
+            // non-config frame inside settings does not reset them.
+            if (hitThisFrame.count { it } >= 4) {
+                if (!configPageActive) {
+                    configPageActive = true
+                    configPageSessions++
+                    for (s in SLOTS) configPageHits[s.id] = 0
+                }
+                for (s in SLOTS) if (hitThisFrame[s.id]) configPageHits[s.id]++
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastTrainingPageLogMs >= 5_000L) {
+                    lastTrainingPageLogMs = nowMs
+                    try {
+                        com.assistant.diagnostic.RuntimeLogger.log(
+                            "TRAINING-PAGE session=$configPageSessions tabGray=$tabGray backBlue=$backBlue green=$green hits=${SLOTS.joinToString(",") { "${it.id}:${configPageHits[it.id]}" }} trainedSlots=${trainedSlots()}",
+                            "TRAINER"
+                        )
+                    } catch (_: Throwable) { }
+                }
+                if (!trainingSignalled && SLOTS.all { configPageHits[it.id] >= 3 }) {
+                    trainingSignalled = true
+                    trainingDonePending = true
+                    try {
+                        com.assistant.diagnostic.RuntimeLogger.log(
+                            "TRAINING-DONE session=$configPageSessions all 4 slots trained on the button-config page (hits=${SLOTS.joinToString(",") { "${it.id}:${configPageHits[it.id]}" }}) — you can leave this page",
+                            "TRAINER"
+                        )
+                    } catch (_: Throwable) { }
                 }
             }
             lastMove = "settings-training"
@@ -626,6 +753,50 @@ object ControlMappingTrainer {
             // G-P (batch 4, D11): record the dash-hold state the same way
             // (slot-4 pixel + touch signal → hold candidate).
             recordDashHoldState(buffer, w, h, rowStride, pixelStride)
+            // NEXT-FIX (2026-11-29): in-match learning (item 3) — the
+            // buttons are on screen for the whole match, not just on
+            // the settings page. See learnSlotsInMatch below.
+            learnSlotsInMatch(buffer, w, h, rowStride, pixelStride)
+        }
+    }
+
+    private val lastInMatchLearnMs = LongArray(5)
+    private val inMatchHits = IntArray(5)
+
+    // NEXT-FIX (2026-11-29): in-match learning (item 3). A slot's
+    // POSITION is phase-invariant (slot 2 is Shoot attacking / Tackle
+    // defending — the same physical button), so a rest-state green
+    // sighting in-match trains the slot exactly like a settings
+    // sighting. Gated on no touch (a pressed / occluded button is not
+    // green) and throttled to one sighting per slot per second, so 3
+    // sightings take ~3 s of rest frames, never 3 frames of one
+    // glance. The probe only ever flips the TRAINED flag — the
+    // position comes from ButtonMappingEngine's measured centres, so
+    // a stray green pixel can never move a button. In-match hits count
+    // toward the same slotHits / trained gate and persist the same
+    // way; they do NOT count toward the settings-page signal, which
+    // is the explicit settings flow Ed asked for.
+    private fun learnSlotsInMatch(b: ByteBuffer, w: Int, h: Int, stride: Int, pixelStride: Int) {
+        if (UserTouchState.isTouching()) return
+        val now = System.currentTimeMillis()
+        for (s in SLOTS) {
+            if (slotHits[s.id] >= 3) continue
+            if (now - lastInMatchLearnMs[s.id] < 1_000L) continue
+            val (cx, cy) = d7SlotCenter(s.id, w, h)
+            if (probe(b, w, h, stride, cx, cy, pixelStride) && isGreen()) {
+                lastInMatchLearnMs[s.id] = now
+                inMatchHits[s.id]++
+                slotHits[s.id]++
+                persistTrainingSlot(s.id)
+                if (slotHits[s.id] >= 3) {
+                    try {
+                        com.assistant.diagnostic.RuntimeLogger.log(
+                            "TRAINER in-match slot ${s.id} trained (inMatchHits=${inMatchHits[s.id]})",
+                            "TRAINER"
+                        )
+                    } catch (_: Throwable) { }
+                }
+            }
         }
     }
 
@@ -697,6 +868,10 @@ object ControlMappingTrainer {
         "matchFrames" to matchFrames.get(),
         "probesRead" to probesRead.get(),
         "trainedSlots" to trainedSlots(),
+        // NEXT-FIX (2026-11-29): training state in the snapshot.
+        "trainingDone" to trainingSignalled,
+        "configPageSessions" to configPageSessions,
+        "inMatchHits" to inMatchHits.toList(),
         // L11 (batch 1): the probe state — "unmeasured" until a probe
         // completes on-device; the value itself is measured-later.
         "maxDragPx" to (measuredMaxDragPx?.toString() ?: "unmeasured"),
@@ -710,7 +885,15 @@ object ControlMappingTrainer {
 
     fun reset() {
         uiMode = UiMode.UNKNOWN
-        for (s in SLOTS) { slotX[s.id] = s.nx; slotY[s.id] = s.ny; slotHits[s.id] = 0 }
+        // NEXT-FIX (2026-11-29): training is a learned device fact
+        // (persisted) and survives reset() — like engine credit. The
+        // old line zeroed slotHits / slotX / slotY here, which wiped
+        // one-time training on every reset. Only the config-page
+        // session state resets (a fresh page visit re-observes).
+        for (s in SLOTS) { configPageHits[s.id] = 0 }
+        configPageActive = false
+        trainingSignalled = false
+        trainingDonePending = false
         observed.set(0); settingsFrames.set(0); matchFrames.set(0); probesRead.set(0)
         for (i in 0..7) { emaMs[i] = 0f; emaN[i] = 0 }
         pendingClass = -1; lastMove = "none"; baseSpeed = 0f

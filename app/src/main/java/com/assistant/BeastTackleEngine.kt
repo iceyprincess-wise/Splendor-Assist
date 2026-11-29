@@ -66,6 +66,14 @@ object BeastTackleEngine {
     @Volatile private var lastClosedLogMs = 0L
 
     fun window(frame: RuntimeFrame): BeastWindow {
+        // NEXT-FIX (2026-11-29): radius anomaly probe — v331 implied an
+        // effective radius of 28–35 px vs the nominal 76.8 px, and the
+        // dist/radius spaces may differ. The radius + captureHeight are
+        // logged on every BEAST-CLOSED line so the next session
+        // resolves the anomaly. Declared BEFORE closed() (a local fun
+        // can only see vals declared above it). No gate changed.
+        val radius = BEAST_RADIUS_FRACTION_OF_HEIGHT * frame.captureHeight
+        val captureHeight = frame.captureHeight
         // CI REPAIR (2026-11-29, run 46284592013): `closed` was a lambda
         // literal with default parameter values — Kotlin lambda
         // literals do not support defaults, and named-argument calls
@@ -78,7 +86,7 @@ object BeastTackleEngine {
                 lastClosedLogMs = now
                 try {
                     com.assistant.diagnostic.RuntimeLogger.log(
-                        "BEAST-CLOSED reason=$reason ballSpeed=$ballSpeed dist=$dist dot=$dot",
+                        "BEAST-CLOSED reason=$reason ballSpeed=$ballSpeed dist=$dist dot=$dot radius=$radius captureHeight=$captureHeight",
                         "BEAST"
                     )
                 } catch (_: Throwable) { }
@@ -93,7 +101,6 @@ object BeastTackleEngine {
         }
         val teammates = frame.entities.filter { it.teammate }
         if (teammates.isEmpty()) return closed("no-teammates")
-        val radius = BEAST_RADIUS_FRACTION_OF_HEIGHT * frame.captureHeight
         val presser = teammates.minByOrNull { t -> hypot(t.x - frame.ballX, t.y - frame.ballY) }
             ?: return closed("no-presser")
         val dist = hypot(presser.x - frame.ballX, presser.y - frame.ballY)

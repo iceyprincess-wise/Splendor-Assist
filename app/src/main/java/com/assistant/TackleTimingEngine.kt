@@ -138,6 +138,12 @@ object TackleTimingEngine {
     const val TACKLE_RADIUS_FRACTION_OF_HEIGHT = 0.09f
     /** Above this ball speed the ball is struck, not carried. */
     const val STRUCK_BALL_SPEED_PX_PER_S = 150f
+    /** NEXT-FIX (2026-11-29): closing epsilon (px/s). A stationary
+     * presser next to a stationary ball scores closing exactly 0.0 —
+     * the old gate (closing <= 0) blocked it. closing >= -epsilon
+     * counts as closing; only a presser genuinely moving away
+     * (closing < -0.5) closes the window. */
+    const val CLOSING_EPSILON_PX_PER_S = 0.5f
 
     // FOLLOW-UP (2026-11-29): same as Beast — the close reason was
     // discarded. Throttled log, one line per 5 s. No gate changed.
@@ -186,7 +192,10 @@ object TackleTimingEngine {
         val d = hypot(dx, dy).coerceAtLeast(1f)
         val closing = (presser.velocityXPerSecond * dx / d +
             presser.velocityYPerSecond * dy / d)
-        if (closing <= 0f) {
+        // NEXT-FIX (2026-11-29): see CLOSING_EPSILON_PX_PER_S — a
+        // stationary presser next to a stationary ball (closing 0.0)
+        // is in position; only a presser moving away closes it.
+        if (closing < -CLOSING_EPSILON_PX_PER_S) {
             logClosedThrottled("not-closing", ballSpeed, dist, closing)
             return closed
         }
