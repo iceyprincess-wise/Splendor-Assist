@@ -47,7 +47,7 @@ android {
         applicationId = "com.assistant.overlay"
         minSdk = 26
         targetSdk = 36
-        versionCode = 313
+        versionCode = 314
         versionName = "1.0-SECURE-LOCKED"
         
         externalNativeBuild {
