@@ -96,6 +96,36 @@ object GameCoexistenceGovernor {
                 lastGapMs = admittedEmaMs
             }
         }
+        // #120 (gap 7): battery is the one dead-end verdict family.
+        // PerformanceScheduler publishes level + charging every 30 s
+        // in-game, LagVerdict never reads battery, RuntimeSelfHealEngine
+        // only logs a BATTERY_LOW warning, and battery's only live-path
+        // effect before this piece was SpeedCompensationContributor
+        // shortening gestures at 0..14% (gameplay-weakening, preserved
+        // per #119 — this file does not touch it). Battery now gets its
+        // own gameplay-neutral mitigation: at critical battery the
+        // governor raises pressure to at least YELLOW, so the #118 gates
+        // throttle OCR to every 4th frame and analytics to every 2nd —
+        // non-gameplay work sheds while the game path is untouched.
+        // The override never lowers pressure (RED stays RED), never
+        // fires on a stale snapshot (same 15 s rule as #115/#116/#118 —
+        // the merged snapshot's updatedMs refreshes on every publisher
+        // write, so it stays fresh while :survival lives), and never
+        // fires on the unknown sentinel (level -1) or while charging.
+        // Threshold mirrors AdapterSignalBus.batteryCritical and the
+        // contributor: level in 0..14 and not charging. Sits outside
+        // the classification block so it also applies on the first
+        // frame, and is read here (not via a new channel) because the
+        // device snapshot already carries the battery field.
+        val batteryForcesYellow = try {
+            val s = PerformanceTelemetryRegistry.currentDeviceState()
+            val fresh = System.currentTimeMillis() - s.updatedMs < 15_000L
+            fresh && s.batteryLevel in 0..14 && !s.batteryCharging
+        } catch (_: Throwable) { false }
+        if (batteryForcesYellow && currentPressure == PressureLevel.GREEN) {
+            currentPressure = PressureLevel.YELLOW
+            lastPressureSource = "battery"
+        }
         lastFrameTimeMs = now
         frameCounter.incrementAndGet()
     }
