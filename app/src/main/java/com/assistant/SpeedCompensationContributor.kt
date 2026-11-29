@@ -67,8 +67,6 @@ object SpeedCompensationContributor : GameplayContributor {
                 val inputIsLagging = snap.inputClassification == "LAGGING" || snap.inputClassification == "TOUCH_IRQ_STALL"
                 val stutterIsSevere = snap.stutterState == "SEIZURE"
                 val memoryIsUnderPressure = snap.memoryTier == "CRITICAL" || snap.memoryTier == "PRESSURE"
-                val executionIsFullyBraked = snap.executionBrake >= 2
-                val executionIsBraked = snap.executionBrake > 0
                 val p = when {
                     thermalIsSevere -> 0.4f          // severe heat: very short gestures
                     batteryCritical -> 0.5f          // critical battery: reduce load
@@ -76,12 +74,14 @@ object SpeedCompensationContributor : GameplayContributor {
                     inputIsLagging -> 0.7f
                     stutterIsSevere -> 0.65f         // now actually works (bus was never published before)
                     snap.lagVerdict == "JITTERY" || memoryIsUnderPressure -> 0.8f
-                    // Live adaptive brake: PerformanceEngineService publishes
-                    // executionBrake from measured load shedding, but nothing on
-                    // the execution path read it, so the brake was a decorative
-                    // flag. Honour it here by shortening the gesture window.
-                    executionIsFullyBraked -> 0.55f
-                    executionIsBraked -> 0.8f
+                    // #119 (gap 6): the shed brake is deliberately NOT read
+                    // here. A live brake must never shorten a gesture (Ed's
+                    // standing rule: never buy smoothness by weakening a
+                    // gameplay engine). The brake's old shortening branches
+                    // are deleted; under brake alone the window now falls
+                    // through to full strength (1.0x, or the 1.2x extremist
+                    // branch). The shed sheds capture rate (#116), vision
+                    // work (#115) and OCR/analytics (#118) instead.
                     aggro > 1.5f -> 1.2f // EXTREMIST OVERRIDE: Force longer holds for guaranteed execution
                     else -> 1.0f
                 }
