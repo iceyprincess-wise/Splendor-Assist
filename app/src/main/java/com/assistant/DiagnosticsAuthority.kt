@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicLong
  * stop the killing.
  *
  * THROTTLING (the hard rule): dumpsys is slow (~100ms to seconds per
- * invocation) and a collection runs up to 6 shell commands, so a
+ * invocation) and a collection runs up to 7 shell commands, so a
  * collection NEVER runs on the frame path, never inside
  * RuntimeHealthMonitor.snapshot() (which only reads the cached view
  * and fires the non-blocking trigger), and at most once per
@@ -36,7 +36,11 @@ import java.util.concurrent.atomic.AtomicLong
  * system_server log lines before the death — `logcat -d` tail via the
  * READ_LOGS grant path (no grant: the tail carries no system_server
  * lines and the view says so); (5) the game's PSS when
- * getProcessMemoryInfo() refuses it — `dumpsys meminfo jp.konami.pesam`.
+ * getProcessMemoryInfo() refuses it — `dumpsys meminfo jp.konami.pesam`;
+ * (6) the game's frame stats — raw `dumpsys gfxinfo jp.konami.pesam`
+ * summary lines (total frames, janky %, percentiles, missed vsync),
+ * observation only: whether the game itself is dropping frames.
+ * Absent lines mean "no signal", not "healthy" (#132).
  *
  * WHERE IT LANDS: the cached view is attached to
  * RuntimeHealthMonitor.snapshot() (HealthState.systemView); each
@@ -77,11 +81,12 @@ object DiagnosticsAuthority {
         val standbyLines: List<String>,
         val gamePssKb: Long,
         val systemServerLines: List<String>,
-        val readLogsNote: String
+        val readLogsNote: String,
+        val gfxinfoLines: List<String>
     ) {
         fun summary(): String {
             val focus = focusLines.firstOrNull() ?: "?"
-            return "sysview trigger=$trigger focus=[$focus] frozen=$frozenMentioned pssKb=$gamePssKb syslogLines=${systemServerLines.size}"
+            return "sysview trigger=$trigger focus=[$focus] frozen=$frozenMentioned pssKb=$gamePssKb syslogLines=${systemServerLines.size} gfxinfoLines=${gfxinfoLines.size}"
         }
 
         fun formatForReport(): String {
@@ -94,6 +99,7 @@ object DiagnosticsAuthority {
             sb.appendLine("Dispatcher   : " + (dispatcherLines.ifEmpty { listOf("?") }.joinToString(" | ")))
             sb.appendLine("Standby      : " + (standbyLines.ifEmpty { listOf("?") }.joinToString(" | ")))
             sb.appendLine("Game PSS     : " + if (gamePssKb >= 0) "$gamePssKb KB" else "unknown")
+            sb.appendLine("Gfxinfo      : " + (gfxinfoLines.ifEmpty { listOf("no gfxinfo lines — no signal (game may not be running, or gfxinfo unreadable from shell)") }.joinToString(" | ")))
             sb.appendLine("READ_LOGS    : " + readLogsNote)
             if (systemServerLines.isNotEmpty()) {
                 sb.appendLine("Syslog lines :")
@@ -187,6 +193,7 @@ object DiagnosticsAuthority {
         val dispatcher = runShell("dumpsys input | grep -e Dispatching -e FocusedApplication -e FocusedWindow")
         val standby = runShell("dumpsys deviceidle | grep -e com.assistant.overlay")
         val meminfo = runShell("dumpsys meminfo $GAME_PACKAGE | grep -e TOTAL")
+        val gfxinfo = runShell("dumpsys gfxinfo $GAME_PACKAGE | grep -e \"Graphics stats\" -e \"Total frames\" -e \"Janky frames\" -e \"percentile\" -e \"Missed Vsync\"")
         val syslog = runShell("logcat -d -t 200 | grep -e system_server -e InputDispatcher -e ActivityManager")
         return SystemView(
             collectedMs = System.currentTimeMillis(),
@@ -198,7 +205,8 @@ object DiagnosticsAuthority {
             standbyLines = standby,
             gamePssKb = parseTotalPssKb(meminfo),
             systemServerLines = syslog,
-            readLogsNote = if (syslog.isEmpty()) "no system_server lines — READ_LOGS grant may be missing" else "${syslog.size} system_server lines"
+            readLogsNote = if (syslog.isEmpty()) "no system_server lines — READ_LOGS grant may be missing" else "${syslog.size} system_server lines",
+            gfxinfoLines = gfxinfo
         )
     }
 
