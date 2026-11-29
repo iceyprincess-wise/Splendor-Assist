@@ -13,6 +13,18 @@ object LoadShedGovernor {
     private val ARM_POLLS: Int get() = 4
     private val RELEASE_POLLS: Int get() = 5
 
+    // #117 (gap 4): the fast-track arm. The fast-brake latches (LagVerdict
+    // CHOKING, BurstForensics SEIZURE, FrameDrop/FpsStab sustained-low) are
+    // already-confirmed signals — none of them fires on a single frame — so
+    // when one of them is live AND this poll independently wants HEAVY, the
+    // level engages after 2 consecutive polls (<= 4 s after the latch sets)
+    // instead of 4 (<= 8 s). The arm's anti-flap purpose is preserved three
+    // ways: (1) the latch itself is confirmed evidence, (2) two 2 s-apart
+    // polls must both see HEAVY + latch live, so a transient that recovers
+    // within 2 s never completes the pair, (3) MIN_HOLD_MS still rate-limits
+    // level changes to one per 8 s and release still needs 5 NONE polls.
+    private val FAST_ARM_POLLS: Int get() = 2
+
     // Item 26 upgrade 3 (Builder B): F47FPS cut points. NEW numbers,
     // not a re-tune of any existing knob — no existing threshold above
     // changes. Anchored to Ed's calibrated processed rate of 20 fps
@@ -150,15 +162,22 @@ object LoadShedGovernor {
                     baselineFps = baseline
                     val want = decideWant(burst, LagVerdictEngine.verdict, frameFps, baseline, visionGoalMs)
                     baselineTracker.observe(LagVerdictEngine.verdict, burst, level, frameFps)
+                    // #117 (gap 4): the fast-brake level — max of the four
+                    // latch slots ONLY (never the governor-derived brake, so
+                    // the level can never keep its own fast-track alive).
+                    // Same-process volatile read; 0 on any failure.
+                    val fastBrake = try { LoadShedCaptureBrakeEngine.fastBrakeLevel() } catch (_: Throwable) { 0 }
                     if (want == candidate) streak++ else { candidate = want; streak = 1 }
                     val arm = if (ARM_POLLS < 1) 1 else ARM_POLLS
                     val rel = if (RELEASE_POLLS < 1) 1 else RELEASE_POLLS
-                    val need = if (candidate == "NONE") rel else arm
+                    val fastArm = if (FAST_ARM_POLLS < 1) 1 else FAST_ARM_POLLS
+                    val need = if (candidate == "NONE") rel else if (candidate == "HEAVY" && fastBrake >= 2) fastArm else arm
                     val now = System.currentTimeMillis()
                     if (candidate != level && streak >= need &&
                         (lastChangeMs == 0L || now - lastChangeMs >= MIN_HOLD_MS)) {
                         RuntimeLogger.log("LOAD SHED " + level + " -> " + candidate +
                             " (device=" + LagVerdictEngine.verdict + " fps=" + frameFps + " visionGoal=" + visionGoalMs +
+                            " fastBrake=" + fastBrake +
                             " baseline=" + baseline + " light=" + baselineTracker.lightBelow() +
                             " heavy=" + baselineTracker.heavyBelow() + ")", "LOADSHED")
                         level = candidate

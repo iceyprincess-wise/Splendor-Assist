@@ -44,6 +44,16 @@ object LoadShedCaptureBrakeEngine {
     /** FpsStabilisationEngine: sustained low measured rate sets 2/1, recovered 0. */
     fun requestFastBrakeFpsStab(level: Int) { fastBrakeFpsStab = level.coerceIn(0, 2) }
 
+    /**
+     * #117 (gap 4): the fast-brake level — the max of the four latch slots
+     * ONLY. Excludes the governor-derived brake on purpose: the governor
+     * reads this to fast-track its own arm, and a value that included its
+     * own level would keep the fast-track alive forever (HEAVY -> brake 2
+     * -> fast-track -> HEAVY). Read by LoadShedGovernor's poll loop
+     * (same :survival process, volatile fields, no IPC).
+     */
+    fun fastBrakeLevel(): Int = maxOf(fastBrakeLag, fastBrakeStutter, fastBrakeFrameDrop, fastBrakeFpsStab)
+
     /** Effective brake: governor level OR either fast-path latch, whichever sheds most. */
     internal fun computeBrake(governorLevel: String): Int {
         val govBrake = when (governorLevel) {
