@@ -20,6 +20,14 @@ enum class EngineCapability { ATTACK, DEFENSE, MOVEMENT, PASSING, KEEPER, SUPPOR
  */
 enum class CrossType { NONE, PASS, SHOT, HEAD, OPPONENT_PUNCH }
 
+/**
+ * Hybrid PassMode (slice A): how the ball is delivered.
+ * DIRECT_TO_TARGET = ball to the named receiver's predicted point;
+ * INTO_SPACE = ball into space ahead of / blended away from the receiver;
+ * THROUGH_SPACE = through ball into space for a runner.
+ */
+enum class PassMode { DIRECT_TO_TARGET, INTO_SPACE, THROUGH_SPACE }
+
 /* Immutable per-capture snapshot. The only frame input a gameplay engine may read; engines may also consult world state and device buses. */
 /* Per-zone body count. Owned by FrameAssembler; read-only to engines. */
 data class ZoneDistribution(
@@ -378,6 +386,9 @@ data class EngineContribution(
     val aimOriginY: Float? = null,
     val aimEntityId: Int? = null,
     val targetEntityId: Int? = null,
+    // Hybrid PassMode (slice A): default DIRECT_TO_TARGET keeps all 57
+    // existing contributors compiling unchanged.
+    val mode: PassMode = PassMode.DIRECT_TO_TARGET,
     /*
      * G-M Physical Barge (batch 4, Q68-31): a physical barge request.
      * Default false — all 57 pre-existing contributors are unaffected.

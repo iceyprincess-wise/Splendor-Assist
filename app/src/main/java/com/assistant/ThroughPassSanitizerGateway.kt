@@ -117,7 +117,9 @@ object ThroughPassSanitizerGateway {
                 receiverX = frame.throughReceiverX,
                 receiverY = frame.throughReceiverY,
                 nearestDefenderX = defender.x,
-                nearestDefenderY = defender.y
+                nearestDefenderY = defender.y,
+                leadX = frame.throughLeadX,
+                leadY = frame.throughLeadY
             )
         } catch (_: Throwable) { false }
         if (ok) {

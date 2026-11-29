@@ -49,7 +49,13 @@ object TrueCrossContributor : GameplayContributor {
             targetY = result.targetY,
             authority = (result.confidence + boost).coerceIn(0f, 1f),
             confidence = frame.confidence,
-            durationHintMs = 42L
+            durationHintMs = 42L,
+            // Hybrid PassMode (slice B): mode comes from the engine
+            // (DIRECT_TO_TARGET when the predicted point is used as-is,
+            // INTO_SPACE when blended toward goal); receiver id tags the
+            // contribution for the consumer.
+            targetEntityId = receiver?.id,
+            mode = result.mode
         )
     }
 }

@@ -98,7 +98,11 @@ Java_com_assistant_NativeBridge_nativeTrueShotCompute(
     aimY = branchless_coerce(aimY, goalTopY, goalBottomY);
     aimY = branchless_coerce(aimY, 0.0f, screenH);
 
-    result[0] = 1.0f; // ALWAYS VALID - NO ABORTS
+    // Slice C: result[0] is the native goalDetMask, so the invalid
+    // gate can actually fire when no goal is detected (the Kotlin
+    // goalDetected gate remains the primary guard; the right-edge
+    // fallback aim is now never consumed as valid).
+    result[0] = goalDetMask;
     result[1] = openX;
     result[2] = aimY;
     result[3] = authority;

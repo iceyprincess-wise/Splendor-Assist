@@ -1,5 +1,7 @@
 package com.assistant
 
+import com.assistant.runtime.PassMode
+
 data class ThroughBallLane(
     val lane: PassingLane,
     val viable: Boolean,
@@ -10,5 +12,7 @@ data class ThroughBallLane(
     // (0,0) means "no direction could be established" (degenerate lane);
     // consumers must not fall back to a −Y offset.
     val leadX: Float = 0f,
-    val leadY: Float = 0f
+    val leadY: Float = 0f,
+    // Hybrid PassMode (slice A): default DIRECT_TO_TARGET.
+    val mode: PassMode = PassMode.DIRECT_TO_TARGET
 )

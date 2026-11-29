@@ -1,5 +1,6 @@
 package com.assistant
 
+import com.assistant.runtime.PassMode
 import kotlin.math.*
 
 object ThroughBallLaneAnalysisEngine {
@@ -34,13 +35,25 @@ object ThroughBallLaneAnalysisEngine {
             // long-ball classification exists on this path.
             val (leadX, leadY) = leadVector(lane, leadDistance)
 
+            // Hybrid PassMode (slice B): same run threshold as the lead
+            // vector — a running receiver means the ball is delivered
+            // INTO_SPACE ahead of him; a standing receiver gets it
+            // DIRECT_TO_TARGET.
+            val receiverSpeed = kotlin.math.hypot(
+                lane.receiver.velocityXPerSecond.toDouble(),
+                lane.receiver.velocityYPerSecond.toDouble()
+            ).toFloat()
+            val mode = if (receiverSpeed >= RUN_DIRECTION_MIN_PX_PER_S)
+                PassMode.INTO_SPACE else PassMode.DIRECT_TO_TARGET
+
             result += ThroughBallLane(
                 lane = lane,
                 viable = !lane.blocked && confidence >= 0.35f,
                 leadDistance = leadDistance,
                 confidence = confidence,
                 leadX = leadX,
-                leadY = leadY
+                leadY = leadY,
+                mode = mode
             )
         }
 

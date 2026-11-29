@@ -17,7 +17,9 @@ object AppContributorRegistration {
     // keep this count and EXPECTED_CONTRIBUTOR_NAMES in sync with the
     // listOf below; a stale count throws in check() and leaves the
     // registry EMPTY (proven by Ed's 2026-11-18 logs: 43 != 44, Gens 1-13).
-    const val EXPECTED_CONTRIBUTOR_COUNT = 60
+    // Rebase onto live 8e550c43 (60: PlayerSwitch, AutoEngage,
+    // RecoveryTurnPush) + hybrid TrueThroughPass, TrueShotPass = 62.
+    const val EXPECTED_CONTRIBUTOR_COUNT = 62
 
     // HIGH: Completeness invariant - explicit set of expected names
     private val EXPECTED_CONTRIBUTOR_NAMES = setOf(
@@ -59,7 +61,11 @@ object AppContributorRegistration {
         // 12 A9; this is the long-ball -> defensive-line link Ed
         // ordered + the post-press return / step-out). Count 59 -> 60
         // with it.
-        "RecoveryTurnPush"
+        "RecoveryTurnPush",
+        // Hybrid PassMode rebase: TrueThroughPass (through ball onto
+        // the target's predicted position), TrueShotPass (target-locked
+        // driven pass). Count 60 -> 62 with them.
+        "TrueThroughPass", "TrueShotPass"
     )
 
     private val state = AtomicReference(RegistrationState.IDLE)
@@ -158,6 +164,8 @@ object AppContributorRegistration {
                         com.assistant.BallRetentionShieldContributor,
                         com.assistant.TrueShotContributor,
                         com.assistant.TrueCrossContributor,
+                        com.assistant.TrueThroughPassContributor,
+                        com.assistant.TrueShotPassContributor,
                         com.assistant.SmartAssistUltimateCorrectorContributor,
                         com.assistant.SharpTouchTimingContributor,
                         com.assistant.KickingPostureContributor,
@@ -185,7 +193,7 @@ object AppContributorRegistration {
                         com.assistant.contributors.RecoveryTurnPushContributor
                     )
 
-                    // MEDIUM: Runtime assertion for 60-contributor contract
+                    // MEDIUM: Runtime assertion for 62-contributor contract
                     check(allContributors.size == EXPECTED_CONTRIBUTOR_COUNT) {
                         "CRITICAL: Hardcoded contributor list size (${allContributors.size}) != expected ($EXPECTED_CONTRIBUTOR_COUNT)"
                     }

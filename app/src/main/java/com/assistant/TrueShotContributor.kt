@@ -44,6 +44,10 @@ object TrueShotContributor : GameplayContributor {
         )
         
         if (outBuffer[0] < 0.5f) return null // Invalid gate
+        // Slice C: read the native onTarget signal — outBuffer[4] is
+        // the native goalDetMask. If the native says no goal was
+        // detected, the shot is invalid even if outBuffer[0] passed.
+        if (outBuffer[4] < 0.5f) return null
 
         val boost = ENABLED_BOOST
         // B2-1 (item 23): align the duration hint to ShotTypeEngine — the

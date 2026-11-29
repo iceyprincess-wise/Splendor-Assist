@@ -3,6 +3,7 @@ package com.assistant.execution
 // F49_PATCH_V1.execution
 
 import com.assistant.diagnostic.RuntimeLogger
+import com.assistant.runtime.PassMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -52,7 +53,11 @@ data class ExecutionRequest(
     // "" means "no engine claimed it" — the dispatch log prints "?" for
     // that, never a guessed name. Appended last with a default so every
     // existing positional construction keeps compiling unchanged.
-    val engine: String = ""
+    val engine: String = "",
+    // Hybrid PassMode (slice A): appended after engine with defaults so
+    // every existing positional construction keeps compiling unchanged.
+    val passMode: PassMode = PassMode.DIRECT_TO_TARGET,
+    val targetEntityId: Int? = null
 )
 
 data class BusStatistics(

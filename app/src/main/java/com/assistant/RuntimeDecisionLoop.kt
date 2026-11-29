@@ -631,6 +631,13 @@ object RuntimeDecisionLoop {
             actionClass = best.actionClass,
             source = ExecutionSource.SMART_ASSIST,
             phase = best.actionClass.ordinal,
+            // Hybrid PassMode (slice C): carry the winning contribution's
+            // mode + target identity onto the request. DIRECT_TO_TARGET
+            // identity now reaches AimMotion (the target entity is looked
+            // up from targetId above, so its velocity is real instead of
+            // null) while the game still owns the final receiver pick.
+            passMode = best.mode,
+            targetEntityId = targetId,
             // no59 ITEM 1: carry the winning engine's name through the
             // terminal. Without this the dispatch log at route() could only
             // say SMART_ASSIST — the engine name lives on the contribution

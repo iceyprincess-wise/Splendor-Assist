@@ -102,10 +102,17 @@ Java_com_assistant_NativeBridge_nativeCriticalTrueTargetPass(
     if (!r) return;
 
     float velocityMagnitude = hypotf(strikerVx, strikerVy);
-    
+
     // BRANCHLESS LEAD SCALING: Continuous interpolation instead of hard > 1.0f gate
     float velFactor = branchless_coerce(velocityMagnitude * 0.5f, 0.0f, 1.0f);
+    // Slice C units fix: strikerVx/Vy arrive in px/FRAME
+    // (BallTrajectoryPredictor velocity, per the ActiveGestureController
+    // 2-frame projection comment), NOT px/s — so the 18..180 lead below
+    // is in FRAMES. Capped at 11f = 0.55s at the 20fps processed rate,
+    // matching TrueTargetPassingEngine's max travel clamp (0.55s); an
+    // uncapped 180-frame lead would project ~9s ahead.
     float normalizedLead = 180.0f - (velFactor * 162.0f); // Smoothly transitions from 180.0 down to 18.0
+    normalizedLead = fminf(normalizedLead, 11.0f);
 
     float destX = activeStrikerX + (strikerVx * normalizedLead);
     float destY = activeStrikerY + (strikerVy * normalizedLead);

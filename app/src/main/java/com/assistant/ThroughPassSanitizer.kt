@@ -72,7 +72,12 @@ class ThroughPassSanitizer(
         receiverX:Float,
         receiverY:Float,
         nearestDefenderX:Float,
-        nearestDefenderY:Float
+        nearestDefenderY:Float,
+        // Hybrid PassMode (slice B): direction-aware lead (px, B9) from
+        // the through-lane analysis — aim at receiver + lead so the ball
+        // is delivered INTO_SPACE ahead of a running receiver.
+        leadX: Float = 0f,
+        leadY: Float = 0f
     ): Boolean {
 
         // No68-A-D11: a NaN anywhere would ride straight through
@@ -85,8 +90,16 @@ class ThroughPassSanitizer(
             !nearestDefenderX.isFinite() || !nearestDefenderY.isFinite()
         ) return false
 
-        val dx = receiverX - passButtonX
-        val dy = receiverY - passButtonY
+        // Hybrid PassMode (slice B): aim at receiver + lead. A zero
+        // (0,0) lead or a non-finite lead falls back to the receiver
+        // himself — never aim at a NaN or a degenerate lead.
+        val aimX = if (leadX.isFinite() && leadY.isFinite() && (leadX != 0f || leadY != 0f))
+            receiverX + leadX else receiverX
+        val aimY = if (leadX.isFinite() && leadY.isFinite() && (leadX != 0f || leadY != 0f))
+            receiverY + leadY else receiverY
+
+        val dx = aimX - passButtonX
+        val dy = aimY - passButtonY
 
         val primaryAngle =
             atan2(

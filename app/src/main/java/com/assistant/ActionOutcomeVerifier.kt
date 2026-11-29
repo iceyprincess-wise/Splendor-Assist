@@ -20,6 +20,13 @@ object ActionOutcomeVerifier {
     // (Pending.at, recordDispatch time) so verify() can measure the
     // dispatch→effect-observed latency — the dispatch→on-screen proxy.
     private val confirmedPreFrames = linkedMapOf<String, Triple<RuntimeFrame, ActionClass?, Long>>()
+    // Slice C (target-arrival check, observation only): the target
+    // identity + target point of each confirmed dispatch, so verify()
+    // can check whether the ball reached the named receiver. Bounded
+    // at 64 with the same FIFO eviction as confirmedPreFrames.
+    private data class TargetRecord(val targetEntityId: Int, val targetX: Float, val targetY: Float, val actionClass: ActionClass?)
+    private val confirmedTargets = linkedMapOf<String, TargetRecord>()
+    private var passArrivedCount = 0L; private var passNotArrivedCount = 0L
     // PerEngineCredit: actionId -> engine name, so verify() can attribute
     // each judged outcome to the engine that produced it. Bounded at 64,
     // same cap as confirmedPreFrames; "" is never stored ("no engine
@@ -79,6 +86,21 @@ object ActionOutcomeVerifier {
         // plus the dispatch time for the F5 latency measurement.
         if (confirmedPreFrames.size >= 64) confirmedPreFrames.remove(confirmedPreFrames.keys.first())
         confirmedPreFrames[actionId] = Triple(item.frame, phase, item.at)
+        // Slice C: record the request's target identity + target point
+        // for the arrival check in verify(). The point is the
+        // AimMotion target (the contribution's target point); endX/endY
+        // are only the direction-scaled lead, not the target. Observation only.
+        val reqTargetId = item.request.targetEntityId
+        if (reqTargetId != null) {
+            if (confirmedTargets.size >= 64) confirmedTargets.remove(confirmedTargets.keys.first())
+            val motion = item.request.aimMotion
+            confirmedTargets[actionId] = TargetRecord(
+                reqTargetId,
+                motion?.targetX ?: item.request.endX,
+                motion?.targetY ?: item.request.endY,
+                phase
+            )
+        }
         dispatched++
     }
     @Synchronized fun cancelDispatch(actionId: String) { pending.remove(actionId); actionEngines.remove(actionId); policy.cancel(actionId) }
@@ -127,6 +149,32 @@ object ActionOutcomeVerifier {
                 pre?.let { PipelineLatencyMonitor.recordEffect(it.third, now, it.first.frameId, currentFrame.frameId) }
             }
             GestureExecutionAuthority.recordEffectObserved(id, effect)
+            // Slice C (target-arrival check, observation only — no
+            // re-dispatch, no learning loop): for PASS/CROSS/THROUGH
+            // entries with a recorded target id, check whether the ball
+            // has reached the named target entity in this frame.
+            val targetRec = confirmedTargets.remove(id)
+            if (targetRec != null && (targetRec.actionClass == ActionClass.PASS ||
+                    targetRec.actionClass == ActionClass.CROSS ||
+                    targetRec.actionClass == ActionClass.THROUGH)) {
+                val targetEntity = currentFrame.entities.firstOrNull { it.id == targetRec.targetEntityId }
+                if (targetEntity != null) {
+                    val d = hypot(
+                        (currentFrame.ballX - targetEntity.x).toDouble(),
+                        (currentFrame.ballY - targetEntity.y).toDouble()
+                    ).toFloat()
+                    if (d <= 70f) {
+                        passArrivedCount++
+                        RuntimeLogger.log("PASS_ARRIVED actionId=$id targetId=${targetRec.targetEntityId} dist=$d", "FEEDBACK")
+                    } else {
+                        passNotArrivedCount++
+                        RuntimeLogger.log("PASS_NOT_ARRIVED actionId=$id targetId=${targetRec.targetEntityId} dist=$d", "FEEDBACK")
+                    }
+                } else {
+                    passNotArrivedCount++
+                    RuntimeLogger.log("PASS_NOT_ARRIVED actionId=$id targetId=${targetRec.targetEntityId} targetMissing", "FEEDBACK")
+                }
+            }
             // PerEngineCredit: attribute the judged outcome to the engine
             // that produced it. Uses `observed` (the policy macro verdict)
             // — the same signal that updates per-class reliability — not
@@ -140,9 +188,13 @@ object ActionOutcomeVerifier {
             RuntimeLogger.log("${if (observed) "Macro_State_Correlation" else "Heuristic_Gesture_Failure"} actionId=$id", "FEEDBACK")
         }
     }
-    @Synchronized fun reset() { pending.clear(); confirmedPreFrames.clear(); actionEngines.clear(); policy.reset(); dispatched = 0; macroObserved = 0; heuristicFailure = 0; effectConfirmedCount = 0; effectFailedCount = 0 }
+    // D3 rebase merge (live 8e550c43): reset() clears BOTH live's
+    // actionEngines (PerEngineCredit) AND the hybrid's confirmedTargets
+    // + arrival counters — neither reset is lost.
+    @Synchronized fun reset() { pending.clear(); confirmedPreFrames.clear(); confirmedTargets.clear(); actionEngines.clear(); policy.reset(); dispatched = 0; macroObserved = 0; heuristicFailure = 0; effectConfirmedCount = 0; effectFailedCount = 0; passArrivedCount = 0; passNotArrivedCount = 0 }
     @Synchronized fun diagnostics(): Map<String, Any> = mapOf("dispatched" to dispatched,
         "macroObserved" to macroObserved, "heuristicFailure" to heuristicFailure,
         "effectConfirmed" to effectConfirmedCount, "effectFailed" to effectFailedCount,
+        "passArrived" to passArrivedCount, "passNotArrived" to passNotArrivedCount,
         "pending" to pending.size, "evidenceKind" to "macro-state-correlation-not-internal-success")
 }

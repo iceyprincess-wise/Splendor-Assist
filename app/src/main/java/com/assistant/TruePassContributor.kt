@@ -108,13 +108,26 @@ object TruePassContributor : GameplayContributor {
             }
         }
 
+        // Hybrid PassMode (slice B) decider: receiver speed >= the
+        // existing RUN_DIRECTION_MIN threshold (50 px/s — the repo's
+        // "really moving" bar, ThroughBallLaneAnalysisEngine) means the
+        // pass is led INTO_SPACE along his run; slower means the ball
+        // goes DIRECT_TO_TARGET onto him. No receiver = DIRECT.
+        val receiverSpeed = if (bestReceiver != null) hypot(
+            bestReceiver.velocityXPerSecond.toDouble(),
+            bestReceiver.velocityYPerSecond.toDouble()
+        ).toFloat() else 0f
+        val mode = if (receiverSpeed >= ThroughBallLaneAnalysisEngine.RUN_DIRECTION_MIN_PX_PER_S)
+            PassMode.INTO_SPACE else PassMode.DIRECT_TO_TARGET
+
         val r = if (bestReceiver != null && minDistance < 120f) {
             TrueTargetPassingEngine.optimizeWithAdvancedTactics(
                 frame.ballX, frame.ballY,
                 bestReceiver.x, bestReceiver.y,
                 bestReceiver.velocityXPerSecond, bestReceiver.velocityYPerSecond,
                 frame.defenderDensity,
-                nearestDefender?.x, nearestDefender?.y
+                nearestDefender?.x, nearestDefender?.y,
+                mode = mode
             )
         } else {
             // No67-D11: retention 1.0f — the fallback target is the real
@@ -124,9 +137,24 @@ object TruePassContributor : GameplayContributor {
             TrueTargetPassingEngine.optimize(
                 frame.ballX, frame.ballY,
                 frame.passTargetX, frame.passTargetY,
-                1.0f
+                1.0f,
+                mode = mode
             )
         }
+
+        // Hybrid PassMode (slice B) race veto: if the nearest defender
+        // wins the race to the corrected point, the lane is dead — veto
+        // it (return null) instead of letting the engine's 25 px dodge
+        // move the target into a defender. The dodge stays for the
+        // non-vetoed case.
+        if (bestReceiver != null && nearestDefender != null &&
+            TrueTargetPassingEngine.defenderWinsRace(
+                frame.ballX, frame.ballY,
+                r.correctedX, r.correctedY,
+                nearestDefender.x, nearestDefender.y,
+                nearestDefender.velocityXPerSecond, nearestDefender.velocityYPerSecond
+            )
+        ) return null
 
         val authority = ((1f - r.interceptionRisk) * frame.bestLaneConfidence.coerceAtLeast(0.3f)).coerceIn(0f, 1f)
 
@@ -137,7 +165,9 @@ object TruePassContributor : GameplayContributor {
             targetY = r.correctedY,
             authority = authority,
             confidence = frame.confidence,
-            durationHintMs = 45L
+            durationHintMs = 45L,
+            targetEntityId = bestReceiver?.id,
+            mode = mode
         )
     }
 }

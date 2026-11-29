@@ -1,5 +1,7 @@
 package com.assistant
 
+import com.assistant.runtime.PassMode
+
 /**
  * Corrected pass target plus the interception risk of aiming there.
  *
@@ -24,6 +26,9 @@ package com.assistant
 data class PassingAssistResult(
     val correctedX: Float,
     val correctedY: Float,
-    val interceptionRisk: Float
+    val interceptionRisk: Float,
+    // Hybrid PassMode (slice A): default DIRECT_TO_TARGET. interceptionRisk
+    // meaning still differs per producer (see KDoc above) — unchanged.
+    val mode: PassMode = PassMode.DIRECT_TO_TARGET
 )
 
