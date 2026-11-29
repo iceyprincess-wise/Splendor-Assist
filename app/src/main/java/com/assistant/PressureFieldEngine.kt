@@ -19,7 +19,14 @@ object PressureFieldEngine {
             return PressureFieldResult(GRID_COLUMNS, GRID_ROWS, grid)
         }
 
-        val opponents = ObservedTactics.players(scene).filter { !it.isUserTeam }
+        // Fix 13 safe subset: the opponent list is NOT built — iterate the
+        // shared players() list once and skip the user team inline. The
+        // grid itself stays freshly allocated per call on purpose: the
+        // result is published via Phase3WorldStateStore (@Volatile latest)
+        // and read live by ActiveGestureController:247, so reusing the
+        // grid would mutate a published frame's state under its readers
+        // (same retention proof as #137's lane graph — full pooling UNSAFE).
+        val players = ObservedTactics.players(scene)
         for (row in 0 until GRID_ROWS) {
             for (col in 0 until GRID_COLUMNS) {
 
@@ -28,7 +35,8 @@ object PressureFieldEngine {
 
                 var pressure = 0f
 
-                opponents.forEach { player ->
+                for (player in players) {
+                    if (player.isUserTeam) continue
                     val dx = player.x - x
                     val dy = player.y - y
                     val d = sqrt(dx * dx + dy * dy).coerceAtLeast(1f)

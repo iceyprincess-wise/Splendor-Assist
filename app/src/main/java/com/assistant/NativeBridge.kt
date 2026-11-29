@@ -115,6 +115,23 @@ object NativeBridge {
         cameraProfileId: Int
     ): Int
 
+    // Fix 14: native letterbox — same geometry, sampling and 114 pad as
+    // TrainedDetectionEngine.resampleLetterbox, in C. Same return-code
+    // contract as nativePreprocessFrame (0 ok; -1 null; -2 not direct;
+    // -3 bad geometry incl. pixelStride != 4 or pad outside 0..255;
+    // -6 negative capacity; -7 src too small; -8 dst too small).
+    @JvmStatic
+    external fun nativePreprocessLetterbox(
+        src: ByteBuffer,
+        dst: ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        inputSize: Int,
+        pad: Int
+    ): Int
+
     @JvmStatic
     external fun nativeAuthorityArbitrate(
         mode: Int,

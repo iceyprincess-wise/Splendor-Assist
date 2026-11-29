@@ -120,6 +120,13 @@ object TrainedDetectionEngine {
     // retained (see header) for a future C letterbox extension.
     private const val NATIVE_STRETCH_ENABLED = false
 
+    // Fix 14: the C letterbox extension has landed
+    // (NativeBridge.nativePreprocessLetterbox) — it reproduces
+    // resampleLetterbox bit-for-bit and replaces the 640x640 Kotlin loop.
+    // On any native failure the Kotlin letterbox runs instead — never
+    // stretch (D2: stretch loses for this model).
+    private const val NATIVE_LETTERBOX_ENABLED = true
+
     // D4 cadence (STATED TUNING): at most one inference submission per
     // 500 ms; the loop itself runs back-to-back on whatever is latest.
     private const val INFERENCE_INTERVAL_MS = 500L
@@ -502,6 +509,62 @@ object TrainedDetectionEngine {
         // SPLENDOR_V14A_NATIVE_VISION_PREPROCESS_END
     }
 
+    // Fix 14: native letterbox. Same Q68-95 failure handling as
+    // resampleStretchNative (same codes, same permanent/geometry split,
+    // same shared preprocessFailures counters) — except the fallback is
+    // the Kotlin LETTERBOX, never stretch. The C function reproduces
+    // resampleLetterbox bit-for-bit (same geometry, same nearest-neighbour
+    // sampling, same 114 pad, same /255f division).
+    private fun resampleLetterboxNative(snap: FrameSnapshot) {
+        val nativeLetterboxOk: Boolean = if (snap.pixelStride == 4 && com.assistant.NativeBridge.nativePreprocessAvailable) {
+            try {
+                val preprocessCode = com.assistant.NativeBridge.nativePreprocessLetterbox(
+                    snap.buffer,
+                    inputBuffer,
+                    snap.width,
+                    snap.height,
+                    snap.rowStride,
+                    snap.pixelStride,
+                    INPUT_SIZE,
+                    com.assistant.Yolo11Decoder.LETTERBOX_PAD
+                )
+                if (preprocessCode == 0) true else {
+                    // Same handling as the stretch path (Q68-95): nonzero
+                    // codes were silently swallowed before; PERMANENT codes
+                    // (-1/-2/-6/-8 — buffers and geometry are fixed by
+                    // construction) mark the native path unavailable,
+                    // GEOMETRY codes (-3/-7) log only.
+                    preprocessFailures.incrementAndGet()
+                    if (preprocessCode != lastPreprocessCode || preprocessFailures.get() % PROOF_LOG_EVERY == 0L) {
+                        lastPreprocessCode = preprocessCode
+                        try {
+                            com.assistant.diagnostic.RuntimeLogger.log(
+                                "PREPROCESS_NATIVE_LETTERBOX_CODE=$preprocessCode failures=${preprocessFailures.get()} (w=${snap.width} h=${snap.height} rowStride=${snap.rowStride})",
+                                "NATIVE_VISION"
+                            )
+                        } catch (_: Throwable) {}
+                    }
+                    if (preprocessCode == -1 || preprocessCode == -2 || preprocessCode == -6 || preprocessCode == -8) {
+                        com.assistant.NativeBridge.markNativePreprocessUnavailable()
+                    }
+                    false
+                }
+            } catch (_: Throwable) {
+                com.assistant.NativeBridge.markNativePreprocessUnavailable()
+                false
+            }
+        } else {
+            false
+        }
+
+        if (nativeLetterboxOk) {
+            com.assistant.NativeBridge.logNativePreprocessProofOnce()
+            inputBuffer.rewind()
+        } else {
+            resampleLetterbox(snap)
+        }
+    }
+
     // One async inference on an engine-owned snapshot. Runs on the
     // dedicated loop scope — never on the vision hot path. A failure
     // here degrades to heuristic-only (the holder keeps its last good
@@ -513,7 +576,9 @@ object TrainedDetectionEngine {
         val start = System.nanoTime()
         try {
             try {
-                if (NATIVE_STRETCH_ENABLED) {
+                if (NATIVE_LETTERBOX_ENABLED) {
+                    resampleLetterboxNative(snap)
+                } else if (NATIVE_STRETCH_ENABLED) {
                     resampleStretchNative(snap)
                 } else {
                     resampleLetterbox(snap)
