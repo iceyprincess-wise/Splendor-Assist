@@ -63,6 +63,13 @@ import com.assistant.runtime.*
  * touching — the engine, the channel and the cursor are all built,
  * and the hands-off half waits on that one decision.
  *
+ * DEFECT 23 — drag-out awareness: never switch the cursor ONTO the
+ * dragged-out man (frame.draggedOutDefenderId). When choosing the
+ * desired engager, that id is skipped and the next-nearest teammate
+ * to the ball — the cover man — is preferred instead. The touch
+ * gating above is untouched by this: hands-off switch stays dead
+ * until the policy decision lands.
+ *
  * FAIL-OPEN: no cursorId → no request; no target → no request;
  * any fault → no request (whole body try/catch). The engine never
  * emits a switch it cannot aim. fastGate is deliberately permissive
@@ -148,8 +155,13 @@ object PlayerSwitchContributor : GameplayContributor {
             // Desired engager: the teammate nearest the ball, keeper
             // excluded (the keeper never carries the cursor flag, and
             // switching TO the keeper is not a defensive switch).
+            // DEFECT 23: the dragged-out man is skipped outright —
+            // never switch ONTO him; the next-nearest teammate to the
+            // ball is the cover man. draggedOutDefenderId < 0 means
+            // "undetermined" and excludes nobody.
+            val draggedOutId = frame.draggedOutDefenderId
             val desired = frame.entities
-                .filter { it.teammate && !it.isGoalkeeper }
+                .filter { it.teammate && !it.isGoalkeeper && it.id != draggedOutId }
                 .minByOrNull { distSq(it.x, it.y, frame.ballX, frame.ballY) }
                 ?: return null
             if (desired.id == cursor.id) return null
@@ -174,7 +186,8 @@ object PlayerSwitchContributor : GameplayContributor {
             lastDispatchFrameId = frame.frameId
             RuntimeLogger.log(
                 "PLAYERSWITCH cursor=$cursorId -> target=${desired.id} " +
-                    "attempt=${attempts + 1}",
+                    "attempt=${attempts + 1}" +
+                    if (draggedOutId >= 0) " draggedOut=$draggedOutId skipped" else "",
                 "PLAYERSWITCH"
             )
             return EngineContribution(

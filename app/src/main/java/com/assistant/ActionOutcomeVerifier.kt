@@ -27,6 +27,15 @@ object ActionOutcomeVerifier {
     private data class TargetRecord(val targetEntityId: Int, val targetX: Float, val targetY: Float, val actionClass: ActionClass?)
     private val confirmedTargets = linkedMapOf<String, TargetRecord>()
     private var passArrivedCount = 0L; private var passNotArrivedCount = 0L
+    // DEFECT 3 — DEFEND arrival counters (same pattern as PASS_ARRIVED
+    // above): a dispatched DEFEND counts as arrived when its defender
+    // reaches the dispatched target, or when the ball is won back.
+    // Observation only — no behaviour change, no learning loop.
+    // DEFEND_ARRIVAL_RADIUS_PX is the bar, in px: 70, the PASS_ARRIVED
+    // bar reused deliberately so both arrival signals mean the same
+    // "on the point" in the diagnostics.
+    private const val DEFEND_ARRIVAL_RADIUS_PX = 70f
+    private var defendArrivedCount = 0L; private var defendNotArrivedCount = 0L
     // PerEngineCredit: actionId -> engine name, so verify() can attribute
     // each judged outcome to the engine that produced it. Bounded at 64,
     // same cap as confirmedPreFrames; "" is never stored ("no engine
@@ -175,6 +184,38 @@ object ActionOutcomeVerifier {
                     RuntimeLogger.log("PASS_NOT_ARRIVED actionId=$id targetId=${targetRec.targetEntityId} targetMissing", "FEEDBACK")
                 }
             }
+            // DEFECT 3 (DEFEND arrival, observation only — same pattern
+            // as PASS_ARRIVED above, no re-dispatch, no learning loop):
+            // for DEFEND entries with a recorded target defender, the
+            // dispatch counts as DEFEND_ARRIVED when the defender is
+            // within DEFEND_ARRIVAL_RADIUS_PX of the dispatched target
+            // point, OR when the ball was won back (pre-frame we did
+            // not have it, this frame we do — possession change). The
+            // radius is 70 px, the same bar as PASS_ARRIVED: a defender
+            // on the dispatched point, not a defender somewhere near it.
+            // targetRec is null when the dispatch named no target
+            // entity (then nothing is observed, same as a pass with no
+            // target). A missing defender entity counts NOT_ARRIVED.
+            if (targetRec != null && targetRec.actionClass == ActionClass.DEFEND) {
+                val ballWonBack = (pre?.first?.hasBall == false) && currentFrame.hasBall
+                val defenderEntity = currentFrame.entities.firstOrNull { it.id == targetRec.targetEntityId }
+                val arrived = if (ballWonBack) {
+                    true
+                } else if (defenderEntity != null) {
+                    val d = hypot(
+                        (targetRec.targetX - defenderEntity.x).toDouble(),
+                        (targetRec.targetY - defenderEntity.y).toDouble()
+                    ).toFloat()
+                    d <= DEFEND_ARRIVAL_RADIUS_PX
+                } else false
+                if (arrived) {
+                    defendArrivedCount++
+                    RuntimeLogger.log("DEFEND_ARRIVED actionId=$id targetId=${targetRec.targetEntityId} ballWonBack=$ballWonBack", "FEEDBACK")
+                } else {
+                    defendNotArrivedCount++
+                    RuntimeLogger.log("DEFEND_NOT_ARRIVED actionId=$id targetId=${targetRec.targetEntityId} targetMissing=${defenderEntity == null}", "FEEDBACK")
+                }
+            }
             // PerEngineCredit: attribute the judged outcome to the engine
             // that produced it. Uses `observed` (the policy macro verdict)
             // — the same signal that updates per-class reliability — not
@@ -191,10 +232,11 @@ object ActionOutcomeVerifier {
     // D3 rebase merge (live 8e550c43): reset() clears BOTH live's
     // actionEngines (PerEngineCredit) AND the hybrid's confirmedTargets
     // + arrival counters — neither reset is lost.
-    @Synchronized fun reset() { pending.clear(); confirmedPreFrames.clear(); confirmedTargets.clear(); actionEngines.clear(); policy.reset(); dispatched = 0; macroObserved = 0; heuristicFailure = 0; effectConfirmedCount = 0; effectFailedCount = 0; passArrivedCount = 0; passNotArrivedCount = 0 }
+    @Synchronized fun reset() { pending.clear(); confirmedPreFrames.clear(); confirmedTargets.clear(); actionEngines.clear(); policy.reset(); dispatched = 0; macroObserved = 0; heuristicFailure = 0; effectConfirmedCount = 0; effectFailedCount = 0; passArrivedCount = 0; passNotArrivedCount = 0; defendArrivedCount = 0; defendNotArrivedCount = 0 }
     @Synchronized fun diagnostics(): Map<String, Any> = mapOf("dispatched" to dispatched,
         "macroObserved" to macroObserved, "heuristicFailure" to heuristicFailure,
         "effectConfirmed" to effectConfirmedCount, "effectFailed" to effectFailedCount,
         "passArrived" to passArrivedCount, "passNotArrived" to passNotArrivedCount,
+        "defendArrived" to defendArrivedCount, "defendNotArrived" to defendNotArrivedCount,
         "pending" to pending.size, "evidenceKind" to "macro-state-correlation-not-internal-success")
 }

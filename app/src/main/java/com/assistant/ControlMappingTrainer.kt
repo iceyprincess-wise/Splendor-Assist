@@ -641,6 +641,16 @@ object ControlMappingTrainer {
             pendingClass = -1
             return
         }
+        // TACKLE / PRESSURE_CALL (2026-11-29): discrete 20 ms taps —
+        // their duration is the tap, not a learned outcome. Same guard
+        // as THROUGH: without it they would coerce into bucket 7 and
+        // train (and be trained by) the NONE/SWITCH bucket.
+        if (phaseOrdinal == ActionClass.TACKLE.ordinal ||
+            phaseOrdinal == ActionClass.PRESSURE_CALL.ordinal
+        ) {
+            pendingClass = -1
+            return
+        }
         pendingClass = phaseOrdinal.coerceIn(0, 7)
         pendingMs = durationMs
         pendingAt = System.currentTimeMillis()
@@ -665,10 +675,14 @@ object ControlMappingTrainer {
     fun personalDuration(actionClass: ActionClass, hint: Long): Long {
         // D13: THROUGH has no outcome-learned bucket (see
         // recordDispatch) — the hint passes through unchanged.
-        // SWITCH (Phase 5, step 2): same — a switch has no
+        // SWITCH (Phase 5, step 2, live): same — a switch has no
         // outcome-learned bucket, and its ordinal (9) would
         // otherwise read NONE's bucket (7) via the coerce below.
-        if (actionClass == ActionClass.THROUGH || actionClass == ActionClass.SWITCH) return hint
+        // TACKLE / PRESSURE_CALL (2026-11-29): discrete 20 ms taps,
+        // same rule as THROUGH — no learned bucket, hint unchanged.
+        if (actionClass == ActionClass.THROUGH || actionClass == ActionClass.SWITCH ||
+            actionClass == ActionClass.TACKLE || actionClass == ActionClass.PRESSURE_CALL
+        ) return hint
         val i = actionClass.ordinal.coerceIn(0, 7)
         if (emaN[i] < 4) return hint
         val scale = (emaMs[i] / baseMs[i]).coerceIn(0.8f, 1.25f)

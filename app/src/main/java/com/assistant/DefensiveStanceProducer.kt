@@ -1,5 +1,8 @@
 package com.assistant
 
+import com.assistant.runtime.RuntimeEntity
+import kotlin.math.sqrt
+
 /**
  * L13 — Defensive Stance Producer (DefensiveStanceProducer).
  *
@@ -95,5 +98,79 @@ object DefensiveStanceProducer {
             dragOutHeld = dragOutHeld,
             dragOutGapX = dragOutGapX
         )
+    }
+
+    /**
+     * DEFECT 5 — dragged-out IDENTITY. Names WHICH defender was dragged
+     * out of the tight line, so the frame can publish his id instead of
+     * only the fact that a drag-out happened.
+     *
+     * Why this is a separate function from compute(): compute() takes a
+     * DefensiveLineResult, and computeUserLine() already discarded every
+     * identity (average/min/max X only) — no per-defender position
+     * survives into it, so no id can be recovered there. The tracked
+     * defenders live on the frame path (FrameAssembler holds the
+     * projected entities), so the assembler calls this with them and
+     * publishes the result. Producer computes, assembler publishes.
+     *
+     * Slot for each defender: X = the tight line (lineX); Y = his home
+     * slot when it is known — homeY, used ONLY for the home defender
+     * (homeDefenderId) and ONLY when homeFound is true; no home is ever
+     * invented. Every other defender is measured against the line's
+     * lateral centre (the median Y of the defenders supplied) — that
+     * measured centre, not a fabricated home, is the Y fallback, and
+     * it is also the fallback for the home defender when homeFound is
+     * false. Displacement is Euclidean over (dx, dy), so a Y-AXIS
+     * drag-out counts exactly like an X drag-out — the old X-spread
+     * > 25% check alone missed a man pulled up/down the line.
+     *
+     * A defender counts as dragged out only past the tight bound
+     * (dragOutFraction of captureWidth; default the D14 25% line
+     * bound, 30% for the midfield call). The winner is the defender
+     * furthest from his slot. gapY is his SIGNED Y displacement from
+     * his slot (current Y minus slot Y). If no defender passes the
+     * bound — or there is no line, no width, or no defenders — the
+     * result is (-1, 0f): never a guessed id.
+     */
+    data class DraggedOutResult(val defenderId: Int = -1, val gapY: Float = 0f, val gapX: Float = 0f)
+
+    fun identifyDraggedOut(
+        defenders: List<RuntimeEntity>,
+        lineX: Float,
+        lineFound: Boolean,
+        homeX: Float,
+        homeY: Float,
+        homeFound: Boolean,
+        homeDefenderId: Int?,
+        captureWidth: Float,
+        dragOutFraction: Float = MAX_LINE_SPREAD_FRACTION
+    ): DraggedOutResult {
+        if (!lineFound || captureWidth <= 0f || defenders.isEmpty()) return DraggedOutResult()
+        // Slot X is the tight line — except for the home defender,
+        // whose own home X is his line slot (homeX is that
+        // defender's position on the line, not a second line).
+        val sortedY = defenders.map { it.y }.sorted()
+        val lateralCentreY = sortedY[sortedY.size / 2]
+        val threshold = captureWidth * dragOutFraction
+        var bestId = -1
+        var bestDist = 0f
+        var bestGapY = 0f
+        var bestGapX = 0f
+        for (d in defenders) {
+            val isHomeDefender = homeFound && homeDefenderId != null && d.id == homeDefenderId
+            val slotX = if (isHomeDefender) homeX else lineX
+            val slotY = if (isHomeDefender) homeY else lateralCentreY
+            val dx = d.x - slotX
+            val dy = d.y - slotY
+            val dist = sqrt(dx * dx + dy * dy)
+            if (dist > bestDist) {
+                bestDist = dist
+                bestId = d.id
+                bestGapY = dy
+                bestGapX = dx
+            }
+        }
+        if (bestId < 0 || bestDist <= threshold) return DraggedOutResult()
+        return DraggedOutResult(defenderId = bestId, gapY = bestGapY, gapX = bestGapX)
     }
 }

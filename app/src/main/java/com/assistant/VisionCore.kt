@@ -532,7 +532,9 @@ recordReader("sceneTracker", tSceneTracker)
       CounterPressRecognitionEngine.analyze(
           scene,
           possession,
-          pressure
+          pressure,
+          frameWidth = frame.width.toFloat(),
+          frameHeight = frame.height.toFloat()
       )
 
   val buildUpRecognitionResult =

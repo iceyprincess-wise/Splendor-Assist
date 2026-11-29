@@ -97,7 +97,105 @@ object DefenseContributor : GameplayContributor {
     override val capabilities = setOf(EngineCapability.DEFENSE)
     private val outStopper = FloatArray(4)
 
+    // DEFECT 4 (beaten presser) — previous-TRUSTED-frame continuity, the
+    // only sensor: ball/owner continuity, no invented signal. Updated at
+    // the top of every trusted contribute() call, read before the store.
+    // lastNearestId = teammate nearest the ball last frame.
+    @Volatile private var lastOwnerId: Int? = null
+    @Volatile private var lastBallX: Float = 0f
+    @Volatile private var lastBallY: Float = 0f
+    @Volatile private var lastDefX: Float = 0f
+    @Volatile private var lastDefY: Float = 0f
+    @Volatile private var lastNearestId: Int? = null
+    @Volatile private var lastFrameId: Long = -1L
+    @Volatile private var lastTimestampMs: Long = 0L
+    // Beaten bars: the ball must have moved this far since last frame and
+    // the presser must have been the nearest teammate to it. 40 px ≈ a
+    // beaten duel, not a dribble touch; 500 ms bounds the frame gap so a
+    // stale pair cannot claim a beating.
+    private const val BEATEN_BALL_MOVE_PX = 40f
+    private const val BEATEN_MAX_GAP_MS = 500L
+
+    // DEFECT 16 — goalside projection. slot = a line-slot point,
+    // attacker = the ball. When the goal IS detected, the target is the
+    // point on the ball->goal line at the slot's distance from the goal:
+    // between attacker and goal, at the slot's depth (clamped to 95% of
+    // the ball-goal distance so it can never land ball-side of the
+    // carrier). When the goal is NOT detected the slot is returned
+    // unchanged — no goal position is invented, the line slot stands.
+    private fun goalsidePoint(slotX: Float, slotY: Float, frame: RuntimeFrame): Pair<Float, Float> {
+        if (!frame.goalDetected) return slotX to slotY
+        val gx = frame.goalCenterX
+        val gy = frame.goalCenterY
+        val dx = frame.ballX - gx
+        val dy = frame.ballY - gy
+        val ballDist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+        if (ballDist <= 1f) return slotX to slotY
+        val slotDist = hypot((slotX - gx).toDouble(), (slotY - gy).toDouble()).toFloat()
+        val depth = slotDist.coerceAtMost(ballDist * 0.95f)
+        return (gx + dx / ballDist * depth) to (gy + dy / ballDist * depth)
+    }
+
+    // DEFECT 4 (beaten): the presser was beaten iff, on consecutive
+    // trusted frames, the ball changed from one opponent owner to a
+    // DIFFERENT opponent owner while the controlled defender was the
+    // teammate nearest the ball, the ball moved BEATEN_BALL_MOVE_PX,
+    // and (goal known) it advanced toward our goal. An owner change
+    // alone is a normal pass; the nearest-man + advance legs are what
+    // name it a beaten presser.
+    private fun isBeaten(frame: RuntimeFrame): Boolean {
+        val prevOwner = lastOwnerId ?: return false
+        val curOwner = frame.ownerId ?: return false
+        if (prevOwner == curOwner) return false
+        if (frame.frameId <= lastFrameId) return false
+        if (frame.timestampMs - lastTimestampMs > BEATEN_MAX_GAP_MS) return false
+        if (lastNearestId != frame.defenderId) return false
+        val prevOwnerEntity = frame.entities.firstOrNull { it.id == prevOwner } ?: return false
+        val curOwnerEntity = frame.entities.firstOrNull { it.id == curOwner } ?: return false
+        if (prevOwnerEntity.teammate || curOwnerEntity.teammate) return false
+        val moved = hypot(
+            (frame.ballX - lastBallX).toDouble(),
+            (frame.ballY - lastBallY).toDouble()
+        ).toFloat()
+        if (moved <= BEATEN_BALL_MOVE_PX) return false
+        if (frame.goalDetected) {
+            val prevDist = hypot(
+                (lastBallX - frame.goalCenterX).toDouble(),
+                (lastBallY - frame.goalCenterY).toDouble()
+            ).toFloat()
+            val curDist = hypot(
+                (frame.ballX - frame.goalCenterX).toDouble(),
+                (frame.ballY - frame.goalCenterY).toDouble()
+            ).toFloat()
+            if (curDist >= prevDist) return false
+        }
+        return true
+    }
+
+    private fun storeFrame(frame: RuntimeFrame, defX: Float, defY: Float) {
+        lastOwnerId = frame.ownerId
+        lastBallX = frame.ballX
+        lastBallY = frame.ballY
+        lastDefX = defX
+        lastDefY = defY
+        lastNearestId = frame.entities.filter { it.teammate }.minByOrNull { e ->
+            (e.x - frame.ballX) * (e.x - frame.ballX) +
+                (e.y - frame.ballY) * (e.y - frame.ballY)
+        }?.id
+        lastFrameId = frame.frameId
+        lastTimestampMs = frame.timestampMs
+    }
+
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
+        // Continuity first: read the beaten verdict off the previous
+        // trusted frame before this frame is stored (storeFrame runs
+        // below, once the defender is resolved). The gates below may
+        // return null; the store still happens on trusted frames.
+        val beaten = if (frame.trusted) isBeaten(frame) else false
+        // Snapshot the beaten slot BEFORE storeFrame() overwrites it:
+        // the vacated slot is where the presser was beaten LAST frame.
+        val beatenSlotX = lastDefX
+        val beatenSlotY = lastDefY
         // No68-D-D1: gated like every other DEFEND contributor. The old
         // "UNCONDITIONAL AGGRESSIVE EXECUTION - NO GATES" fired a DEFEND
         // drag while WE had the ball (ConAI hasBall arm, bar 0.30), on
@@ -137,6 +235,7 @@ object DefenseContributor : GameplayContributor {
         val defY = defender?.y ?: frame.ballY
         val defVx = defender?.velocityXPerSecond ?: 0f
         val defVy = defender?.velocityYPerSecond ?: 0f
+        if (frame.trusted) storeFrame(frame, defX, defY)
         val screenW = com.assistant.vision.CameraProfile.captureWidthOrFallback()
         val screenH = com.assistant.vision.CameraProfile.captureHeightOrFallback()
         // No68-H-D33: the native stick rest is the trained joystick centre.
@@ -148,30 +247,67 @@ object DefenseContributor : GameplayContributor {
         // real signal is the user's touch, same as DashPressureContributor.
         val holdingPressure = (UserIntentVision.heldSlotMask() and UserIntentVision.slotBit(UserIntentVision.SLOT_DASH)) != 0
 
-        // Queue item 9 (L1): the drag-out answer. When the stance reports
-        // the line stretched past the D14 25% bound (frame.dragOutHeld),
-        // the controlled defender is ANSWERED, not left chasing the ball:
-        // he is driven to the vacated slot (frame.dragOutGapX) at his
-        // current Y. If he is the dragged-out man this is his recovery
-        // to the line; if another man was dragged out, this is the cover
-        // rotation filling the gap — one target, one joystick, either
-        // way. Authority is the same defenderDensity as the normal
-        // stopper offer, so this wins the ConAI DEFEND arm over the
-        // press (DashPressure authority is defenderDensity x pressScale
-        // <= defenderDensity, and Defense is registered first, so a tie
-        // goes to Defense). The native stopper is bypassed on purpose:
-        // a dragged-out defender must re-form the line, not chase the
-        // ball. Precedence: a broken line outranks the low-block anchor
-        // below — the block's movements assume a formed line.
+        // DEFECT 4 — cover rotation, sequenced inside the one-joystick
+        // limit. frame.draggedOutDefenderId names the dragged-out man
+        // (-1 = undetermined, never a guess); the cover assignment names
+        // the filler as the controlled defender's id (frame.defenderId,
+        // targetEntityId) + the gap slot. If the controlled man IS the
+        // dragged man this is his recovery to the line; if another man
+        // was dragged out, this is the cover rotation filling his slot —
+        // one target, one joystick, either way. Re-evaluated from fresh
+        // frame fields on the NEXT frame (no sticky state): when the
+        // line re-forms dragOutHeld clears and this branch stops firing.
+        // The SECOND man is NOT driven here: the 2v1 second man is the
+        // marking builder's Call for Pressure decision (Konami drives
+        // the arrow-marked man); this branch steers only the controlled
+        // man. DEFECT 16 — the target is GOALSIDE (goalsidePoint), not
+        // a line-slot X at the defender's current Y: slot Y is the
+        // dragged man's line-slot Y (his current Y minus his signed Y
+        // displacement, frame.dragOutGapY); when the dragged man is
+        // undetermined the fallback is the controlled defender's Y.
+        // When the goal is not detected goalsidePoint returns the line
+        // slot unchanged — no goal position is invented.
         if (frame.dragOutHeld && frame.dragOutGapX.isFinite()) {
+            val draggedOutId = frame.draggedOutDefenderId
+            val dragged = if (draggedOutId >= 0) {
+                frame.entities.firstOrNull { it.id == draggedOutId }
+            } else null
+            val slotY = if (dragged != null && frame.dragOutGapY.isFinite()) {
+                dragged.y - frame.dragOutGapY
+            } else defY
+            val (coverX, coverY) = goalsidePoint(frame.dragOutGapX, slotY, frame)
             return EngineContribution(
                 engine = engineName,
                 actionClass = ActionClass.DEFEND,
-                targetX = frame.dragOutGapX.coerceIn(0f, screenW),
-                targetY = defY.coerceIn(0f, screenH),
+                targetX = coverX.coerceIn(0f, screenW),
+                targetY = coverY.coerceIn(0f, screenH),
                 authority = frame.defenderDensity.coerceIn(0f, 1f),
                 confidence = frame.confidence,
-                durationHintMs = 40L
+                durationHintMs = 40L,
+                targetEntityId = frame.defenderId,
+                defenseMode = DefenseMode.COVER
+            )
+        }
+
+        // DEFECT 4 — beaten presser: the controlled defender was beaten
+        // (isBeaten: owner continuity above) and the line is whole, so
+        // the drag-out branch did not fire. He sequences to the vacated
+        // slot — where he was beaten (lastDefX/lastDefY) — projected
+        // GOALSIDE the same way, mode DROP (a recovery, not a cover).
+        // One frame of sequencing; the NEXT frame re-evaluates (owner
+        // stable => beaten clears => the stopper owns the frame again).
+        if (beaten) {
+            val (recX, recY) = goalsidePoint(beatenSlotX, beatenSlotY, frame)
+            return EngineContribution(
+                engine = engineName,
+                actionClass = ActionClass.DEFEND,
+                targetX = recX.coerceIn(0f, screenW),
+                targetY = recY.coerceIn(0f, screenH),
+                authority = frame.defenderDensity.coerceIn(0f, 1f),
+                confidence = frame.confidence,
+                durationHintMs = 40L,
+                targetEntityId = frame.defenderId,
+                defenseMode = DefenseMode.DROP
             )
         }
 
@@ -241,7 +377,17 @@ object DefenseContributor : GameplayContributor {
             // hard swipe (duration clamped to <= 20 ms). NaN is falsy
             // (> 0f is false), so no extra finiteness guard is needed.
             durationHintMs = if (outStopper[3].isFinite()) outStopper[3].toLong().coerceIn(15L, 85L) else 30L,
-            barge = outStopper[2] > 0f
+            barge = outStopper[2] > 0f,
+            // DEFECT 15: the stopper is a press — PRESS, honestly.
+            // targetEntityId names the defender so ActionOutcomeVerifier
+            // can observe DEFEND arrival on this offer too. DEFECT 16:
+            // the native point is NOT goalside-shifted here — the
+            // stopper matrix owns its geometry (lead + home anchor);
+            // a post-hoc shift onto the ball-goal line would break
+            // its lead. Goalside applies to the cover/recovery targets
+            // above, which this file computes itself.
+            targetEntityId = defender?.id,
+            defenseMode = DefenseMode.PRESS
         )
     }
 }

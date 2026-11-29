@@ -29,8 +29,108 @@ data class TackleWindow(
     val open: Boolean,
     /** 0..1, 1 = on top of the carrier. */
     val quality: Float,
-    val presserId: Int?
+    val presserId: Int?,
+    /**
+     * D2/D14 — BEATEN: true when this presser lost the duel vs this
+     * carrier and is inside the cooldown. The window is closed AND the
+     * contributor must NOT fall back to a base press — it must return
+     * null so the frame falls through to the cover/recovery path.
+     */
+    val beaten: Boolean = false
 )
+
+/**
+ * D2/D14 — shared beaten-state tracker for every presser in this
+ * slice (TackleTiming, Beast, Barge — and BodyWeight via Beast).
+ * One duel = one presser vs one carrier (ownerId). An attempt is
+ * recorded when a window is open (the contributor offers — the only
+ * callers of these windows are the contributors, so an open window
+ * IS the press being driven at the ball). The duel is LOST when the
+ * ball is not won AND the presser stops closing (stall) or the duel
+ * drags on (max frames): the carrier still has it, the presser is
+ * beaten. While beaten the presser must NOT re-offer through ANY
+ * window in this slice — the map is keyed by (presserId, ownerId),
+ * so a new carrier (owner change) is a new duel, and winning the
+ * ball (hasBall) wipes everything.
+ *
+ * Numbers (20 fps processed rate, 1 frame = 50 ms):
+ * - STALL_FRAMES = 3 (150 ms without closing > 1 px -> beaten)
+ * - MAX_DUEL_FRAMES = 8 (400 ms in the window without winning -> beaten)
+ * - COOLDOWN_FRAMES = 4 (200 ms of no re-offer for that presser vs that carrier)
+ *
+ * Contract for the marking builder's PRESSURE_CALL actuation: call
+ * [noteAttempt] on every frame a pressure burst is live for a
+ * presser (same call the windows make) — the same stall/max rules
+ * then judge the burst by owner continuity, and a beaten presser
+ * cannot re-offer a tackle either. Idempotent per frameId: several
+ * windows may note the same frame (Beast is called twice via
+ * BodyWeight) and it counts once.
+ */
+object BeatenPresserTracker {
+    const val STALL_FRAMES = 3
+    const val MAX_DUEL_FRAMES = 8
+    const val COOLDOWN_FRAMES = 4
+    const val CLOSE_EPSILON_PX = 1f
+
+    private data class Duel(
+        val presserId: Int, val ownerId: Int?,
+        var frames: Int, var stallFrames: Int,
+        var lastDist: Float, var lastFrameId: Long
+    )
+    private data class Beaten(val presserId: Int, val ownerId: Int?, val untilFrameId: Long)
+
+    @Volatile private var duel: Duel? = null
+    @Volatile private var beaten: Beaten? = null
+
+    fun reset() {
+        duel = null
+        beaten = null
+    }
+
+    /** True while this presser is beaten vs this frame's carrier. */
+    fun isBeaten(frame: RuntimeFrame, presserId: Int): Boolean {
+        if (frame.hasBall) {
+            reset()
+            return false
+        }
+        val b = beaten ?: return false
+        if (b.presserId != presserId || b.ownerId != frame.ownerId) return false
+        if (frame.frameId >= b.untilFrameId) {
+            beaten = null
+            return false
+        }
+        return true
+    }
+
+    /** Record one frame of a live duel. Call only when the window/burst is open. */
+    fun noteAttempt(frame: RuntimeFrame, presserId: Int, dist: Float) {
+        if (frame.hasBall) {
+            reset()
+            return
+        }
+        val cur = duel
+        if (cur != null && cur.presserId == presserId && cur.ownerId == frame.ownerId) {
+            if (frame.frameId == cur.lastFrameId) return // same frame, already noted
+            if (frame.frameId < cur.lastFrameId) {
+                reset()
+                return
+            }
+            cur.frames++
+            if (dist < cur.lastDist - CLOSE_EPSILON_PX) cur.stallFrames = 0
+            else cur.stallFrames++
+            cur.lastDist = dist
+            cur.lastFrameId = frame.frameId
+        } else {
+            duel = Duel(presserId, frame.ownerId, 1, 0, dist, frame.frameId)
+            return
+        }
+        val d = duel ?: return
+        if (d.stallFrames >= STALL_FRAMES || d.frames >= MAX_DUEL_FRAMES) {
+            beaten = Beaten(presserId, frame.ownerId, frame.frameId + COOLDOWN_FRAMES)
+            duel = null
+        }
+    }
+}
 
 object TackleTimingEngine {
 
@@ -51,6 +151,11 @@ object TackleTimingEngine {
         val presser = teammates.minByOrNull { t -> hypot(t.x - frame.ballX, t.y - frame.ballY) }
             ?: return closed
         val dist = hypot(presser.x - frame.ballX, presser.y - frame.ballY)
+        // D2/D14: a beaten presser does not re-offer — not even as a
+        // tackle-lift. The contributor reads .beaten and returns null.
+        if (BeatenPresserTracker.isBeaten(frame, presser.id)) {
+            return TackleWindow(false, 0f, presser.id, beaten = true)
+        }
         if (dist > radius) return closed
         // Closing: the presser's velocity has a component toward the ball.
         val dx = frame.ballX - presser.x
@@ -60,6 +165,10 @@ object TackleTimingEngine {
             presser.velocityYPerSecond * dy / d)
         if (closing <= 0f) return closed
         val quality = (1f - dist / radius).coerceIn(0f, 1f)
+        // D2/D14: the window is open, so the contributor will offer —
+        // record this frame of the duel (win/loss judged by owner
+        // continuity on the following frames).
+        BeatenPresserTracker.noteAttempt(frame, presser.id, dist)
         return TackleWindow(true, quality, presser.id)
     }
 }

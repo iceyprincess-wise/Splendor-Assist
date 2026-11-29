@@ -461,7 +461,8 @@ object RuntimeDecisionLoop {
     // action class already says. A future action class lands in
     // `else` and keeps the settled clamp.
     private fun isUrgentTurn(actionClass: ActionClass): Boolean = when (actionClass) {
-        ActionClass.KEEPER, ActionClass.DEFEND, ActionClass.EVADE, ActionClass.SWITCH -> true
+        ActionClass.KEEPER, ActionClass.DEFEND, ActionClass.EVADE, ActionClass.SWITCH,
+        ActionClass.TACKLE, ActionClass.PRESSURE_CALL -> true
         else -> false
     }
 
@@ -609,6 +610,51 @@ object RuntimeDecisionLoop {
             return parked
         }
         if (best == null) return null
+
+        // PRESSURE_CALL — Call for Pressure (2026-11-29): flick the
+        // Pressure button UP. Konami's Call for Pressure is a GAME
+        // COMMAND on the arrow-marked (Next Player Indicator) second
+        // man — the game drives him while the joystick steers the
+        // controlled man — so it is NOT a joystick move and must not
+        // go through the aim-origin/deflection path below (that path
+        // would flick toward the ball, not up). The swipe starts on
+        // the Pressure button (slot 1, the Match-up button — see
+        // requiredControlSlot) and flicks straight up by the standard
+        // 8%-of-min-dimension radius, at the 20 ms tap duration. The
+        // target is carried only for the dispatch log. Same
+        // slot-trained gate as every slot-routed action: an untrained
+        // slot 1 means no flick, never a joystick fallback.
+        // DECISION ownership: the marking builder decides WHEN to call
+        // (trap moment, escape-route cover, short bursts) and emits a
+        // PRESSURE_CALL contribution; this branch is only the
+        // actuation. The beaten tracker judges the burst by owner
+        // continuity (see BeatenPresserTracker.noteAttempt).
+        if (best.actionClass == ActionClass.PRESSURE_CALL) {
+            val pressureSlot = requiredControlSlot(best)
+            if (!ControlMappingTrainer.matchActive || !ControlMappingTrainer.isSlotTrained(pressureSlot)) { chooseNull.incrementAndGet(); return null }
+            val center = ControlMappingTrainer.slotCenter(pressureSlot)
+            val flickStartX = center.first * frameWidth()
+            val flickStartY = center.second * frameHeight()
+            val flickRadius = minOf(frameWidth(), frameHeight()) * 0.08f
+            val flickMotion = com.assistant.execution.AimMotion(
+                flickStartX, flickStartY, best.targetX, best.targetY,
+                0f, 0f, frame.predictedAtNanos, flickRadius, frameWidth(), frameHeight()
+            )
+            return ExecutionRequest(
+                aimMotion = flickMotion,
+                actionClass = best.actionClass,
+                source = ExecutionSource.SMART_ASSIST,
+                phase = best.actionClass.ordinal,
+                passMode = best.mode,
+                targetEntityId = best.targetEntityId,
+                engine = best.engine,
+                startX = flickStartX,
+                startY = flickStartY,
+                endX = flickStartX,
+                endY = (flickStartY - flickRadius).coerceIn(0f, frameHeight() - 1f),
+                duration = (ControlMappingTrainer.personalDuration(best.actionClass, best.durationHintMs) * executionBias(best.actionClass)).toLong().coerceIn(15L, 85L)
+            )
+        }
 
         // Contributor targets carry action-specific intent (goal, receiver, movement).
         var leadX = best.targetX
@@ -814,6 +860,22 @@ object RuntimeDecisionLoop {
         if (contribution.controlSlot != 0) contribution.controlSlot else when (contribution.actionClass) {
             ActionClass.PASS, ActionClass.CROSS -> 3
             ActionClass.SHOT -> 2
+            // TACKLE (2026-11-29): the Tackle button is slot 2 — the
+            // same physical button as Shoot in attack (trainer SlotDef
+            // 2 defend label "Tackle", ButtonMappingEngine
+            // TACKLE_SHOOT). A TACKLE offer therefore starts its swipe
+            // on the Tackle button and is gated on slot 2 trained,
+            // exactly like SHOT. DEFEND stays slot 0 (joystick drag).
+            ActionClass.TACKLE -> 2
+            // PRESSURE_CALL (2026-11-29): Call for Pressure flicks
+            // the Pressure button UP — slot 1, the Match-up button
+            // (ButtonMappingEngine MATCHUP_THROUGH, defend label
+            // "Match-up"; Match-up is the Pressure-button gesture per
+            // Konami, so that button IS the Pressure button).
+            // NOTE: trainer SLOTS defend labels say slot 1 = "Switch"
+            // — contradicted by ButtonMappingEngine + d7SlotButton;
+            // the measured engine wins, on-device check still open.
+            ActionClass.PRESSURE_CALL -> 1
             // D13: a through pass is pressed on slot 1 (Through). A
             // THROUGH contribution therefore routes from the Through
             // button and is gated on slot 1 being trained, like every
@@ -834,10 +896,13 @@ object RuntimeDecisionLoop {
      * requiredControlSlot's mapping; MOVE/EVADE are the joystick (0);
      * SWITCH is slot 3, so a switch request is held while the user
      * holds the Switch button — the user's own switch press wins.
+     * TACKLE is slot 2 and PRESSURE_CALL slot 1, so a user holding
+     * the Tackle/Pressure button suppresses the assist tap/flick on
+     * that button — the user's own press wins, like SHOT.
      */
     private fun slotForRequest(actionClass: ActionClass?): Int = when (actionClass) {
-        ActionClass.THROUGH -> 1
-        ActionClass.SHOT -> 2
+        ActionClass.THROUGH, ActionClass.PRESSURE_CALL -> 1
+        ActionClass.SHOT, ActionClass.TACKLE -> 2
         ActionClass.PASS, ActionClass.CROSS, ActionClass.SWITCH -> 3
         ActionClass.MOVE, ActionClass.EVADE -> 0
         else -> -1

@@ -517,6 +517,58 @@ object FrameAssembler {
                 targetY = overload.targetY
             )
         } else marking
+        // DEFECT 22 — DROPPED on rebase (R2): live already writes
+        // longBall/threatPriority above (keeperDecision at the top of
+        // assemble(), same source: GoalkeeperDecisionRegistry +
+        // LongBallCounterEngine.detected). Keeping this block would
+        // duplicate the locals in this scope (compile error). The
+        // enriched copy below still sets longBall/threatPriority —
+        // now from live's locals.
+        // DEFECT 5 — dragged-out identity (producer computes, assembler
+        // publishes). Projected entities: the frame's own positions.
+        // Keeper excluded: the keeper is never the dragged-out defender.
+        val dragOut = try {
+            DefensiveStanceProducer.identifyDraggedOut(
+                defenders = frame.entities.filter { it.teammate && !it.isGoalkeeper },
+                lineX = world.defensiveStance.lineX,
+                lineFound = world.defensiveStance.found,
+                homeX = world.defenderHome.x,
+                homeY = world.defenderHome.y,
+                homeFound = world.defenderHome.found,
+                homeDefenderId = frame.defenderId,
+                captureWidth = frame.captureWidth
+            )
+        } catch (_: Throwable) { DefensiveStanceProducer.DraggedOutResult() }
+        // Midfield analogue of the drag-out pair, against the measured
+        // midfield line (fallback: the stance midfield). 30% bound
+        // (D14 midfield). -1/0f when no midfield line or no band man.
+        val midfieldDragOut = try {
+            val midLineX = when {
+                world.midfieldLine.found -> world.midfieldLine.averageX
+                world.defensiveStance.found -> world.defensiveStance.midfieldX
+                else -> Float.NaN
+            }
+            if (!midLineX.isFinite()) DefensiveStanceProducer.DraggedOutResult()
+            else {
+                val band = frame.entities.filter { it.teammate && !it.isGoalkeeper &&
+                    if (world.midfieldLine.found) it.x in world.midfieldLine.minX..world.midfieldLine.maxX
+                    else kotlin.math.abs(it.x - midLineX) <= world.defensiveStance.midfieldSpread }
+                DefensiveStanceProducer.identifyDraggedOut(
+                    defenders = band,
+                    lineX = midLineX,
+                    lineFound = true,
+                    homeX = 0f, homeY = 0f, homeFound = false, homeDefenderId = null,
+                    captureWidth = frame.captureWidth,
+                    dragOutFraction = DefensiveStanceProducer.MAX_MIDFIELD_SPREAD_FRACTION
+                )
+            }
+        } catch (_: Throwable) { DefensiveStanceProducer.DraggedOutResult() }
+        // Unmarked opponents: opponent entities with no marking
+        // assignment this frame (marking plan computed just above).
+        val markedOpponentIds = markingWithOverload.map { it.opponentId }.toSet()
+        val unmarkedOpponentIds = frame.entities
+            .filter { !it.teammate && it.id !in markedOpponentIds }
+            .map { it.id }
         val enriched = frame.copy(
             matchMinute = matchState.minute,
             matchScoreFor = matchState.scoreFor,
@@ -531,7 +583,20 @@ object FrameAssembler {
             // live frame names which side the overload favours.
             centralControl = world.centralOverloadDetectionResult.centralControl,
             leftWingAdvantage = world.wingOverloadDetectionResult.leftWingAdvantage,
-            rightWingAdvantage = world.wingOverloadDetectionResult.rightWingAdvantage
+            rightWingAdvantage = world.wingOverloadDetectionResult.rightWingAdvantage,
+            // DEFECT 22: the long-ball signal + keeper threat priority.
+            longBall = longBall,
+            threatPriority = threatPriority,
+            // DEFECT 5: the dragged-out defender's id + goalside gap Y.
+            draggedOutDefenderId = dragOut.defenderId,
+            dragOutGapY = dragOut.gapY,
+            // Midfield drag-out pair + the unmarked-opponent list.
+            // defenseMode stays the HOLD default: no producer sets it
+            // in this slice (mode contributors own it). switchCandidateId
+            // stays -1: BLOCKED, no arrow signal exists (see frame).
+            midfieldDragOutDefenderId = midfieldDragOut.defenderId,
+            midfieldDragOutGapX = midfieldDragOut.gapX,
+            unmarkedOpponentIds = unmarkedOpponentIds
         )
         lastFrame = enriched
         // CURSOR-ID (Phase 5): the first consumer hook is observation
@@ -622,8 +687,18 @@ object FrameAssembler {
             "centralControl" to f.centralControl,
             "leftWingAdvantage" to f.leftWingAdvantage,
             "rightWingAdvantage" to f.rightWingAdvantage,
-            // CURSOR-ID (Phase 5, step 1): the ring identity on the
-            // frame (-1 = no ring this frame) + whether the named
+            // Defence contract: dragged-out identity (D5), frame mode,
+            // switch candidate (BLOCKED, -1 until the arrow reader
+            // exists). longBall/threatPriority are published above
+            // (live writer, RecoveryTurnPush section) — not repeated.
+            "draggedOutDefenderId" to f.draggedOutDefenderId,
+            "dragOutGapY" to f.dragOutGapY,
+            "defenseMode" to f.defenseMode.name,
+            "midfieldDragOutDefenderId" to f.midfieldDragOutDefenderId,
+            "unmarkedOpponents" to f.unmarkedOpponentIds.size,
+            "switchCandidateId" to f.switchCandidateId,
+            // CURSOR-ID (Phase 5, step 1, live): the ring identity on
+            // the frame (-1 = no ring this frame) + whether the named
             // defender is the cursor player.
             "cursorId" to (f.cursorId ?: -1),
             "cursorIsDefender" to (f.cursorId != null && f.cursorId == f.defenderId)

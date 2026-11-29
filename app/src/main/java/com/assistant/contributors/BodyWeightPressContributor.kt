@@ -1,5 +1,6 @@
 package com.assistant.contributors
 
+import com.assistant.BeatenPresserTracker
 import com.assistant.BodyWeightPressEngine
 import com.assistant.runtime.*
 
@@ -70,5 +71,9 @@ object BodyWeightPressContributor : GameplayContributor {
         wasOpen = false
         lastLeanFrames = 0
         BodyWeightPressEngine.reset()
+        // D2/D14: the lean is a sustained DEFEND hold, not a tap, so it
+        // keeps its class — but it reuses Beast's window, so a beaten
+        // presser closes the lean through the beast-closed path above.
+        BeatenPresserTracker.reset()
     }
 }

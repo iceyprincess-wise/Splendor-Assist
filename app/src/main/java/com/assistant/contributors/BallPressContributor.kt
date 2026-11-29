@@ -1,5 +1,6 @@
 package com.assistant.contributors
 
+import com.assistant.BeatenPresserTracker
 import com.assistant.StaminaEngine
 import com.assistant.TackleTimingEngine
 import com.assistant.runtime.*
@@ -33,8 +34,17 @@ object BallPressContributor : GameplayContributor {
         // an open tackle window turns the press into a tackle at the
         // right moment — authority lifts toward 0.90 and the duration
         // shortens, so the press becomes the tackle instead of a jog.
+        // D2/D14: a BEATEN presser offers nothing — not even the base
+        // press (driving him at the ball again IS the blind re-offer).
+        // The frame falls through to the cover/recovery path.
+        // TACKLE TAP (2026-11-29): the tackle is a real tap of the
+        // Tackle button (slot 2, same button as Shoot in attack) —
+        // ActionClass.TACKLE routes from the slot centre, gated on
+        // slot 2 trained, like SHOT. The base press stays a DEFEND
+        // joystick drag: that drag IS the run at the carrier.
         val staminaScale = StaminaEngine.pressScale(frame)
         val tackle = TackleTimingEngine.window(frame)
+        if (tackle.beaten) return null
         val authority = if (tackle.open) {
             (0.55f + 0.35f * tackle.quality).coerceIn(0f, 1f)
         } else {
@@ -43,12 +53,16 @@ object BallPressContributor : GameplayContributor {
 
         return EngineContribution(
             engine = engineName,
-            actionClass = ActionClass.DEFEND,
+            actionClass = if (tackle.open) ActionClass.TACKLE else ActionClass.DEFEND,
             targetX = frame.ballX.coerceAtLeast(0f),
             targetY = frame.ballY.coerceAtLeast(0f),
             authority = authority,
             confidence = frame.confidence,
             durationHintMs = if (tackle.open) 20L else 35L
         )
+    }
+
+    override fun reset() {
+        BeatenPresserTracker.reset()
     }
 }

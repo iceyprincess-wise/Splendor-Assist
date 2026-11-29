@@ -15,11 +15,33 @@ object PressingRecognitionEngine {
     // values. The inversion itself stands, but the margins are thin
     // (0.394 vs 0.406) — the ball-cell metric, not the size of the gap, is
     // what makes the fix principled.
-    // The fix keeps the same 0.4 threshold and the same compactness gate,
-    // but applies them to the pressure AT THE BALL (the cell the ball sits
-    // in): a press means opponents close to the ball. When the ball is not
-    // visible there is nothing to judge pressing against, so the result is
-    // the default (not detected). Default args keep old callers compiling.
+    // D11 (verified): the COMPACTNESS half of the gate was inverted too,
+    // and for a separate reason. TeamShapeEngine.computeFor sets
+    // compactness = sqrt(width^2 + depth^2) — the bounding-box diagonal
+    // of ALL tracked players of BOTH teams (VisionCore passes
+    // TeamShapeEngine.compute(scene), no team filter) — i.e. a SPREAD in
+    // pixels, larger = more spread. The native
+    // nativeDefensiveCompactness (native_tactical_engines.c) only rescales
+    // it: r[2] = teamShapeCompactness / screen diagonal, coerced [0,1].
+    // So DefensiveCompactnessResult.compactness is a normalised
+    // ALL-PLAYERS SPREAD, and `compactness > 0.55` demanded the whole
+    // pitch span > 55% of the screen diagonal — it fired on spread-out
+    // play and VETOED a genuine collapsed press, the one shape whose
+    // spread is small. The opponent-compactness-around-the-ball
+    // measurement is the ball-cell pressure itself: PressureFieldEngine
+    // builds the grid from OPPONENTS ONLY (1/d kernel, max-normalised),
+    // so the ball cell is opponent density at the ball — replicated
+    // 288x640/8x6: concentrated press 0.79, spread shape 0.36, single
+    // far opponent 0.09, single tight opponent 0.69. A 3x3
+    // neighbourhood-mass share was tried as a second condition and
+    // REJECTED: a genuine 3-man partial press scores 0.22 against a
+    // spread shape's 0.17 — too thin a margin for any threshold — because
+    // the share penalises opponents elsewhere on the pitch; it measures
+    // the rest of the field, not the press. The spread VALUE therefore no longer gates
+    // anything; the gate is the ball-cell pressure alone. The
+    // `compactness` parameter stays (caller-compatible) and its
+    // CONFIDENCE — a confidence, not the spread value — still feeds the
+    // confidence blend below. Default args keep old callers compiling.
     fun analyze(
         pressure: PressureFieldResult,
         compactness: DefensiveCompactnessResult,
@@ -40,6 +62,11 @@ object PressingRecognitionEngine {
         val measuredPressure = pressure.cellPressureAt(ballX, ballY, frameWidth, frameHeight)
         if (!formation.found || !compactness.compactness.isFinite()) return PressingRecognitionResult()
         val confidence = (formation.confidence.coerceIn(0f,1f) + compactness.confidence.coerceIn(0f,1f) + measuredPressure) / 3f
-        return PressingRecognitionResult(measuredPressure > 0.4f && compactness.compactness > 0.55f, confidence)
+        // D11: the inverted all-players spread gate is gone (see header).
+        // Pressing = opponents compact around the ball, measured by the
+        // opponents-only ball-cell pressure. compactness.confidence above
+        // is a confidence, not the spread value — the spread value itself
+        // is deliberately not read here.
+        return PressingRecognitionResult(measuredPressure > 0.4f, confidence)
     }
 }

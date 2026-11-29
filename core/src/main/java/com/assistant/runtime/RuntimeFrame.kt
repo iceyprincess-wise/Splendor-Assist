@@ -6,7 +6,25 @@ package com.assistant.runtime
 // (ControlMappingTrainer recordDispatch/personalDuration), so a shift
 // would renumber every existing class. The switch direction is the
 // contribution's target point; the game picks the target player.
-enum class ActionClass { PASS, SHOT, CROSS, DEFEND, EVADE, KEEPER, MOVE, NONE, THROUGH, SWITCH }
+enum class ActionClass { PASS, SHOT, CROSS, DEFEND, EVADE, KEEPER, MOVE, NONE, THROUGH, SWITCH,
+    /*
+     * TACKLE / PRESSURE_CALL (defence actuations, 2026-11-29): appended
+     * LAST — never insert mid-enum (ordinals are ExecutionRequest.phase).
+     * TACKLE = tap the Tackle button (slot 2, the Shoot button in attack
+     * — ControlMappingTrainer SlotDef 2 defend label "Tackle",
+     * ButtonMappingEngine TACKLE_SHOOT). PRESSURE_CALL = Call for
+     * Pressure: flick the Pressure button UP (slot 1 — the Match-up
+     * button, ButtonMappingEngine MATCHUP_THROUGH defend label
+     * "Match-up", the Pressure-button gesture per Konami; the game
+     * drives the arrow-marked second man while the joystick steers
+     * the controlled man). Both route through requiredControlSlot
+     * (TACKLE -> 2, PRESSURE_CALL -> 1) and are gated on the slot
+     * being trained, like SHOT/THROUGH. NOTE the SLOTS defend labels
+     * disagree with ButtonMappingEngine on slots 1/3 (SLOTS says slot
+     * 1 defend = "Switch"); the measured engine + d7SlotButton win
+     * for centres — on-device dispatch-log check still open.
+     */
+    TACKLE, PRESSURE_CALL }
 enum class EngineCapability { ATTACK, DEFENSE, MOVEMENT, PASSING, KEEPER, SUPPORT }
 
 /**
@@ -27,6 +45,14 @@ enum class CrossType { NONE, PASS, SHOT, HEAD, OPPONENT_PUNCH }
  * THROUGH_SPACE = through ball into space for a runner.
  */
 enum class PassMode { DIRECT_TO_TARGET, INTO_SPACE, THROUGH_SPACE }
+
+/**
+ * Shared frame contract: the defensive mode a contribution is issued
+ * under. PRESS = step to the ball; HOLD = hold the stance slot;
+ * DROP = drop toward our goal; COVER = cover the vacated gap.
+ * Default HOLD keeps every existing contributor compiling unchanged.
+ */
+enum class DefenseMode { PRESS, HOLD, DROP, COVER }
 
 /* Immutable per-capture snapshot. The only frame input a gameplay engine may read; engines may also consult world state and device buses. */
 /* Per-zone body count. Owned by FrameAssembler; read-only to engines. */
@@ -349,7 +375,60 @@ data class RuntimeFrame(
      * cursorId above, so positional RuntimeFrame construction in
      * tests keeps working.
      */
-    val isDashing: Boolean = false
+    val isDashing: Boolean = false,
+    /*
+     * Shared frame contract (defence batch): all defaulted, appended
+     * last so positional RuntimeFrame construction in tests keeps
+     * working. draggedOutDefenderId/dragOutGapY are computed by
+     * DefensiveStanceProducer.identifyDraggedOut and published by
+     * FrameAssembler (DEFECT 5): the dragged-out defender's id
+     * (-1 = undetermined, never a guess) and his signed Y displacement
+     * from his line slot. unmarkedOpponentIds are the opponents with
+     * no marking assignment this frame (FrameAssembler, from the
+     * marking plan). defenseMode is the frame-level defensive mode
+     * (default HOLD; no producer sets it in this slice — the mode
+     * contributors own it). midfieldDragOutGapX/Id are the midfield
+     * analogue of the drag-out pair, measured against the midfield
+     * line the same way (-1/0f when no midfield drag-out).
+     * Readers: draggedOutDefenderId — PlayerSwitchContributor (D23,
+     * never switches onto him); dragOutGapY — DefenseContributor
+     * (sibling, owns the gap cover); unmarkedOpponentIds —
+     * DefenseContributor/MarkingEngine (siblings, marking coverage);
+     * defenseMode — sibling defence contributors per the shared
+     * contract; midfieldDragOut* — MidfieldHoldContributor (sibling).
+     */
+    val draggedOutDefenderId: Int = -1,
+    val dragOutGapY: Float = 0f,
+    val unmarkedOpponentIds: List<Int> = emptyList(),
+    val defenseMode: DefenseMode = DefenseMode.HOLD,
+    val midfieldDragOutGapX: Float = 0f,
+    val midfieldDragOutDefenderId: Int = -1,
+    /*
+     * Ed's 2v1 correction (2026-11-29 ~15:20 WAT): the second man in a
+     * 2v1 is the player showing the BROWN ARROW marker — the
+     * next-switch candidate (a switch lands on the arrow-marked
+     * player). Konami calls it the "Next Player Indicator".
+     * BLOCKED, default -1, NOT wired: no such signal exists
+     * anywhere in this tree (zero hits for arrow / switchCandidate /
+     * nextSwitch / brown across app/ + core/; the only related signal
+     * is the BLUE indicator ring — PlayerDetector → cursorId — which
+     * names the CURRENT player, not the next-switch one). Nothing is
+     * faked here. What is needed: a reader for the INTERNAL switch
+     * candidate — the arrow is only a display toggle (Extras > Game
+     * Settings > Play Settings > Match Screen > Next Player
+     * Indicator), so if the user turns it off the arrow disappears
+     * while the candidate still exists internally; a vision read of
+     * the drawn arrow alone is toggle-fragile. The robust route is
+     * internal-candidate tracking (predict the game's next-switch
+     * target, e.g. from cursor + nearest-to-ball), with a
+     * PlayerDetector-style arrow-blob read as the fallback when the
+     * indicator is on (carried as a TrackedPlayer flag through
+     * SceneTracker → FrameAssembler like isControlled/cursorId).
+     * Until that reader exists, the marking builder's 2v1 marking builder's 2v1
+     * alternation cannot identify the arrow man from the frame.
+     * Reader (once live): PlayerSwitchContributor / marking 2v1 logic.
+     */
+    val switchCandidateId: Int = -1
 ) {
     // RF-D1/RF-D2: the old gate trusted a frame with a 0x0 capture size
     // (reachable before the camera profile populates), a confidence above
@@ -398,7 +477,16 @@ data class EngineContribution(
      * a short hard swipe, distinguished from an ordinary DEFEND drag
      * by this flag.
      */
-    val barge: Boolean = false
+    val barge: Boolean = false,
+    /*
+     * Shared frame contract: the defensive mode this contribution is
+     * issued under (PRESS/HOLD/DROP/COVER). Default HOLD — every
+     * existing constructor call compiles unchanged. NOTE: the
+     * parameter is named `defenseMode`, NOT `mode` — `mode` is
+     * already taken on this class by PassMode (the hybrid pass
+     * mode); a second `mode` parameter would not compile.
+     */
+    val defenseMode: DefenseMode = DefenseMode.HOLD
 ) {
     val weight: Float
         get() = authority.coerceIn(0f, 1f) * confidence.coerceIn(0f, 1f)

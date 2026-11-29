@@ -72,6 +72,9 @@ object BeastTackleEngine {
         val presser = teammates.minByOrNull { t -> hypot(t.x - frame.ballX, t.y - frame.ballY) }
             ?: return closed("no-presser")
         val dist = hypot(presser.x - frame.ballX, presser.y - frame.ballY)
+        // D2/D14: beaten presser (shared tracker — a tackle loss
+        // blocks the beast re-offer too). New carrier = new duel.
+        if (BeatenPresserTracker.isBeaten(frame, presser.id)) return closed("beaten-cooldown")
         if (dist > radius) return closed("out-of-range")
         // RISK GATE 1 — from behind.
         val ax = frame.ballX - presser.x
@@ -109,6 +112,8 @@ object BeastTackleEngine {
                 else frame.ballX < frame.captureWidth / 3f
             if (ownThird) return closed("own-third-no-line")
         }
+        // D2/D14: open window = the offer goes out; record the duel frame.
+        BeatenPresserTracker.noteAttempt(frame, presser.id, dist)
         return BeastWindow(true, "", presser.id)
     }
 }

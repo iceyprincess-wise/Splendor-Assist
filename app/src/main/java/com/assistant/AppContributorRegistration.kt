@@ -19,7 +19,7 @@ object AppContributorRegistration {
     // registry EMPTY (proven by Ed's 2026-11-18 logs: 43 != 44, Gens 1-13).
     // Rebase onto live 8e550c43 (60: PlayerSwitch, AutoEngage,
     // RecoveryTurnPush) + hybrid TrueThroughPass, TrueShotPass = 62.
-    const val EXPECTED_CONTRIBUTOR_COUNT = 62
+    const val EXPECTED_CONTRIBUTOR_COUNT = 65
 
     // HIGH: Completeness invariant - explicit set of expected names
     private val EXPECTED_CONTRIBUTOR_NAMES = setOf(
@@ -65,7 +65,12 @@ object AppContributorRegistration {
         // Hybrid PassMode rebase: TrueThroughPass (through ball onto
         // the target's predicted position), TrueShotPass (target-locked
         // driven pass). Count 60 -> 62 with them.
-        "TrueThroughPass", "TrueShotPass"
+        "TrueThroughPass", "TrueShotPass",
+        // Defence fix (2026-11-29): OurInterception (our defenders
+        // intercepting their passes, race veto), SecondBall (loose ball),
+        // Transition (turnover counter-press / regain hold / pivot).
+        // Count 62 -> 65 with them.
+        "OurInterception", "SecondBall", "Transition"
     )
 
     private val state = AtomicReference(RegistrationState.IDLE)
@@ -190,10 +195,13 @@ object AppContributorRegistration {
                         com.assistant.contributors.AnticipationContributor,
                         com.assistant.contributors.PlayerSwitchContributor,
                         com.assistant.contributors.AutoEngageContributor,
-                        com.assistant.contributors.RecoveryTurnPushContributor
+                        com.assistant.contributors.RecoveryTurnPushContributor,
+                        com.assistant.contributors.OurInterceptionContributor,
+                        com.assistant.contributors.SecondBallContributor,
+                        com.assistant.contributors.TransitionContributor
                     )
 
-                    // MEDIUM: Runtime assertion for 62-contributor contract
+                    // MEDIUM: Runtime assertion for 65-contributor contract
                     check(allContributors.size == EXPECTED_CONTRIBUTOR_COUNT) {
                         "CRITICAL: Hardcoded contributor list size (${allContributors.size}) != expected ($EXPECTED_CONTRIBUTOR_COUNT)"
                     }

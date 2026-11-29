@@ -53,13 +53,14 @@ object FrameEffectVerifier {
                 ownerChanged || possessionFlipped || moved > 8f
             ActionClass.MOVE, ActionClass.EVADE ->
                 moved > 2f
-            ActionClass.KEEPER, ActionClass.DEFEND ->
-                moved > 4f || possessionFlipped
-            // SWITCH (Phase 5, step 2): a switch moves the cursor,
-            // not the ball — no ball-effect expectation, so it shares
-            // the NONE arm's generic check.
-            ActionClass.NONE, ActionClass.SWITCH, null ->
-                moved > 2f || ownerChanged
+            // TACKLE / PRESSURE_CALL (2026-11-29): a tackle tap or a
+            // pressure flick counts as an effect when the ball moves
+            // or possession flips, like any DEFEND action. SWITCH stays
+            // in the NONE arm as live has it (Phase 5, step 2: a switch
+            // moves the cursor, not the ball — generic check).
+            ActionClass.KEEPER, ActionClass.DEFEND,
+            ActionClass.TACKLE, ActionClass.PRESSURE_CALL -> moved > 4f || possessionFlipped
+            ActionClass.NONE, ActionClass.SWITCH, null -> moved > 2f || ownerChanged
         }
     }
 }

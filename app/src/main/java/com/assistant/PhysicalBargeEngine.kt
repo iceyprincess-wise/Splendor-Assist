@@ -58,6 +58,8 @@ object PhysicalBargeEngine {
         val presser = teammates.minByOrNull { t -> hypot(t.x - frame.ballX, t.y - frame.ballY) }
             ?: return closed
         val dist = hypot(presser.x - frame.ballX, presser.y - frame.ballY)
+        // D2/D14: beaten presser (shared tracker) does not re-offer.
+        if (BeatenPresserTracker.isBeaten(frame, presser.id)) return closed
         if (dist > radius) return closed
         // From-behind check: approach vector (presser -> carrier) dotted
         // with the carrier's motion. The carrier's motion is the ball
@@ -72,6 +74,8 @@ object PhysicalBargeEngine {
                 (ay / aLen) * (frame.ballVelocityYPerSecond / mLen)
             if (dot > FROM_BEHIND_DOT) return closed
         }
+        // D2/D14: open window = the offer goes out; record the duel frame.
+        BeatenPresserTracker.noteAttempt(frame, presser.id, dist)
         return BargeWindow(true)
     }
 }
