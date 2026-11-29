@@ -474,12 +474,25 @@ object PostPairReader {
 
         // 1. Post-like mask over the whole frame (mirror postlike).
         val like = BooleanArray(w * h)
-        for (y in 0 until h) {
-            val rowBase = y.toLong() * stride
-            for (x in 0 until w) {
-                val idx = (rowBase + x.toLong() * pixelStride).toInt()
-                if (idx < 0 || idx + 2 >= b.limit()) continue
-                like[y * w + x] = isPostPixel(b, idx)
+        // #122 (gap 8): the mask scan runs in native C/NEON
+        // (NativeBridge.nativePostMask, one call per frame). Any native
+        // failure (missing method, non-direct buffer, bad geometry)
+        // falls through to the Kotlin loop below, which is byte-identical
+        // to the pre-#122 scan — the downstream bars / pair code is
+        // untouched and never sees which path produced the mask.
+        val nativeOk = try {
+            NativeBridge.nativePostMask(b, w, h, stride, pixelStride, like) >= 0
+        } catch (_: Throwable) {
+            false
+        }
+        if (!nativeOk) {
+            for (y in 0 until h) {
+                val rowBase = y.toLong() * stride
+                for (x in 0 until w) {
+                    val idx = (rowBase + x.toLong() * pixelStride).toInt()
+                    if (idx < 0 || idx + 2 >= b.limit()) continue
+                    like[y * w + x] = isPostPixel(b, idx)
+                }
             }
         }
 

@@ -182,6 +182,24 @@ object NativeBridge {
         outputBlobs: IntArray
     ): Int
 
+    // #122 (gap 8, first native piece): the goal reader's postlike mask
+    // (PostPairReader step 1) in native C/NEON — one call per frame,
+    // never per-pixel. Returns the postlike count (>= 0) or a negative
+    // error code; on any negative code or throw the Kotlin scan runs
+    // instead (fail-open). The mask is written into `out` in place.
+    // NOT in the RegisterNatives table (name lookup, like 21 of 24
+    // methods) — a signature mistake here must never fail the whole
+    // library load (the no58 lesson).
+    @JvmStatic
+    external fun nativePostMask(
+        buffer: java.nio.ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        out: BooleanArray
+    ): Int
+
     // Phase 2 (detection stack #3, native_shot_scan): the full-res
     // zero-alloc gauge-pixel scan. C owns only the loop; the gaugeModel
     // (7 floats per rule: rLo, rHi, gLo, gHi, bLo, bHi, score) and the
