@@ -339,14 +339,14 @@ class FutureRoomsActivity : AppCompatActivity() {
      * string is the wrong seam for a value the enum already carries.)
      */
     private fun captureBackendLine(): String = when (CaptureAuthority.currentBackend) {
-        CaptureAuthority.CaptureBackend.MEDIA_PROJECTION -> "MediaProjection — full rate"
+        CaptureAuthority.CaptureBackend.MEDIA_PROJECTION -> if (CaptureAuthority.hasFrames()) "MediaProjection — full rate" else "MediaProjection — starting, no frames yet"
         CaptureAuthority.CaptureBackend.SCREENCAP -> "screencap ~1 fps (fallback)"
         CaptureAuthority.CaptureBackend.NONE -> "no capture"
     }
 
     /** The pill text for the live capture backend — one branch per value. */
     private fun captureBackendPill(): String = when (CaptureAuthority.currentBackend) {
-        CaptureAuthority.CaptureBackend.MEDIA_PROJECTION -> "FULL RATE"
+        CaptureAuthority.CaptureBackend.MEDIA_PROJECTION -> if (CaptureAuthority.hasFrames()) "FULL RATE" else "STARTING"
         CaptureAuthority.CaptureBackend.SCREENCAP -> "~1 FPS"
         CaptureAuthority.CaptureBackend.NONE -> "NONE"
     }
@@ -415,7 +415,7 @@ class FutureRoomsActivity : AppCompatActivity() {
             pill = if (shellBound) "READY" else "UNAVAILABLE",
             pillColor = if (shellBound) ThemeTokens.SUCCESS else "#FFC107".toColorInt())
         val captureIsFullRate =
-            CaptureAuthority.currentBackend == CaptureAuthority.CaptureBackend.MEDIA_PROJECTION
+            CaptureAuthority.currentBackend == CaptureAuthority.CaptureBackend.MEDIA_PROJECTION && CaptureAuthority.hasFrames()
         cardRow(root, "Capture backend", captureBackendLine(),
             dotColor = if (captureIsFullRate) ThemeTokens.SUCCESS else "#FFC107".toColorInt(),
             pill = captureBackendPill(),
@@ -426,7 +426,7 @@ class FutureRoomsActivity : AppCompatActivity() {
             dotColor = if (lastView == null) "#FFC107".toColorInt() else ThemeTokens.SUCCESS,
             pill = if (lastView == null) "NOT COLLECTED" else "COLLECTED",
             pillColor = if (lastView == null) "#FFC107".toColorInt() else ThemeTokens.SUCCESS)
-        for (step in ShizukuSetupGuide.steps(shizukuState)) {
+        for (step in ShizukuSetupGuide.steps(shizukuState, shellBound)) {
             val mark = if (step.done) "✓" else "○"
             text(root, "   $mark ${step.title}", 11f, color = ThemeTokens.TEXT)
             text(root, "      ${step.detail}", 11f, color = ThemeTokens.TEXT_MUTED)

@@ -47,7 +47,7 @@ data class ShizukuSetupStep(
  */
 object ShizukuSetupGuide {
 
-    fun steps(state: ShizukuConnectionState): List<ShizukuSetupStep> {
+    fun steps(state: ShizukuConnectionState, shellBound: Boolean = false): List<ShizukuSetupStep> {
         val installed = state != ShizukuConnectionState.NOT_INSTALLED
         val serverUp = installed && state != ShizukuConnectionState.SERVER_STOPPED
         val granted = state == ShizukuConnectionState.READY
@@ -75,8 +75,11 @@ object ShizukuSetupGuide {
             ),
             ShizukuSetupStep(
                 title = "Ready",
-                detail = "Shell commands (dumpsys, svc, cmd wifi, ping) run as shell uid 2000.",
-                done = granted
+                detail = if (shellBound)
+                    "Shell commands (dumpsys, svc, cmd wifi, ping) run as shell uid 2000."
+                else
+                    "Permission granted, but the shell service is not bound yet — it binds on the next command or monitor tick.",
+                done = granted && shellBound
             )
         )
     }

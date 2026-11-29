@@ -1,5 +1,5 @@
 // Root build file — intentionally minimal (No53-D1).
-// - Plugin VERSIONS live here and only here: AGP 8.2.2 and Kotlin 1.9.22.
+// - Plugin VERSIONS live here and only here: AGP 8.9.1 and Kotlin 2.0.20.
 //   Both modules apply their plugins WITHOUT versions and inherit these.
 // - REPOSITORIES live in settings.gradle.kts (pluginManagement +
 //   dependencyResolutionManagement, FAIL_ON_PROJECT_REPOS). Do NOT add a

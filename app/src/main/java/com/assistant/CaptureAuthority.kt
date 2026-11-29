@@ -82,6 +82,7 @@ object CaptureAuthority {
     @Volatile private var startedMs = 0L
     @Volatile private var appContext: Context? = null
     @Volatile private var lastTickFrameId = -1L
+    @Volatile private var framesSeen = false
     @Volatile private var lastScreencapSubmitMs = 0L
     @Volatile private var screencapSinceMs = 0L
     @Volatile private var lastHealRetryMs = 0L
@@ -103,6 +104,10 @@ object CaptureAuthority {
     private var rgbaBytes: ByteArray? = null
     private var rgbaPixels: IntArray? = null
     private var rgbaScratchGeometry: Pair<Int, Int>? = null
+
+    /** True once at least one frame has arrived from the active backend. */
+    @JvmStatic
+    fun hasFrames(): Boolean = framesSeen
 
     /** Per-backend staleness threshold for the ACTIVE backend. */
     @JvmStatic
@@ -194,6 +199,7 @@ object CaptureAuthority {
         try { ShizukuShellExecutor.ensureShellBound() } catch (_: Throwable) { }
         val now = System.currentTimeMillis()
         val frame = try { FrameAssembler.current() } catch (_: Throwable) { null }
+        if (frame != null) framesSeen = true
         val frameId = frame?.frameId ?: -1L
         val framesThisTick = if (lastTickFrameId < 0L || frameId < 0L) 0L else frameId - lastTickFrameId
         lastTickFrameId = frameId
