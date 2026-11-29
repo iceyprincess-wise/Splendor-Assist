@@ -173,13 +173,20 @@ object RuntimeDecisionLoop {
         // 100% default the factor is 1.0, so default behaviour is unchanged.
         val authorityFactor =
             RuntimePerformanceCoordinator.authority().coerceIn(0, 100) / 100f
-        val collected = GameplayEngineRegistry.collect(frame).filter { c ->
-            !ActionOutcomeVerifier.cooling(c.actionClass)
-        }.map { c -> c.copy(confidence = c.confidence * ActionOutcomeVerifier.confidenceFactor(c.actionClass) * EngineCreditStore.credit(c.engine)) }.filter { c ->
-            requiredControlSlot(c) == 0 || (ControlMappingTrainer.matchActive && ControlMappingTrainer.isSlotTrained(requiredControlSlot(c)))
-        }
-        val contributions = if (authorityFactor >= 1f) collected else collected.map { c ->
-            c.copy(authority = (c.authority * authorityFactor).coerceIn(0f, 1f))
+        // #142 fix 6 (fused RDL loop): this was collect().filter{}.map{}
+        // .filter{} (+ a conditional second .map{}) — four intermediate
+        // lists per frame. One pass now: same predicates in the same
+        // order, same copies (one confidence copy per cooling survivor,
+        // one authority copy per survivor iff authorityFactor < 1f).
+        // requiredControlSlot is pure (controlSlot/actionClass only),
+        // so per-element interleaving cannot change any verdict.
+        val contributions = ArrayList<EngineContribution>()
+        for (c in GameplayEngineRegistry.collect(frame)) {
+            if (ActionOutcomeVerifier.cooling(c.actionClass)) continue
+            val scaled = c.copy(confidence = c.confidence * ActionOutcomeVerifier.confidenceFactor(c.actionClass) * EngineCreditStore.credit(c.engine))
+            if (requiredControlSlot(scaled) == 0 || (ControlMappingTrainer.matchActive && ControlMappingTrainer.isSlotTrained(requiredControlSlot(scaled)))) {
+                contributions.add(if (authorityFactor >= 1f) scaled else scaled.copy(authority = (scaled.authority * authorityFactor).coerceIn(0f, 1f)))
+            }
         }
         val netHold = AdapterSignalBus.netIsHold
         

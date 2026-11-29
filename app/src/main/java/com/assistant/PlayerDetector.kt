@@ -150,10 +150,22 @@ object PlayerDetector {
         val aggregateConfidence = if (keptCount == 0) 0f else (sumConf / keptCount).coerceIn(0f, 1f)
         resultList.bind(keptCount)
 
+        // #142 fix 7 (pooled player snapshots): the returned list used
+        // to be a fresh .map copy of keptPool (<=22 fresh PlayerDetection
+        // objects + one list per frame). The pooled AbstractList view
+        // (resultList, bound above) IS the return now. Safe because every
+        // consumer reads it synchronously inside VisionCore.process —
+        // mergeInto (mutates isControlled in place), mergePlayers (copies
+        // the list, never retains), GameStateFusion (counts),
+        // SceneTracker (copies scalars into TrackedPlayer) — and no
+        // consumer retains the result past the frame; the next detect()
+        // re-fills keptPool and re-binds the view, and NMS resets
+        // isControlled from rawPool (never marked) for every kept slot
+        // before returning.
         return PlayerDetectionResult(
             detected = keptCount > 0,
             confidence = aggregateConfidence,
-            detections = (0 until keptCount).map { i -> keptPool[i].let { PlayerDetection(it.x, it.y, it.confidence, it.isUserTeam, it.isControlled) } }
+            detections = resultList
         )
     }
 }

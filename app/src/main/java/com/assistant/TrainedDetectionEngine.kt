@@ -163,16 +163,55 @@ object TrainedDetectionEngine {
 
     // One engine-owned snapshot per submit; the loop owns the buffer
     // from here on (never the vision buffer — see header).
+    // #142 fix 8: slot is the pooled-buffer index (-1 = a fresh
+    // allocateDirect, never released); see claimSnapshotBuffer.
     private data class FrameSnapshot(
         val buffer: ByteBuffer,
         val width: Int,
         val height: Int,
         val rowStride: Int,
         val pixelStride: Int,
-        val capturedAtNanos: Long
+        val capturedAtNanos: Long,
+        val slot: Int = -1
     )
 
     private val frameChannel = Channel<FrameSnapshot>(Channel.CONFLATED)
+
+    // #142 fix 8 (double-buffered trained snapshots): submitFrame() used
+    // to allocateDirect a fresh ~737 KB buffer per due submit (every
+    // >=500 ms). Two reusable grow-only direct buffers alternate now.
+    // The loop owns a buffer only from receive until its resample has
+    // read it (the resample is the ONLY reader — tflite.run reads the
+    // preallocated inputBuffer, never the snapshot); runInference
+    // releases the slot in a finally right after the resample, before
+    // tflite.run. A slot is claimed with compareAndSet, so a submit can
+    // never overwrite a buffer the loop is still reading. If both slots
+    // are busy, the submit falls back to a fresh allocateDirect —
+    // today's behaviour, never a dropped frame. A snapshot the conflated
+    // channel drops is released by the drain in submitFrame (the loop
+    // never sees it, so the loop cannot release it).
+    private val snapshotBuffers = arrayOfNulls<ByteBuffer>(2)
+    private val snapshotBusy = Array(2) { AtomicBoolean(false) }
+
+    private fun claimSnapshotBuffer(size: Int): Pair<ByteBuffer, Int> {
+        for (slot in 0..1) {
+            if (!snapshotBusy[slot].compareAndSet(false, true)) continue
+            val existing = snapshotBuffers[slot]
+            if (existing != null && existing.capacity() >= size) {
+                existing.clear()
+                return existing to slot
+            }
+            val grown = ByteBuffer.allocateDirect(if (size > 0) size else 1)
+            snapshotBuffers[slot] = grown
+            return grown to slot
+        }
+        return ByteBuffer.allocateDirect(if (size > 0) size else 1) to -1
+    }
+
+    private fun releaseSnapshotBuffer(snap: FrameSnapshot) {
+        val slot = snap.slot
+        if (slot in 0..1) snapshotBusy[slot].set(false)
+    }
     private val inferenceScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private val loopStarted = AtomicBoolean(false)
 
@@ -322,16 +361,21 @@ object TrainedDetectionEngine {
         lastSubmitMs = nowMs
         try {
             val size = src.limit()
-            val copy = ByteBuffer.allocateDirect(if (size > 0) size else 1)
+            val (copy, slot) = claimSnapshotBuffer(size)
             val dup = src.duplicate()
             dup.position(0)
             dup.limit(size)
             copy.put(dup)
             copy.flip()
             // Conflated channel: latest wins; a pending frame is replaced,
-            // never queued behind a stale one.
+            // never queued behind a stale one. Drain any still-pending
+            // snapshot first — this send replaces it, so the loop will
+            // never receive it; release its slot here instead of leaking
+            // it. Exactly-once: if the loop already received it, the drain
+            // finds nothing and the loop releases it after its resample.
+            frameChannel.tryReceive().getOrNull()?.let { releaseSnapshotBuffer(it) }
             frameChannel.trySend(
-                FrameSnapshot(copy, w, h, frame.rowStride, frame.pixelStride, frame.metadata.timestampNanos)
+                FrameSnapshot(copy, w, h, frame.rowStride, frame.pixelStride, frame.metadata.timestampNanos, slot)
             )
         } catch (_: Throwable) {
             // A failed snapshot must never break vision: the holder
@@ -468,10 +512,21 @@ object TrainedDetectionEngine {
         if (status != Status.LOADED && status != Status.ACTIVE) return
         val start = System.nanoTime()
         try {
-            if (NATIVE_STRETCH_ENABLED) {
-                resampleStretchNative(snap)
-            } else {
-                resampleLetterbox(snap)
+            try {
+                if (NATIVE_STRETCH_ENABLED) {
+                    resampleStretchNative(snap)
+                } else {
+                    resampleLetterbox(snap)
+                }
+            } finally {
+                // #142 fix 8: the snapshot buffer is dead after the
+                // resample (tflite.run reads inputBuffer, never it) —
+                // release its pooled slot now, before the ~0.9 s
+                // inference, so the next due submit can reuse it. The
+                // finally also covers a resample throw (the outer catch
+                // still counts the failure); a leaked busy flag would
+                // only cost one slot, never corrupt a read.
+                releaseSnapshotBuffer(snap)
             }
 
             tflite.run(inputBuffer, output)
