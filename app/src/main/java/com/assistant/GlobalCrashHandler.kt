@@ -503,10 +503,10 @@ class GlobalCrashHandler(
                 // the public getLevel() on the object INSTANCE.
                 val level = lsg.getMethod("getLevel").invoke(lsg.getField("INSTANCE").get(null)) as? String ?: "UNKNOWN"
                 out.appendLine("  current level     : $level")
-                out.appendLine("  NONE=full engines  LIGHT=minor shed  HEAVY=major shed (kills most gameplay compute)")
+                out.appendLine("  NONE=full engines  LIGHT=minor shed  HEAVY=major shed (capture rate only, capped 33 ms in-game)")
                 if (level == "HEAVY") {
-                    out.appendLine("  *** HEAVY LOAD SHED ACTIVE — gameplay engines severely throttled ***")
-                    out.appendLine("      This is the primary cause of poor gameplay effectiveness when present")
+                    out.appendLine("  *** HEAVY LOAD SHED ACTIVE — no gameplay engine is throttled by the shed ***")
+                    out.appendLine("      The shed sheds capture rate only; the HEAVY>20 s purge was removed after freeing 0 MB in v300")
                 }
             } catch (e: Throwable) {
                 out.appendLine("  [FAIL] LoadShedGovernor: ${e.message}")

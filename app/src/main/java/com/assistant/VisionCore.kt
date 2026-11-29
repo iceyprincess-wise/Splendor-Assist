@@ -1,5 +1,6 @@
 package com.assistant
 
+import com.assistant.diagnostic.registry.PerformanceTelemetryRegistry
 import com.assistant.overlay.interceptor.InterceptionRuntimeRegistry
 import java.util.Locale
 
@@ -768,6 +769,16 @@ return state
     private fun recordReader(stage: String, startNanos: Long) {
         val dtMs = (System.nanoTime() - startNanos) / 1_000_000L
         try { VisionStageProfiler.record("reader:$stage", dtMs) } catch (_: Throwable) { }
+        // #115: the vision-cost feed — the goal reader is the proven cost
+        // driver (max 859 ms/frame in v300) and its timings lived only in
+        // the field log, read by nobody. Publish the latest goal-reader
+        // ms through the registry file channel (same pattern as F47FPS)
+        // so the :survival governor can grade the choke from vision cost.
+        // The file write is throttled to 1/s inside publishVisionCost;
+        // this call itself is one volatile write per frame, never blocking.
+        if (stage == "goal") {
+            try { PerformanceTelemetryRegistry.publishVisionCost(dtMs.toFloat()) } catch (_: Throwable) { }
+        }
     }
 
     // B7: the vision-latency producer — reports this process() call's
@@ -806,6 +817,17 @@ return state
         frame: FrameNormalizer.NormalizedFrame,
         filteredBlobs: List<ConnectedComponentEngine.Blob>
     ): GoalDetectionResult {
+        // #115: the goal-reader degrade (gap 1) — under brake, skip the
+        // full-frame PostPairReader pixel scan (BooleanArray(w*h), every
+        // pixel tested; the proven cost driver at up to 859 ms/frame) and
+        // take the blob fallback below, which iterates only the
+        // already-computed blob list. Goal detection stays live at blob
+        // grade; the caller's calibrate() still runs on the result, so
+        // the 500 ms calibration coast stays honest. Fail-open: any read
+        // failure, or a stale brake snapshot, runs the full reader (see
+        // isVisionDegraded). Gesture shortening is untouched — the shed
+        // cuts vision work, never gameplay execution.
+        if (isVisionDegraded()) return GoalDetector.detect(filteredBlobs)
         try {
             PostPairReader.read(
                 frame.buffer, frame.width, frame.height,
@@ -826,6 +848,25 @@ return state
         } catch (_: Throwable) {
         }
         return GoalDetector.detect(filteredBlobs)
+    }
+
+    /**
+     * #115: true when the shed brake is live (executionBrake >= 1) on a
+     * FRESH device snapshot. The brake engine (:survival) publishes every
+     * 500 ms into the registry device snapshot; a snapshot older than
+     * 15 s means the shed is dead, and the degrade stays off (fail-open
+     * to full vision — a dead shed must never permanently degrade
+     * vision). Ungated: no touch, gate, or shell-bound precondition —
+     * VisionCore.process runs every admitted frame, so the degrade
+     * engages within one frame of the brake. Brake >= 1 covers LIGHT
+     * (1) and HEAVY (2); governor HEAVY always implies brake 2, so no
+     * separate HEAVY check is needed.
+     */
+    private fun isVisionDegraded(): Boolean {
+        return try {
+            val s = PerformanceTelemetryRegistry.currentDeviceState()
+            s.executionBrake >= 1 && System.currentTimeMillis() - s.updatedMs < 15_000L
+        } catch (_: Throwable) { false }
     }
 
     private fun processBallOnly(

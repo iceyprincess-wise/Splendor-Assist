@@ -660,10 +660,14 @@ object RuntimeSelfHealEngine {
                 if (heavySinceMs == 0L) heavySinceMs = System.currentTimeMillis()
                 val heavyMs = System.currentTimeMillis() - heavySinceMs
                 if (heavyMs > 20_000L && shouldLog("LOAD_SHED_HEAVY", "heavy=${heavyMs/1000}s")) {
-                    // SPLENDOR_P12_T4_PURGE: AggressiveMemoryHoarding.executePurge
-                    // existed with zero callers while HEAVY only logged. Run
-                    // it (its own 60s cooldown is the spam guard).
-                    try { appContext()?.let { com.assistant.AggressiveMemoryHoarding.executePurge(it) } } catch (_: Throwable) {}
+                    // #115: the HEAVY>20 s purge is REMOVED. It fired 3x in
+                    // v300 and freed 0 MB every time (821->821, 502->502,
+                    // 522->522, killed 0) — there is nothing eligible for
+                    // it to kill in-app, so the call is deleted, not
+                    // retuned. The HEAVY event is still recorded below,
+                    // with honest text. AggressiveMemoryHoarding stays in
+                    // the repo (zero callers again) — deleting the object
+                    // is a separate piece, not this one.
                     val lag = AdapterSignalBus.lagVerdict
                     val stutter = AdapterSignalBus.stutterState
                     val cause = when {
@@ -675,7 +679,8 @@ object RuntimeSelfHealEngine {
                         timestamp = fmt.format(Date()),
                         category = "LOAD_SHED_HEAVY",
                         detected = "LoadShedGovernor HEAVY for ${heavyMs / 1000}s. $cause. " +
-                            "ALL gameplay engines severely throttled.",
+                            "No gameplay engine is throttled by the shed — it sheds capture rate only " +
+                            "(capped 33 ms in-game); the HEAVY>20 s purge was removed after freeing 0 MB in v300.",
                         fix = "Cannot force-release. Admin fixes:\n" +
                             "  lag.shed.arm_polls: raise 4 → 8 (slower to arm)\n" +
                             "  stutter.forensics.seizure_ms: raise 150 → 250ms\n" +

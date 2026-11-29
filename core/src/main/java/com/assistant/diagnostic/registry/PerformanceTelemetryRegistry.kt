@@ -355,6 +355,67 @@ object PerformanceTelemetryRegistry {
         return if (now - frameRateReadCacheMs < 15_000L) frameRateReadCache else -1f
     }
 
+    // ---- VISION COST (goal-reader ms; #115) ----
+    // The vision-cost feed (Ed's case c): VisionCore times the goal reader
+    // every frame but the timings lived only in the main-process field log
+    // (VISION_STAGE lines), read by NOBODY — the :survival governor graded
+    // the choke from frame pacing, GC, thermal and input, never from how
+    // long vision itself takes, while the goal reader is the proven cost
+    // driver (max 859 ms/frame in v300). Same file-backed pattern as
+    // F47FPS above: the measuring process (main) publishes, the deciding
+    // process (:survival) reads with a 15 s freshness window and a 2 s
+    // read throttle. Only a real measurement is ever published (the
+    // :survival copy publishes nothing, so it can never clobber the real
+    // value). -1f means "no fresh sample" — never 0 ms, so the absence
+    // of a measurement is never mistaken for a free reader. File write
+    // throttled to 1 per 1000 ms inside publish (VisionCore calls it up
+    // to every frame); the in-memory value always updates.
+    @Volatile private var visionGoalMs = -1f
+    @Volatile private var visionGoalMsAt = 0L
+    @Volatile private var visionFile: File? = null
+    @Volatile private var visionWriteAt = 0L
+    @Volatile private var visionGoalReadAt = 0L
+    @Volatile private var visionGoalReadCache = -1f
+    @Volatile private var visionGoalReadCacheMs = 0L
+
+    @JvmStatic
+    fun publishVisionCost(goalMs: Float) {
+        visionGoalMs = goalMs; visionGoalMsAt = System.currentTimeMillis()
+        val now = visionGoalMsAt
+        if (now - visionWriteAt < 1000L) return
+        visionWriteAt = now
+        ensureFile()
+        try {
+            if (visionFile == null) visionFile = file?.parentFile?.let { File(it, "perf_visioncost.txt") }
+            visionFile?.writeText(goalMs.toString() + "|" + visionGoalMsAt)
+        } catch (_: Throwable) { }
+    }
+
+    /** Fresh in-memory value wins, else a throttled file read. -1f when no fresh sample exists. */
+    @JvmStatic
+    fun currentVisionCost(): Float {
+        val now = System.currentTimeMillis()
+        if (now - visionGoalMsAt < 15_000L) return visionGoalMs
+        if (now - visionGoalReadAt < 2_000L) return if (now - visionGoalReadCacheMs < 15_000L) visionGoalReadCache else -1f
+        visionGoalReadAt = now
+        ensureFile()
+        try {
+            if (visionFile == null) visionFile = file?.parentFile?.let { File(it, "perf_visioncost.txt") }
+            val f = visionFile?.takeIf { it.exists() } ?: return if (now - visionGoalReadCacheMs < 15_000L) visionGoalReadCache else -1f
+            val p = f.readText().split("|")
+            if (p.isNotEmpty() && p[0].isNotEmpty()) {
+                val ts = if (p.size >= 2) p[1].toLongOrNull() ?: 0L else 0L
+                if (ts > 0L && now - ts < 15_000L) {
+                    visionGoalReadCache = p[0].toFloatOrNull() ?: -1f; visionGoalReadCacheMs = ts
+                } else {
+                    visionGoalReadCache = -1f; visionGoalReadCacheMs = 0L
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return if (now - visionGoalReadCacheMs < 15_000L) visionGoalReadCache else -1f
+    }
+
     // ---- CAPTURE HEARTBEAT (F37-D7) ----
     @JvmStatic
     fun publishCaptureHeartbeat() {

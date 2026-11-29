@@ -23,6 +23,16 @@ object LoadShedGovernor {
     private val FPS_LIGHT_BELOW: Float get() = 15f
     private val FPS_HEAVY_BELOW: Float get() = 10f
 
+    // #115: vision-cost cut points (fourth decideWant input). Anchored to
+    // the v300 measurements, not a re-tune: the goal reader's window
+    // averages ran 11–150 ms with a 859 ms max, against a 50 ms frame
+    // budget (20 fps processed rate). LIGHT at 200 ms (4x budget — the
+    // reader alone eats four frames), HEAVY at 400 ms (8x budget). -1f
+    // (no fresh sample) is ignored, never treated as a reading — same
+    // rule as frameFps.
+    private val VISION_LIGHT_MS: Float get() = 200f
+    private val VISION_HEAVY_MS: Float get() = 400f
+
     // Item 28 (adaptive FPS baseline): the fallback vals above stay the
     // source of the ratios — LIGHT below 75% and HEAVY below 50% of the
     // calibrated 20 fps rate — now applied to the learned baseline instead
@@ -50,7 +60,11 @@ object LoadShedGovernor {
      * extracted so the harness can pin it without starting the poll
      * thread. Same NONE/LIGHT/HEAVY shape the loop always consumed;
      * F47FPS joins as a third input alongside the stutter state and
-     * the LagVerdict verdict. Precedence: SEIZURE/CHOKING first
+     * the LagVerdict verdict. #115: the goal-reader cost joins as a
+     * fourth input (visionGoalMs, -1f = no fresh sample, ignored):
+     * >= 400 ms forces HEAVY, >= 200 ms forces LIGHT — anchored to the
+     * v300 goal-reader measurements (window averages 11–150 ms, max
+     * 859 ms) against the 50 ms frame budget. Precedence: SEIZURE/CHOKING first
      * (unchanged), then a falling processed rate (dead capture, or
      * below half the calibrated 20 fps rate) forces HEAVY, JITTERY
      * stays LIGHT, a rate below three-quarters of the calibrated
@@ -66,15 +80,17 @@ object LoadShedGovernor {
      * comparison lines below stay byte-identical and the thresholds
      * are scaled by the learned baseline through the shadowed names.
      */
-    fun decideWant(burst: String, verdict: String, frameFps: Float, baselineFps: Float = FALLBACK_BASELINE_FPS): String {
+    fun decideWant(burst: String, verdict: String, frameFps: Float, baselineFps: Float = FALLBACK_BASELINE_FPS, visionGoalMs: Float = -1f): String {
         val FPS_HEAVY_BELOW = baselineFps * HEAVY_RATIO
         val FPS_LIGHT_BELOW = baselineFps * LIGHT_RATIO
         return when {
         burst == "SEIZURE" -> "HEAVY"
         verdict == "CHOKING" -> "HEAVY"
         frameFps >= 0f && frameFps < FPS_HEAVY_BELOW -> "HEAVY"
+        visionGoalMs >= 0f && visionGoalMs >= VISION_HEAVY_MS -> "HEAVY"
         verdict == "JITTERY" -> "LIGHT"
         frameFps >= 0f && frameFps < FPS_LIGHT_BELOW -> "LIGHT"
+        visionGoalMs >= 0f && visionGoalMs >= VISION_LIGHT_MS -> "LIGHT"
         else -> "NONE"
         }
     }
@@ -121,6 +137,10 @@ object LoadShedGovernor {
                     // copy never sees an arrival and would read a
                     // permanent 0). -1f = no fresh sample, ignored.
                     val frameFps = try { PerformanceTelemetryRegistry.currentFrameRate() } catch (_: Throwable) { -1f }
+                    // #115: the vision-cost feed — the goal-reader ms
+                    // published by VisionCore (main process) through the
+                    // registry file channel. -1f = no fresh sample, ignored.
+                    val visionGoalMs = try { PerformanceTelemetryRegistry.currentVisionCost() } catch (_: Throwable) { -1f }
                     // Item 28: read the baseline BEFORE deciding, decide
                     // with it, THEN observe the sample for the NEXT poll —
                     // a sample never judges itself. observe uses the
@@ -128,7 +148,7 @@ object LoadShedGovernor {
                     // depressing the rate) can never teach the baseline.
                     val baseline = baselineTracker.baseline()
                     baselineFps = baseline
-                    val want = decideWant(burst, LagVerdictEngine.verdict, frameFps, baseline)
+                    val want = decideWant(burst, LagVerdictEngine.verdict, frameFps, baseline, visionGoalMs)
                     baselineTracker.observe(LagVerdictEngine.verdict, burst, level, frameFps)
                     if (want == candidate) streak++ else { candidate = want; streak = 1 }
                     val arm = if (ARM_POLLS < 1) 1 else ARM_POLLS
@@ -138,7 +158,7 @@ object LoadShedGovernor {
                     if (candidate != level && streak >= need &&
                         (lastChangeMs == 0L || now - lastChangeMs >= MIN_HOLD_MS)) {
                         RuntimeLogger.log("LOAD SHED " + level + " -> " + candidate +
-                            " (device=" + LagVerdictEngine.verdict + " fps=" + frameFps +
+                            " (device=" + LagVerdictEngine.verdict + " fps=" + frameFps + " visionGoal=" + visionGoalMs +
                             " baseline=" + baseline + " light=" + baselineTracker.lightBelow() +
                             " heavy=" + baselineTracker.heavyBelow() + ")", "LOADSHED")
                         level = candidate
