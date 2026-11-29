@@ -154,47 +154,32 @@ object GameCoexistenceGovernor {
                 lastPressureSource = "stutter"
             }
         } catch (_: Throwable) { }
-        // #126 (gap 7): input DELAYED is the next dead-end verdict band.
-        // DELAYED (main-thread latency 33-66 ms, InputLatencyEngine.kt:180)
-        // has NO mitigation: the classification is published (bus +
-        // registry publishDeviceInput, :190) and read by NOBODY for a
-        // decision — "DELAYED" appears nowhere else repo-wide; it is not
-        // in LagVerdict's starvedInputClassifications (VSYNC_STARVATION /
-        // THERMAL_THROTTLE_ACTIVE / LAGGING / TOUCH_IRQ_STALL) and not in
-        // AdapterSignalBus.inputIsLagging (LAGGING / TOUCH_IRQ_STALL), so
-        // it feeds nothing. The >= 33L block is entered in the DELAYED
-        // band but does nothing there: the main-thread priority boost is
-        // guarded by latencyMs >= 66L (:203), the LAGGING band. LAGGING
-        // already feeds CHOKING -> brake, so only DELAYED needs hands.
-        // The snapshot already carries the field (inputClassification,
-        // 9th pipe field, published on every ~200 ms measurement), so no
-        // new channel is needed — the governor reads it here, same pattern
-        // as #120/#123. DELAYED is discriminating: the signal is
-        // re-measured every ~200 ms and the next measurement overwrites
-        // the classification, so the override self-clears within ~200 ms
-        // of the main thread recovering — it cannot pin the governor at
-        // YELLOW. Effect: while the main thread is congested the governor
-        // raises pressure to at least YELLOW, so the #118 gates throttle
-        // OCR to every 4th frame and analytics to every 2nd — non-gameplay
-        // work sheds while the dispatch path is struggling; the game path
-        // is untouched. The override never lowers pressure (RED stays
-        // RED), never fires on a stale snapshot (same 15 s rule as
-        // #115/#116/#118/#120/#123) or on the unknown sentinel. Sits
-        // outside the classification block so it also applies on the first
-        // frame, same anchor as #120/#123. The "PURGE TRIGGERED" log line
-        // in InputLatencyEngine (:214) is corrected in this piece: no
-        // purge call exists anywhere in that file — the line claimed a
-        // purge that never happens (false text of the same class as #113's
-        // "severely throttled"); it now says what actually happened (the
-        // main-thread priority boost was posted).
-        val delayedForcesYellow = try {
+        // #129 (gap 7 — thermal LIGHT): status 1 is the last thermal band
+        // with no mitigation. InputThermalEliminatorEngine treats LIGHT as
+        // CLEAR (its else-branch publishes THERMAL_THROTTLE_CLEAR; only
+        // MODERATE/SEVERE/CRITICAL/EMERGENCY/SHUTDOWN publish
+        // THERMAL_THROTTLE_ACTIVE), LagVerdict maps neither LIGHT nor
+        // MODERATE directly (severeThermalPeek starts at SEVERE), and the
+        // only other LIGHT readers are the FilterEngine score (-5 per
+        // status, a score input not a mitigation) and report/death-report
+        // lines. MODERATE+ already feeds CHOKING via
+        // THERMAL_THROTTLE_ACTIVE, which is stronger than a YELLOW shed,
+        // so only status 1 needs hands. Same shape as #120/#123/#126:
+        // GREEN -> YELLOW only, never lowers a worse pressure, stale
+        // snapshot ignored, unknown sentinel (-1) never fires. The thermal
+        // value is published every 60 s in-game (PerformanceScheduler), so
+        // the override self-clears within ~60 s of the device cooling —
+        // bounded, not pinned. The snapshot's updatedMs refreshes on every
+        // publisher write, so freshness here is the snapshot's, not the
+        // thermal value's own age.
+        val thermalForcesYellow = try {
             val s = PerformanceTelemetryRegistry.currentDeviceState()
             val fresh = System.currentTimeMillis() - s.updatedMs < 15_000L
-            fresh && s.inputClassification == "DELAYED"
+            fresh && s.thermalStatus == 1
         } catch (_: Throwable) { false }
-        if (delayedForcesYellow && currentPressure == PressureLevel.GREEN) {
+        if (thermalForcesYellow && currentPressure == PressureLevel.GREEN) {
             currentPressure = PressureLevel.YELLOW
-            lastPressureSource = "input"
+            lastPressureSource = "thermal"
         }
         lastFrameTimeMs = now
         frameCounter.incrementAndGet()
