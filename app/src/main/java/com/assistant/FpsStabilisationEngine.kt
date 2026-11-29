@@ -46,11 +46,11 @@ import java.util.Locale
  * (recommendedIntervalMs(), floored at 30 fps in-game) +
  * AdapterSignalBus.publishExecutionBrake -> MainProcessBusMirror ->
  * SpeedCompensationContributor (existing brake channel only).
- * HUNK H-C1 (PENDING, A-owned file): computeBrake() today takes
- * maxOf(governor, fastBrakeLag, fastBrakeStutter) — it has no slot for
- * this engine yet, so until hunk H-C1 lands, requestedBrake is computed,
- * stored and logged but the brake engine does not read it. Exact hunk in
- * harness-batch-perf-upgrades/TRACE-C.md §6 / BUILDER_REPORT-C.md.
+ * HUNK H-C1 (LANDED): computeBrake() now takes
+ * maxOf(governor, fastBrakeLag, fastBrakeStutter, fastBrakeFrameDrop,
+ * fastBrakeFpsStab) — this engine has its own slot
+ * (requestFastBrakeFpsStab, LoadShedCaptureBrakeEngine.kt:45), and
+ * applyMeasured() pushes requestedBrake into it, so computeBrake() reads it.
  * Distinct from FrameDropPreventionEngine: that engine reacts to a
  * measured GAP SPIKE (burst, ~1 s); this one reacts to a SUSTAINED low
  * measured RATE (2 s poll + hysteresis). Each owns its own brake slot

@@ -41,12 +41,12 @@ import java.util.Locale
  *    at 30 fps in-game) + AdapterSignalBus.publishExecutionBrake ->
  *    MainProcessBusMirror -> SpeedCompensationContributor (gesture-duration
  *    scaling, the existing brake channel only).
- * HUNK H-C1 (PENDING, A-owned file): computeBrake() today takes
- * maxOf(governor, fastBrakeLag, fastBrakeStutter) — it has no slot for this
- * engine yet, so until hunk H-C1 lands, requestedBrake is computed, stored
- * and logged but the brake engine does not read it. The exact hunk is in
- * harness-batch-perf-upgrades/TRACE-C.md §6 / BUILDER_REPORT-C.md. Do NOT
- * hijack requestFastBrakeLag/Stutter: those slots belong to LagVerdict /
+ * HUNK H-C1 (LANDED): computeBrake() now takes
+ * maxOf(governor, fastBrakeLag, fastBrakeStutter, fastBrakeFrameDrop,
+ * fastBrakeFpsStab) — this engine has its own slot
+ * (requestFastBrakeFrameDrop, LoadShedCaptureBrakeEngine.kt:42), and
+ * applyMeasured() pushes requestedBrake into it, so computeBrake() reads it.
+ * Do NOT hijack requestFastBrakeLag/Stutter: those slots belong to LagVerdict /
  * BurstForensics and their owners overwrite them every poll.
  */
 object FrameDropPreventionEngine {
