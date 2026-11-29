@@ -1855,6 +1855,12 @@ class OverlayService : Service(), ComponentCallbacks2 {
         // system teardown event; record it BEFORE shutdown() so the
         // TEARDOWN line can correlate this shutdown to the destroy.
         com.assistant.TeardownAttributionEngine.noteServiceDestroy()
+        // FOLLOW-UP (2026-11-29): AOV session-end dump — MUST precede
+        // shutdown(): RuntimeCoordinator.shutdown() zeroes every AOV
+        // counter via ActionOutcomeVerifier.reset(), so a dump after it
+        // would read all zeros like the boot snapshot. Same format and
+        // tag as boot so the two dumps compare by grep.
+        try { RuntimeLogger.log(AppContributorRegistration.dumpRuntimeProof(), "RUNTIME") } catch (_: Throwable) { }
         com.assistant.RuntimeCoordinator.shutdown(caller = "OverlayService.onDestroy")
         OverlaySurvivalEngine.destroyed()
 

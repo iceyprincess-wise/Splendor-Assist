@@ -40,6 +40,8 @@ object RuntimeDecisionLoop {
 
     @Volatile
     private var lastAgentBeatMs = 0L
+    // FOLLOW-UP (2026-11-29): throttle for the SLOT-DROP diagnostic below.
+    private var lastSlotDropLogMs = 0L
 
     private fun writeAgentBeat() {
         val now = System.currentTimeMillis()
@@ -186,6 +188,28 @@ object RuntimeDecisionLoop {
             val scaled = c.copy(confidence = c.confidence * ActionOutcomeVerifier.confidenceFactor(c.actionClass) * EngineCreditStore.credit(c.engine))
             if (requiredControlSlot(scaled) == 0 || (ControlMappingTrainer.matchActive && ControlMappingTrainer.isSlotTrained(requiredControlSlot(scaled)))) {
                 contributions.add(if (authorityFactor >= 1f) scaled else scaled.copy(authority = (scaled.authority * authorityFactor).coerceIn(0f, 1f)))
+            } else {
+                // FOLLOW-UP (2026-11-29): the slot pre-filter used to
+                // drop contributions silently — a TACKLE/PRESSURE_CALL
+                // offer on an untrained slot vanished with no reason
+                // recorded (v328: zero dispatched, no rejection
+                // anywhere in the logs; the trap firing count itself
+                // is unlogged, so no count is claimed). Log TACKLE /
+                // PRESSURE_CALL drops only, throttled to one line per
+                // 5 s. The gate itself is unchanged: an untrained slot
+                // must never fire.
+                if (scaled.actionClass == ActionClass.TACKLE || scaled.actionClass == ActionClass.PRESSURE_CALL) {
+                    val nowDrop = System.currentTimeMillis()
+                    if (nowDrop - lastSlotDropLogMs >= 5_000L) {
+                        lastSlotDropLogMs = nowDrop
+                        try {
+                            com.assistant.diagnostic.RuntimeLogger.log(
+                                "SLOT-DROP action=${scaled.actionClass} slot=${requiredControlSlot(scaled)} engine=${scaled.engine} matchActive=${ControlMappingTrainer.matchActive}",
+                                "SLOT"
+                            )
+                        } catch (_: Throwable) { }
+                    }
+                }
             }
         }
         val netHold = AdapterSignalBus.netIsHold
@@ -692,6 +716,19 @@ object RuntimeDecisionLoop {
             deflectionRadius = analogDeflectionRadius(distance)
             leadX = (startX + slewX * deflectionRadius).coerceIn(0f, frameWidth() - 1f)
             leadY = (startY + slewY * deflectionRadius).coerceIn(0f, frameHeight() - 1f)
+            // FOLLOW-UP (2026-11-29): drop zero-length joystick drags.
+            // When the intent distance is tiny (defender already on the
+            // ball) the deflection collapses to <2 px and the dispatch
+            // is a centred no-op — 113 of ThreatPriority's 201 DEFEND
+            // dispatches in the v328 match were exactly (115,207) ->
+            // (115,207). 2 px is the smallest displacement that
+            // survives int truncation. Slot-0 only: slot actions
+            // (TACKLE slot 2, PRESSURE_CALL slot 1) are taps/flicks
+            // whose intent distance is legitimately ~0 and must never
+            // be dropped by this guard.
+            if (controlSlot == 0 && hypot(leadX - startX, leadY - startY) < 2f) {
+                chooseNull.incrementAndGet(); return null
+            }
         }
         if (aimOriginX == null || aimOriginY == null) { chooseNull.incrementAndGet(); return null }
         val targetId = best.targetEntityId ?: frame.passTargetId.takeIf {

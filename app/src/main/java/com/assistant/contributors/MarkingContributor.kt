@@ -92,13 +92,23 @@ object MarkingContributor : GameplayContributor {
                 // Burst-start frame only: emit the PRESSURE_CALL flick-up
                 // (the game sends the arrow man). Later burst frames steer
                 // the controlled man at the carrier (DEFEND below).
+                // FOLLOW-UP (2026-11-29): authority 0.70 -> 0.85, burst
+                // start ONLY. 0.70 could never win arbitration against a
+                // live BodyWeightPress 0.80 / BuildUpPress 1.0 DEFEND —
+                // PROVEN starvation (zero PRESSURE_CALL dispatched
+                // in the v328 match; the trap firing count is unlogged).
+                // 0.85 beats BodyWeight but not BuildUpPress 1.0, and
+                // does NOT override the D8
+                // ladder: in the broken-line branch cover still wins,
+                // since the fallback is reached only when keeper,
+                // point-blank tackle and cover are all null.
                 if (overload.isBurstStart) {
                     return EngineContribution(
                         engine = engineName,
                         actionClass = ActionClass.PRESSURE_CALL,
                         targetX = carrier.x.coerceIn(0f, frame.captureWidth),
                         targetY = carrier.y.coerceIn(0f, frame.captureHeight),
-                        authority = 0.70f,
+                        authority = 0.85f,
                         confidence = frame.confidence,
                         durationHintMs = 20L,
                         targetEntityId = carrier.id,

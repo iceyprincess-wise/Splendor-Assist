@@ -174,6 +174,16 @@ object RuntimeSelfHealEngine {
         // EFFECTIVE mask every cycle and re-asserts it when wrong, and
         // logs the event-flow ages so starvation is provable.
         try { AccessibilityEventFlowWatchdog.check() } catch (_: Throwable) { }
+        // FOLLOW-UP (2026-11-29): AOV periodic dump. The v328 match
+        // proved the arrival counters exist only in the boot snapshot
+        // (all 0, never re-emitted), so a session's DEFEND arrivals
+        // were unknowable. Same diagnostics() line as boot, on the
+        // existing 5 s cycle, throttled by the existing 5-min dedup.
+        if (shouldLog("AOV_DUMP", "")) {
+            try {
+                RuntimeLogger.log("Visual correlation (not causal proof): ${ActionOutcomeVerifier.diagnostics()}", "FEEDBACK")
+            } catch (_: Throwable) { }
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────

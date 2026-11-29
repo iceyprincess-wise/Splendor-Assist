@@ -58,13 +58,32 @@ object BeastTackleEngine {
     /** Carrier must be this far ahead of the tight line (px). */
     const val LINE_CLEARANCE_PX = 40f
 
+    // FOLLOW-UP (2026-11-29): the v328 match closed this window on
+    // every frame and the reason was computed and discarded — the log
+    // never said WHY no tackle was offered. Log the close reason +
+    // the three measurements, throttled to one line per 5 s so the
+    // per-frame window evaluation cannot spam. No gate changed.
+    @Volatile private var lastClosedLogMs = 0L
+
     fun window(frame: RuntimeFrame): BeastWindow {
-        val closed = { reason: String -> BeastWindow(false, reason, null) }
+        val closed = { reason: String, ballSpeed: Float = Float.NaN, dist: Float = Float.NaN, dot: Float = Float.NaN ->
+            val now = System.currentTimeMillis()
+            if (now - lastClosedLogMs >= 5_000L) {
+                lastClosedLogMs = now
+                try {
+                    com.assistant.diagnostic.RuntimeLogger.log(
+                        "BEAST-CLOSED reason=$reason ballSpeed=$ballSpeed dist=$dist dot=$dot",
+                        "BEAST"
+                    )
+                } catch (_: Throwable) { }
+            }
+            BeastWindow(false, reason, null)
+        }
         if (!frame.trusted || frame.hasBall) return closed("no-ball-or-ours")
         if (frame.captureWidth <= 0f || frame.captureHeight <= 0f) return closed("no-capture")
         val ballSpeed = hypot(frame.ballVelocityXPerSecond, frame.ballVelocityYPerSecond)
         if (!ballSpeed.isFinite() || ballSpeed > STRUCK_BALL_SPEED_PX_PER_S) {
-            return closed("ball-struck")
+            return closed("ball-struck", ballSpeed = ballSpeed)
         }
         val teammates = frame.entities.filter { it.teammate }
         if (teammates.isEmpty()) return closed("no-teammates")
@@ -74,8 +93,8 @@ object BeastTackleEngine {
         val dist = hypot(presser.x - frame.ballX, presser.y - frame.ballY)
         // D2/D14: beaten presser (shared tracker — a tackle loss
         // blocks the beast re-offer too). New carrier = new duel.
-        if (BeatenPresserTracker.isBeaten(frame, presser.id)) return closed("beaten-cooldown")
-        if (dist > radius) return closed("out-of-range")
+        if (BeatenPresserTracker.isBeaten(frame, presser.id)) return closed("beaten-cooldown", ballSpeed = ballSpeed, dist = dist)
+        if (dist > radius) return closed("out-of-range", ballSpeed = ballSpeed, dist = dist)
         // RISK GATE 1 — from behind.
         val ax = frame.ballX - presser.x
         val ay = frame.ballY - presser.y
@@ -84,7 +103,7 @@ object BeastTackleEngine {
         if (mLen > 1f) {
             val dot = (ax / aLen) * (frame.ballVelocityXPerSecond / mLen) +
                 (ay / aLen) * (frame.ballVelocityYPerSecond / mLen)
-            if (dot > FROM_BEHIND_DOT) return closed("from-behind")
+            if (dot > FROM_BEHIND_DOT) return closed("from-behind", ballSpeed = mLen, dist = dist, dot = dot)
         }
         // Our goal end (opposite the attack direction; detected box wins).
         val ownGoalX = if (frame.goalDetected) frame.goalCenterX

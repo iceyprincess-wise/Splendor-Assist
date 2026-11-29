@@ -139,12 +139,35 @@ object TackleTimingEngine {
     /** Above this ball speed the ball is struck, not carried. */
     const val STRUCK_BALL_SPEED_PX_PER_S = 150f
 
+    // FOLLOW-UP (2026-11-29): same as Beast — the close reason was
+    // discarded. Throttled log, one line per 5 s. No gate changed.
+    // Only the two gates Beast cannot already measure are logged
+    // here (ball-struck, not-closing); radius/beaten share Beast's
+    // inputs on the same frame, so Beast's log covers them.
+    @Volatile private var lastClosedLogMs = 0L
+
+    private fun logClosedThrottled(reason: String, ballSpeed: Float, dist: Float, closing: Float) {
+        val now = System.currentTimeMillis()
+        if (now - lastClosedLogMs >= 5_000L) {
+            lastClosedLogMs = now
+            try {
+                com.assistant.diagnostic.RuntimeLogger.log(
+                    "TACKLE-CLOSED reason=$reason ballSpeed=$ballSpeed dist=$dist closing=$closing",
+                    "TACKLE"
+                )
+            } catch (_: Throwable) { }
+        }
+    }
+
     fun window(frame: RuntimeFrame): TackleWindow {
         val closed = TackleWindow(false, 0f, null)
         if (!frame.trusted || frame.hasBall) return closed
         if (frame.captureWidth <= 0f || frame.captureHeight <= 0f) return closed
         val ballSpeed = hypot(frame.ballVelocityXPerSecond, frame.ballVelocityYPerSecond)
-        if (!ballSpeed.isFinite() || ballSpeed > STRUCK_BALL_SPEED_PX_PER_S) return closed
+        if (!ballSpeed.isFinite() || ballSpeed > STRUCK_BALL_SPEED_PX_PER_S) {
+            logClosedThrottled("ball-struck", ballSpeed, Float.NaN, Float.NaN)
+            return closed
+        }
         val teammates = frame.entities.filter { it.teammate }
         if (teammates.isEmpty()) return closed
         val radius = TACKLE_RADIUS_FRACTION_OF_HEIGHT * frame.captureHeight
@@ -163,7 +186,10 @@ object TackleTimingEngine {
         val d = hypot(dx, dy).coerceAtLeast(1f)
         val closing = (presser.velocityXPerSecond * dx / d +
             presser.velocityYPerSecond * dy / d)
-        if (closing <= 0f) return closed
+        if (closing <= 0f) {
+            logClosedThrottled("not-closing", ballSpeed, dist, closing)
+            return closed
+        }
         val quality = (1f - dist / radius).coerceIn(0f, 1f)
         // D2/D14: the window is open, so the contributor will offer —
         // record this frame of the duel (win/loss judged by owner
