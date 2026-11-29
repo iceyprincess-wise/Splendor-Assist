@@ -158,9 +158,28 @@ object ControlledRingReader {
         val rowCyan = IntArray(rowCount)
         val rowPale = IntArray(rowCount)
         val rowCounting = BooleanArray(rowCount)
+        // #127 (gap 8, second native piece): the scan below runs in
+        // native C/NEON when available — one call per frame, the
+        // per-row arrays filled in place. On ANY native failure
+        // (negative code or throw, incl. UnsatisfiedLinkError on an
+        // old .so) the Kotlin loop runs instead (fail-open): the loop
+        // is skipped only when native succeeded (`!nativeOk` in the
+        // loop condition), so the loop body itself is byte-identical
+        // to the pre-#127 scan. The native entry validates all inputs
+        // before writing anything, so a failed call leaves these
+        // arrays pristine for the fallback. The Kotlin path is never
+        // removed.
+        val nativeOk = try {
+            NativeBridge.nativeRingScan(
+                b, w, h, stride, pixelStride,
+                rowMinX, rowMaxX, rowCyan, rowPale, rowCounting
+            ) >= 0
+        } catch (_: Throwable) {
+            false
+        }
         var ri = 0
         var y = 0
-        while (y < h) {
+        while (y < h && !nativeOk) {
             var x = 0
             while (x < w) {
                 val idx = y.toLong() * stride + x.toLong() * pixelStride

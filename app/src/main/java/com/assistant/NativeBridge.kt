@@ -200,6 +200,29 @@ object NativeBridge {
         out: BooleanArray
     ): Int
 
+    // #127 (gap 8, second native piece): the ring reader's scan
+    // (ControlledRingReader.read step 1) in native C/NEON — one call
+    // per frame, never per-pixel. Fills the per-row arrays in place
+    // (min/max x, cyan/pale counts, counting flags) and returns the
+    // counting-row count (>= 0) or a negative error code; on any
+    // negative code or throw the Kotlin scan runs instead (fail-open).
+    // NOT in the RegisterNatives table (name lookup, like 23 of 26
+    // methods) — a signature mistake here must never fail the whole
+    // library load (the no58 lesson).
+    @JvmStatic
+    external fun nativeRingScan(
+        buffer: java.nio.ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        rowMinX: IntArray,
+        rowMaxX: IntArray,
+        rowCyan: IntArray,
+        rowPale: IntArray,
+        rowCounting: BooleanArray
+    ): Int
+
     // Phase 2 (detection stack #3, native_shot_scan): the full-res
     // zero-alloc gauge-pixel scan. C owns only the loop; the gaugeModel
     // (7 floats per rule: rLo, rHi, gLo, gHi, bLo, bHi, score) and the
