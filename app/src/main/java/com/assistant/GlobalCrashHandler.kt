@@ -166,8 +166,14 @@ class GlobalCrashHandler(
             // Phase 2 (DiagnosticsAuthority): SYSTEM VIEW from the
             // in-memory cache — a crash report never runs a live
             // collection. probeFeatures() is untouched.
+            // #133: fall back to the persisted file when the main-process
+            // cache is empty — the :survival watcher writes the same
+            // deathwatch/systemview.txt, so a crash whose main-process
+            // collector never ran still names the freezer state. A file
+            // read, not a collection; a stale view is self-identifying
+            // (its first line carries "Collected at : <timestamp>").
             sb.appendLine("--- SYSTEM VIEW (SHIZUKU, last collected) ---")
-            sb.appendLine(DiagnosticsAuthority.cachedSystemView()?.formatForReport() ?: "not collected (Shizuku not bound or no staleness trigger fired)")
+            sb.appendLine(DiagnosticsAuthority.cachedSystemView()?.formatForReport() ?: DiagnosticsAuthority.readPersistedSystemView() ?: "not collected (Shizuku not bound or no staleness trigger fired)")
             sb.appendLine()
             sb.appendLine("--- END ---")
             return sb.toString()

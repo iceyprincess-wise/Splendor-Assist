@@ -1,5 +1,7 @@
 package com.assistant.adapter.watchdog
 
+import com.assistant.DiagnosticsAuthority
+import com.assistant.ShizukuShellExecutor
 import com.assistant.diagnostic.RuntimeLogger
 import com.assistant.diagnostic.notification.NodeNotificationHub
 import com.assistant.diagnostic.registry.AdapterHealthRegistry
@@ -166,6 +168,13 @@ class WatchdogAdapterService : Service() {
             markerCheckExecutor.execute {
                 try { checkMainProcessMarker() } catch (_: Throwable) { }
             }
+            // #133: :survival live watcher — poll the freezer state every
+            // scan (the 60 s throttle inside requestCollection gates the
+            // actual collection; the bind attempt is bounded by
+            // ensureShellBound). Off the looper, on the daemon executor.
+            markerCheckExecutor.execute {
+                try { pollSystemViewFromSurvival() } catch (_: Throwable) { }
+            }
             } catch (t: Throwable) {
                 try { RuntimeLogger.log("Watchdog scan failed: ${t.message}", "WATCHDOG") } catch (_: Throwable) { }
             } finally {
@@ -177,6 +186,29 @@ class WatchdogAdapterService : Service() {
     }
 
     private val watchdogHandler = Handler(Looper.getMainLooper())
+
+    // #133: :survival live watcher — poll the system state through the
+    // Shizuku shell and persist it to the existing file contract
+    // deathwatch/systemview.txt, so the next death report names the
+    // freezer state instead of NO_OS_RECORD_FOUND. Reuses
+    // DiagnosticsAuthority.requestCollection (same shell path, same file,
+    // 60 s throttle) — no new shell mechanism, no new bind path, no new
+    // dumpsys command (the five existing lines already carry the frozen
+    // mention + standby lines). The bind is attempted here via the
+    // existing ensureShellBound() (#114 path, never throws, ≤250 ms wait,
+    // 5 s cooldown) because nothing in :survival ever binds otherwise.
+    // Fail-open: an unbound shell skips the poll (collect() logs the
+    // skip); a failed bind is UNVERIFIED on-device (bindUserService
+    // from :survival with ShizukuProvider multiprocess=false) until Ed's
+    // next match + logs prove it. Runs on markerCheckExecutor (daemon,
+    // off the looper) — never on the frame path, never a popup, never a
+    // re-authorization.
+    private fun pollSystemViewFromSurvival() {
+        try {
+            try { ShizukuShellExecutor.ensureShellBound() } catch (_: Throwable) { }
+            DiagnosticsAuthority.requestCollection("survival-watch")
+        } catch (_: Throwable) { }
+    }
 
     // SPLENDOR_P11_D5: cross-process watchdog. DeathWatch can only report a
     // death on the NEXT main-process start, so a death with no restart was
