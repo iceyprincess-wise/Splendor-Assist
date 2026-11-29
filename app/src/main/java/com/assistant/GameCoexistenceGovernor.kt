@@ -126,6 +126,34 @@ object GameCoexistenceGovernor {
             currentPressure = PressureLevel.YELLOW
             lastPressureSource = "battery"
         }
+        // #123 (gap 7 — stutter): OSCILLATION / HICCUP are true dead-ends.
+        // BurstForensicsEngine.record() publishes them into the device
+        // snapshot (stutterState) but wires no mitigation to them — only
+        // SEIZURE gets a brake (execution brake 2 + fast-brake latch).
+        // Their only other consumers are a log line and the FilterEngine
+        // report string ("UNDER STRAIN"). A repeated burst pattern
+        // (OSCILLATION: 2+ bursts in 10 s) or a single real burst
+        // (HICCUP: >=3 frames >4x vsync budget in a 1 s slice) is the
+        // earliest sign the device is stuttering; shed non-gameplay work
+        // early so the next burst never becomes a SEIZURE. Same shape as
+        // #120's battery override above: GREEN -> YELLOW only, never
+        // lowers a worse pressure, stale snapshot ignored, UNKNOWN / CALM /
+        // SEIZURE never fire here. The decay thread restores CALM 5 s
+        // after the last burst, so the override self-clears. The two
+        // blocks are independent (each reads the snapshot, each only
+        // raises GREEN -> YELLOW); this block was re-based onto the
+        // post-#120 file (4fd90cf) by the coordinator, so this stage
+        // pushes cleanly on live HEAD.
+        try {
+            val dev = PerformanceTelemetryRegistry.currentDeviceState()
+            val fresh = System.currentTimeMillis() - dev.updatedMs < 15_000L
+            if (fresh && (dev.stutterState == "OSCILLATION" || dev.stutterState == "HICCUP") &&
+                currentPressure == PressureLevel.GREEN
+            ) {
+                currentPressure = PressureLevel.YELLOW
+                lastPressureSource = "stutter"
+            }
+        } catch (_: Throwable) { }
         lastFrameTimeMs = now
         frameCounter.incrementAndGet()
     }
