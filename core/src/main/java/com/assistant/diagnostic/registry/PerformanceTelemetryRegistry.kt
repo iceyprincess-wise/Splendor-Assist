@@ -416,6 +416,64 @@ object PerformanceTelemetryRegistry {
         return if (now - visionGoalReadCacheMs < 15_000L) visionGoalReadCache else -1f
     }
 
+    // ---- BOOSTER PING (measured link RTT; #121) ----
+    // NetProbeEngine measures the real TCP-connect RTT in :survival, but the
+    // overlay status TextView is GONE during capture (No68-C-D20) and the
+    // notification runs in main — the :survival volatile is unreadable
+    // there. Same file-backed pattern as the vision-cost channel above:
+    // the measuring process publishes, the deciding/display process reads
+    // with a 15 s freshness window and a 2 s read throttle. -1f means "no
+    // fresh sample" — never 0 ms, so the absence of a measurement is never
+    // shown as a perfect ping. File write throttled to 1 per 1000 ms
+    // inside publish (probeOnce runs every few seconds); the in-memory
+    // value always updates. The value is the RTT to the fastest resolver
+    // (TCP connect to 8.8.8.8:53 or 1.1.1.1:53) — NEVER a game-server ping.
+    @Volatile private var boosterPingMs = -1f
+    @Volatile private var boosterPingMsAt = 0L
+    @Volatile private var boosterPingFile: File? = null
+    @Volatile private var boosterPingWriteAt = 0L
+    @Volatile private var boosterPingReadAt = 0L
+    @Volatile private var boosterPingReadCache = -1f
+    @Volatile private var boosterPingReadCacheMs = 0L
+
+    @JvmStatic
+    fun publishBoosterPing(pingMs: Float) {
+        boosterPingMs = pingMs; boosterPingMsAt = System.currentTimeMillis()
+        val now = boosterPingMsAt
+        if (now - boosterPingWriteAt < 1000L) return
+        boosterPingWriteAt = now
+        ensureFile()
+        try {
+            if (boosterPingFile == null) boosterPingFile = file?.parentFile?.let { File(it, "perf_boosterping.txt") }
+            boosterPingFile?.writeText(pingMs.toString() + "|" + boosterPingMsAt)
+        } catch (_: Throwable) { }
+    }
+
+    /** Fresh in-memory value wins, else a throttled file read. -1f when no fresh sample exists. */
+    @JvmStatic
+    fun currentBoosterPing(): Float {
+        val now = System.currentTimeMillis()
+        if (now - boosterPingMsAt < 15_000L) return boosterPingMs
+        if (now - boosterPingReadAt < 2_000L) return if (now - boosterPingReadCacheMs < 15_000L) boosterPingReadCache else -1f
+        boosterPingReadAt = now
+        ensureFile()
+        try {
+            if (boosterPingFile == null) boosterPingFile = file?.parentFile?.let { File(it, "perf_boosterping.txt") }
+            val f = boosterPingFile?.takeIf { it.exists() } ?: return if (now - boosterPingReadCacheMs < 15_000L) boosterPingReadCache else -1f
+            val p = f.readText().split("|")
+            if (p.isNotEmpty() && p[0].isNotEmpty()) {
+                val ts = if (p.size >= 2) p[1].toLongOrNull() ?: 0L else 0L
+                if (ts > 0L && now - ts < 15_000L) {
+                    boosterPingReadCache = p[0].toFloatOrNull() ?: -1f; boosterPingReadCacheMs = ts
+                } else {
+                    boosterPingReadCache = -1f; boosterPingReadCacheMs = 0L
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return if (now - boosterPingReadCacheMs < 15_000L) boosterPingReadCache else -1f
+    }
+
     // ---- PANEL GAP (Choreographer vsync gaps; #118, gap 5) ----
     // The coexistence governor's thresholds (22/30 ms) were written for
     // vsync gaps and fed admitted-vision-frame deltas by mistake — the

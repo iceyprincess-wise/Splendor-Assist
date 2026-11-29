@@ -193,6 +193,10 @@ object FreeBoosterController {
         requestTransportPreference()
         acquireWakeLock()
         applyKeepaliveBoost(true)
+        // #121: local booster (no server) — stop background data hogs,
+        // apply the fastest DNS, whitelist the game from Doze, exempt it
+        // from Data Saver. Fail-open inside; shell parts need the shell.
+        appCtx?.let { try { LocalBoosterEngine.onMatchStarted(it) } catch (_: Throwable) { } }
         RuntimeLogger.log(
             "BOOSTER MATCH START " + FreeBoosterEngine.snapshot(gatherReadings(), true),
             "BOOSTER"
@@ -204,6 +208,9 @@ object FreeBoosterController {
         releaseWakeLock()
         applyKeepaliveBoost(false)
         applyDnsPaused(false)
+        // #121: restore the user's DNS (the local booster changed it on
+        // match start). Fail-open inside; no-op when nothing was applied.
+        appCtx?.let { try { LocalBoosterEngine.onMatchEnded(it) } catch (_: Throwable) { } }
         inMatchPolls = 0
         RuntimeLogger.log(
             "BOOSTER MATCH END " + FreeBoosterEngine.snapshot(gatherReadings(), false),

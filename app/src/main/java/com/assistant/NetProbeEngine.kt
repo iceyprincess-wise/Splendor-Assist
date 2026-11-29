@@ -169,6 +169,17 @@ object NetProbeEngine {
         }
         PerformanceTelemetryRegistry.publishNet(
             rtt, jitter, quality, CarrierProfileEngine.current.name, NetworkStateEngine.transport)
+        // #121: publish the measured RTT to the booster channel so the main
+        // process can show the REAL ping in the notification — the :survival
+        // volatile is unreadable from main, and the overlay status TextView
+        // is gone during capture. The value is the TCP-connect RTT to the
+        // fastest resolver, never a game-server ping.
+        // #121-REPAIR: publish ONLY a real measurement. rtt is 0f when no
+        // sample ever succeeded (link down, both resolvers unreachable, or
+        // the first probes after onLinkChanged() all failed) — publishing
+        // 0f would overwrite the channel's -1f "no fresh sample" sentinel
+        // and display a fabricated "Ping 0ms". The guard keeps -1f.
+        if (rtt > 0f) try { PerformanceTelemetryRegistry.publishBoosterPing(rtt) } catch (_: Throwable) { }
         // Live ping quality was measured here but never published to the bus
         // that consumers read, so AdapterSignalBus.pingQuality stayed "UNKNOWN".
         com.assistant.diagnostic.AdapterSignalBus.publishPing(quality)

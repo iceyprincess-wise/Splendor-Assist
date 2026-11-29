@@ -54,6 +54,16 @@ object RuntimeNotificationCoordinator{
 
             append(if(antiban)"🎶 AntiBan  " else "")
             append(if(matchDetected)"🕶️ Match  " else "")
+            // #121: show the REAL measured ping (TCP-connect RTT to the
+            // fastest resolver, published by NetProbeEngine in :survival
+            // through the booster registry channel). -1f means no fresh
+            // sample — never invent a number. 0f is never a measurement
+            // either: the publisher guards rtt > 0f, and this guard is
+            // defence in depth, so no future 0f from any publisher can
+            // ever display as "Ping 0ms". This is a link ping, never
+            // a game-server ping.
+            val pingMs = try { com.assistant.diagnostic.registry.PerformanceTelemetryRegistry.currentBoosterPing() } catch (_: Throwable) { -1f }
+            if (pingMs > 0f) append("Ping ${pingMs.toInt()}ms ")
         }
 
         val n:Notification=
