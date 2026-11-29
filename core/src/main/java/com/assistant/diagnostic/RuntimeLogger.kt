@@ -76,7 +76,7 @@ object RuntimeLogger {
                 try {
                     Thread.sleep(5000L)
                 } catch (_: Throwable) {
-                    return
+                    return@Thread
                 }
                 val probe = Thread(
                     { try { monitorProbe() } catch (_: Throwable) {} },
