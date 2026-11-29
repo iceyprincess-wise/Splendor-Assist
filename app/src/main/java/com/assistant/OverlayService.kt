@@ -172,13 +172,46 @@ class OverlayService : Service(), ComponentCallbacks2 {
     private var modMenuController: ModMenuController? = null
     private var interceptionBridge: com.assistant.overlay.bridge.InterceptionControlRoomBridge? = null
     private var processingThread: Thread? = null
+    // FIX 2 (GC audit): the two vision buffers are a PING-PONG pair.
+    // The listener alternates: each frame is copied into the slot that
+    // does NOT hold the latest frame (Image plane -> slot is copy #1 and
+    // stays — the plane buffer dies with image.close(), C1). The
+    // coroutine dedups and variances the current buffer against the
+    // previous frame's buffer directly (passed as a parameter), so the
+    // second full-frame copy (old targetBuf.put into
+    // previousVisionBuffer, ~30 MB/s at the real 288x640 geometry) is
+    // gone. previousVisionBuffer is now slot 1 of the pair, NOT a copy
+    // destination: it holds the previous frame's own bytes.
     @Volatile private var reusableVisionBuffer: java.nio.ByteBuffer? = null
-    // N4: generation of the frame bytes currently held in
-    // reusableVisionBuffer. The listener allocates a FRESH buffer (never
-    // reuses the shared one) when the generation has advanced since the
-    // last copy, so an abandoned coroutine returning late can never read
-    // bytes overwritten by a newer frame.
+    // N4: generation of the bytes currently held in each ping-pong
+    // slot. The listener allocates a FRESH buffer into the target slot
+    // when THAT slot's stamp differs from the current generation — never
+    // reuses it. A slot may be reused only when its stamp IS the current
+    // generation: only current-generation coroutines can hold that
+    // buffer, and single-flight guarantees the previous one finished,
+    // so no live or abandoned coroutine is reading it. A single stamp
+    // (generation of the last copy) is NOT enough: after an abandon the
+    // first copy sets the stamp, and the second copy would reuse the
+    // other slot while the abandoned coroutine still reads it — the
+    // N4 race, reintroduced. Per-slot stamps close it: the abandoned
+    // coroutine's slot keeps its old stamp forever, so the listener
+    // always allocates fresh into it and the abandoned buffer is
+    // orphaned, exactly as the single-slot code did.
     @Volatile private var visionBufferGeneration = 0
+    @Volatile private var previousVisionBufferGeneration = 0
+    // FIX 2: which ping-pong slot holds the latest frame. Written only
+    // by the listener (single capture thread); the coroutine never reads
+    // it — the previous buffer is passed to launchVisionFrame as a
+    // parameter, so a late abandon cannot flip the pair under a running
+    // coroutine. False initially (no frame yet): the first copy writes
+    // previousVisionBuffer, the second reusableVisionBuffer; the slots
+    // are equivalent, the flag only tracks the alternation.
+    private var visionLatestInPrevious = false
+    // FIX 2: the last backend-3 (screencap) buffer, so a screencap frame
+    // dedups/variances against the previous screencap frame without a
+    // copy. Written/read only on the submit path (single-flight);
+    // cleared by resetFrameHistory() on backend switch.
+    private var lastScreencapBuffer: java.nio.ByteBuffer? = null
     private var previousVisionLayout: Triple<Int, Int, Int>? = null
     @Volatile private var previousVisionBuffer: java.nio.ByteBuffer? = null
     // SPLENDOR_P6_DEDUP_DIAG_FIELDS_BEGIN
@@ -560,16 +593,27 @@ class OverlayService : Service(), ComponentCallbacks2 {
 
         val visionBuffer: java.nio.ByteBuffer = if (startVision) {
             val required = originalBuffer.remaining()
-            val existing = reusableVisionBuffer
-            // N4: allocate a FRESH buffer when the generation has advanced
-            // since the last copy — the previous generation's buffer may
-            // still be read by an abandoned coroutine returning late, and
-            // reusing it here would overwrite the bytes it is reading
-            // (the data race that killed the old 500 ms watchdog).
-            val buffer: java.nio.ByteBuffer = if (existing == null || existing.capacity() < required || visionGeneration.get() != visionBufferGeneration) {
+            // FIX 2 (GC audit): ping-pong write — the target slot is the
+            // one that does NOT hold the latest frame (see the field
+            // comment). The other slot keeps the previous frame's bytes
+            // and is passed to the coroutine below as the dedup/variance
+            // input, so no second copy is spent.
+            val writeToPrevious = !visionLatestInPrevious
+            val existing = if (writeToPrevious) previousVisionBuffer else reusableVisionBuffer
+            // N4: allocate a FRESH buffer into the target slot when THAT
+            // slot's stamp differs from the current generation — the
+            // previous generation's buffer may still be read by an
+            // abandoned coroutine returning late, and reusing it here
+            // would overwrite the bytes it is reading (the data race
+            // that killed the old 500 ms watchdog). Per-slot stamps
+            // (see the field comment): a single "last copy" stamp would
+            // let the second copy after an abandon reuse the abandoned
+            // coroutine's slot.
+            val slotGeneration = if (writeToPrevious) previousVisionBufferGeneration else visionBufferGeneration
+            val buffer: java.nio.ByteBuffer = if (existing == null || existing.capacity() < required || visionGeneration.get() != slotGeneration) {
                 val allocated = java.nio.ByteBuffer.allocateDirect(if (required > 0) required else 1)
-                reusableVisionBuffer = allocated
-                visionBufferGeneration = visionGeneration.get()
+                if (writeToPrevious) previousVisionBuffer = allocated else reusableVisionBuffer = allocated
+                if (writeToPrevious) previousVisionBufferGeneration = visionGeneration.get() else visionBufferGeneration = visionGeneration.get()
                 allocated
             } else {
                 existing
@@ -579,6 +623,9 @@ class OverlayService : Service(), ComponentCallbacks2 {
             buffer.put(originalBuffer)
             originalBuffer.rewind()
             buffer.flip()
+            // The slot just written holds the latest frame; the other slot
+            // holds the previous frame (null on the first frame).
+            visionLatestInPrevious = writeToPrevious
             buffer
         } else {
             emptyVisionBuffer
@@ -615,7 +662,13 @@ class OverlayService : Service(), ComponentCallbacks2 {
         image.close()
 
         // Launch Vision Coroutine with SAFE copied buffer
-        if (startVision) launchVisionFrame(visionBuffer, width, height, rowStride, pixelStride, capturedAtNanos)
+        if (startVision) {
+            // FIX 2: the previous frame's buffer is the slot NOT just
+            // written — read AFTER the copy above, so it is the other
+            // slot's bytes. Null on the first frame (dedup skipped).
+            val priorBuffer: java.nio.ByteBuffer? = if (visionLatestInPrevious) reusableVisionBuffer else previousVisionBuffer
+            launchVisionFrame(visionBuffer, priorBuffer, width, height, rowStride, pixelStride, capturedAtNanos)
+        }
 
         // Trigger OCR if interval met (uses already-populated reusableBitmap).
         // Queue item 6 (F5): the due check already ran at the copy above
@@ -646,8 +699,14 @@ class OverlayService : Service(), ComponentCallbacks2 {
     // source. The caller holds the single-flight flag (visionInFlight)
     // before calling; the coroutine's finally clears it for the current
     // generation, exactly as the listener did before the extraction.
+    // FIX 2: previousBuffer is the previous frame's bytes (the
+    // listener's other ping-pong slot, or the last screencap buffer) —
+    // passed as a parameter, never read from the shared fields, so a
+    // late abandon cannot swap the pair under a running coroutine.
+    // Null on the first frame of an era (dedup skipped, variance 0).
     private fun launchVisionFrame(
         visionBuffer: java.nio.ByteBuffer,
+        previousBuffer: java.nio.ByteBuffer?,
         width: Int,
         height: Int,
         rowStride: Int,
@@ -694,7 +753,7 @@ class OverlayService : Service(), ComponentCallbacks2 {
             try {
                 com.assistant.CrashForensics.mark(3, 2, captureFrameCount)
                 // Exact byte comparison: repeated capture content must not trigger another action.
-                if (previousVisionLayout == Triple(width, height, rowStride) && previousVisionBuffer?.let { prior ->
+                if (previousVisionLayout == Triple(width, height, rowStride) && previousBuffer?.let { prior ->
                     com.assistant.runtime.CaptureContent.same(visionBuffer, prior, width, height, rowStride, pixelStride) { x, y ->
                         com.assistant.vision.OverlaySelfMask.isSelfDrawnCapture(x, y)
                     }
@@ -732,34 +791,38 @@ class OverlayService : Service(), ComponentCallbacks2 {
                 val normalized = com.assistant.FrameNormalizer.normalize(visionBuffer, width, height, rowStride, pixelStride, capturedAtNanos)
                 stage("normalize", t0); t0 = System.nanoTime()
                 com.assistant.CrashForensics.mark(4, 2, captureFrameCount)
-                val prevBuf = previousVisionBuffer
+                val prevBuf = previousBuffer
                 val opticalVariance = if (prevBuf != null && prevBuf.remaining() == visionBuffer.remaining()) {
                     try { com.assistant.NativeBridge.nativeComputeOpticalVariance(visionBuffer, prevBuf, width, height, rowStride, 0, 0, width, height).coerceIn(0f, 1f) } catch (_: Throwable) { 0f }
                 } else 0f
                 stage("opticalVariance", t0); t0 = System.nanoTime()
-                val cap = visionBuffer.remaining()
-                val prevStore = previousVisionBuffer
-                val targetBuf = if (prevStore == null || prevStore.capacity() < cap) {
-                    val alloc = java.nio.ByteBuffer.allocateDirect(cap)
-                    previousVisionBuffer = alloc
-                    alloc
-                } else {
-                    prevStore
-                }
-                targetBuf.clear()
-                val pos = visionBuffer.position()
-                targetBuf.put(visionBuffer)
-                visionBuffer.position(pos)
-                targetBuf.flip()
+                // FIX 2 (GC audit): the second full-frame copy is gone.
+                // previousBuffer IS the previous frame's bytes (the
+                // listener's other ping-pong slot / the last screencap
+                // buffer) — dedup and variance above already read it, so
+                // there is nothing left to store. The previous bytes
+                // cannot be torn under the coroutine: it holds both
+                // buffers as parameters (fixed object references), and
+                // the listener overwrites a slot's bytes only by reusing
+                // it — which happens only when the generation has NOT
+                // advanced since the last copy (no abandon) and
+                // single-flight is free (the previous coroutine
+                // finished). On a generation advance the listener
+                // allocates a FRESH object, so an abandoned coroutine's
+                // buffers are never overwritten. This closes the old
+                // copy's stale-bytes envelope (see the N4 note below),
+                // it does not carry it over.
                 com.assistant.ControlMappingTrainer.observe(visionBuffer, width, height, rowStride, pixelStride)
                 stage("observe", t0); t0 = System.nanoTime()
                 com.assistant.VisionCore.process(normalized)
                 stage("visionCore", t0); t0 = System.nanoTime()
                 // N4: late return from VisionCore after an abandon — do not
                 // train, ignite, assemble, or dispatch on a stale frame.
-                // (The shared previousVisionBuffer copy above may already
-                // have run with stale bytes; that only perturbs one
-                // frame's variance/dedup input, it cannot dispatch.)
+                // (The previous-frame bytes this frame deduped/varianced
+                // against cannot be torn: the coroutine holds them as a
+                // parameter, and the listener never overwrites a buffer
+                // an abandoned coroutine holds — see the FIX 2 note
+                // above. The old copy's stale-bytes envelope is closed.)
                 if (frameGeneration != visionGeneration.get()) return@launch
                 com.assistant.CrashForensics.mark(4, 2, captureFrameCount)
                 com.assistant.BoosterIgnition.ensureIgnited(this@OverlayService)
@@ -853,7 +916,13 @@ class OverlayService : Service(), ComponentCallbacks2 {
         }
         lastFrameProcessedMs = System.currentTimeMillis()
         com.assistant.SplendorCaptureRecovery.markFrame()
-        launchVisionFrame(buffer, width, height, rowStride, pixelStride, System.nanoTime())
+        // FIX 2: the previous screencap frame's buffer is the dedup/
+        // variance input — no copy. The submitted buffer becomes the
+        // previous for the next submit (single-flight: the last frame's
+        // coroutine has finished before this submit could take the flag).
+        val priorBuffer = lastScreencapBuffer
+        lastScreencapBuffer = buffer
+        launchVisionFrame(buffer, priorBuffer, width, height, rowStride, pixelStride, System.nanoTime())
         return true
     }
 
@@ -861,7 +930,20 @@ class OverlayService : Service(), ComponentCallbacks2 {
     // previous frame must not dedup-match or feed optical variance
     // across the switch. Called by CaptureAuthority.setBackend().
     fun resetFrameHistory() {
+        // FIX 2: both ping-pong slots clear, so the first frame of the
+        // new era has no previous (dedup skipped) and the second frame's
+        // previous is the first frame's buffer — never a pre-switch
+        // buffer, which could false-positive a dedup match across eras.
+        // (Before the ping-pong, only previousVisionBuffer was cleared;
+        // the listener's slot is now itself the previous-frame store.)
+        // CORRECTION to the audit: this clears on BACKEND SWITCH
+        // (called only by CaptureAuthority.setBackend), not on every
+        // geometry change — a geometry change is handled by the layout
+        // check (dedup skipped) and the capacity check (fresh alloc).
+        reusableVisionBuffer = null
         previousVisionBuffer = null
+        lastScreencapBuffer = null
+        visionLatestInPrevious = false
         previousVisionLayout = null
     }
 
