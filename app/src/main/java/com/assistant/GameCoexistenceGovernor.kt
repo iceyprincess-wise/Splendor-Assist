@@ -154,6 +154,48 @@ object GameCoexistenceGovernor {
                 lastPressureSource = "stutter"
             }
         } catch (_: Throwable) { }
+        // #126 (gap 7): input DELAYED is the next dead-end verdict band.
+        // DELAYED (main-thread latency 33-66 ms, InputLatencyEngine.kt:180)
+        // has NO mitigation: the classification is published (bus +
+        // registry publishDeviceInput, :190) and read by NOBODY for a
+        // decision — "DELAYED" appears nowhere else repo-wide; it is not
+        // in LagVerdict's starvedInputClassifications (VSYNC_STARVATION /
+        // THERMAL_THROTTLE_ACTIVE / LAGGING / TOUCH_IRQ_STALL) and not in
+        // AdapterSignalBus.inputIsLagging (LAGGING / TOUCH_IRQ_STALL), so
+        // it feeds nothing. The >= 33L block is entered in the DELAYED
+        // band but does nothing there: the main-thread priority boost is
+        // guarded by latencyMs >= 66L (:203), the LAGGING band. LAGGING
+        // already feeds CHOKING -> brake, so only DELAYED needs hands.
+        // The snapshot already carries the field (inputClassification,
+        // 9th pipe field, published on every ~200 ms measurement), so no
+        // new channel is needed — the governor reads it here, same pattern
+        // as #120/#123. DELAYED is discriminating: the signal is
+        // re-measured every ~200 ms and the next measurement overwrites
+        // the classification, so the override self-clears within ~200 ms
+        // of the main thread recovering — it cannot pin the governor at
+        // YELLOW. Effect: while the main thread is congested the governor
+        // raises pressure to at least YELLOW, so the #118 gates throttle
+        // OCR to every 4th frame and analytics to every 2nd — non-gameplay
+        // work sheds while the dispatch path is struggling; the game path
+        // is untouched. The override never lowers pressure (RED stays
+        // RED), never fires on a stale snapshot (same 15 s rule as
+        // #115/#116/#118/#120/#123) or on the unknown sentinel. Sits
+        // outside the classification block so it also applies on the first
+        // frame, same anchor as #120/#123. The "PURGE TRIGGERED" log line
+        // in InputLatencyEngine (:214) is corrected in this piece: no
+        // purge call exists anywhere in that file — the line claimed a
+        // purge that never happens (false text of the same class as #113's
+        // "severely throttled"); it now says what actually happened (the
+        // main-thread priority boost was posted).
+        val delayedForcesYellow = try {
+            val s = PerformanceTelemetryRegistry.currentDeviceState()
+            val fresh = System.currentTimeMillis() - s.updatedMs < 15_000L
+            fresh && s.inputClassification == "DELAYED"
+        } catch (_: Throwable) { false }
+        if (delayedForcesYellow && currentPressure == PressureLevel.GREEN) {
+            currentPressure = PressureLevel.YELLOW
+            lastPressureSource = "input"
+        }
         lastFrameTimeMs = now
         frameCounter.incrementAndGet()
     }

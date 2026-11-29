@@ -190,7 +190,9 @@ object InputLatencyEngine {
         try { com.assistant.diagnostic.registry.PerformanceTelemetryRegistry.publishDeviceInput(classification) } catch (_: Throwable) {}
 
         // CONDITIONLESS ACTIVE MITIGATION:
-        // No warmup delays. If main thread is congested, immediately trigger purges.
+        // No warmup delays. If main thread is congested, immediately post
+        // a main-thread priority boost (no purge runs here — the old
+        // comment and the log below claimed purges that never happen).
         // No68-E1-D17: the old code published a SECOND input signal here
         // ("MAIN_THREAD_CONGESTION"), which overwrote the classification
         // published two lines above — readers (inputIsLagging, the
@@ -211,7 +213,7 @@ object InputLatencyEngine {
                     try { Process.setThreadPriority(Process.myTid(), Process.THREAD_PRIORITY_URGENT_DISPLAY) } catch (_: Throwable) {}
                 }
 
-                RuntimeLogger.log("INPUT CRITICAL LAG: ${latencyMs}ms (total lag events: $lagEvents). PURGE TRIGGERED.", "INPUT")
+                RuntimeLogger.log("INPUT CRITICAL LAG: ${latencyMs}ms (total lag events: $lagEvents). Main-thread priority boost posted.", "INPUT")
             }
         }
     }
