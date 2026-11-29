@@ -1,6 +1,5 @@
 package com.assistant
 
-import com.assistant.diagnostic.AdapterSignalBus
 import com.assistant.runtime.*
 import com.assistant.runtime.ActionClass
 import com.assistant.runtime.EngineCapability
@@ -47,33 +46,24 @@ object SpeedCompensationContributor : GameplayContributor {
             authority = authority,
             confidence = frame.confidence,
             durationHintMs = run {
-                // PHASE3: thermal + battery now properly wired into duration scaling
                 // SPLENDOR_P7_AGGRO_READ_SPEED_BEGIN
                 // Task 2C: read the cross-process registry value, the same
                 // channel every other aggression consumer uses.
                 val aggro = com.assistant.diagnostic.registry.PerformanceTelemetryRegistry.currentFilterAggression()
                 // SPLENDOR_P7_AGGRO_READ_SPEED_END
-                // Bus snapshot() rewiring (batch 5): one snapshot, derived
-                // once — the old code read nine separate bus getters, so
-                // the `when` branches could mix generations (e.g. a
-                // thermal value from before a publish with a battery value
-                // from after it). Formulas are the getters' own
-                // (AdapterSignalBus), evaluated on this one generation.
-                val snap = AdapterSignalBus.snapshot()
-                val thermalIsSevere = snap.thermalStatus >= 3
-                val batteryCritical = snap.batteryLevel in 0..14 && !snap.batteryCharging
-                val lagIsChoking = snap.lagVerdict == "CHOKING"
-                val memoryIsCritical = snap.memoryTier == "CRITICAL"
-                val inputIsLagging = snap.inputClassification == "LAGGING" || snap.inputClassification == "TOUCH_IRQ_STALL"
-                val stutterIsSevere = snap.stutterState == "SEIZURE"
-                val memoryIsUnderPressure = snap.memoryTier == "CRITICAL" || snap.memoryTier == "PRESSURE"
                 val p = when {
-                    thermalIsSevere -> 0.4f          // severe heat: very short gestures
-                    batteryCritical -> 0.5f          // critical battery: reduce load
-                    lagIsChoking || memoryIsCritical -> 0.5f
-                    inputIsLagging -> 0.7f
-                    stutterIsSevere -> 0.65f         // now actually works (bus was never published before)
-                    snap.lagVerdict == "JITTERY" || memoryIsUnderPressure -> 0.8f
+                    // #138: the verdict/tier shortening branches are deleted
+                    // the same way as the brake (#119). Thermal, battery,
+                    // CHOKING/memory, input-lagging, SEIZURE and
+                    // JITTERY/PRESSURE are all strain signals, not gameplay
+                    // signals — shortening the gesture for them buys
+                    // smoothness by weakening a gameplay engine (Ed's
+                    // standing rule). Under strain alone the window now
+                    // falls through to full strength (1.0x, or the 1.2x
+                    // extremist branch). The shed sheds capture rate
+                    // (#116), vision work (#115) and OCR/analytics (#118)
+                    // instead. The bus snapshot + its seven local vals are
+                    // deleted with the branches (now dead).
                     // #119 (gap 6): the shed brake is deliberately NOT read
                     // here. A live brake must never shorten a gesture (Ed's
                     // standing rule: never buy smoothness by weakening a
