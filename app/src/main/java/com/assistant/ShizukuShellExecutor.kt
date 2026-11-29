@@ -51,6 +51,7 @@ object ShizukuShellExecutor {
     private const val PACKAGE_NAME = "com.assistant.overlay"
     private const val SERVICE_VERSION = 1
     private const val SERVICE_TAG = "splendor-shell-service"
+    private const val PROCESS_NAME_SUFFIX = "shell"
     private const val DEFAULT_TIMEOUT_MS = 10_000L
 
     /** One shell command result. [ok] is true only on exit code 0. */
@@ -307,7 +308,7 @@ object ShizukuShellExecutor {
             if (state(context) != ShizukuConnectionState.READY) return false
             val args = Shizuku.UserServiceArgs(
                 ComponentName(context.applicationContext, ShellUserService::class.java)
-            ).daemon(true).version(SERVICE_VERSION).tag(SERVICE_TAG)
+            ).daemon(true).version(SERVICE_VERSION).tag(SERVICE_TAG).processNameSuffix(PROCESS_NAME_SUFFIX)
             Shizuku.bindUserService(args, shellServiceConnection)
             true
         } catch (e: Throwable) {
@@ -388,7 +389,7 @@ object ShizukuShellExecutor {
         return try {
             val args = Shizuku.UserServiceArgs(
                 ComponentName(PACKAGE_NAME, ShellUserService::class.java.name)
-            ).daemon(true).version(SERVICE_VERSION).tag(SERVICE_TAG)
+            ).daemon(true).version(SERVICE_VERSION).tag(SERVICE_TAG).processNameSuffix(PROCESS_NAME_SUFFIX)
             Shizuku.bindUserService(args, shellServiceConnection)
             true
         } catch (e: Throwable) {
@@ -403,7 +404,7 @@ object ShizukuShellExecutor {
         try {
             val args = Shizuku.UserServiceArgs(
                 ComponentName(context.applicationContext, ShellUserService::class.java)
-            ).daemon(true).version(SERVICE_VERSION).tag(SERVICE_TAG)
+            ).daemon(true).version(SERVICE_VERSION).tag(SERVICE_TAG).processNameSuffix(PROCESS_NAME_SUFFIX)
             Shizuku.unbindUserService(args, shellServiceConnection, false)
         } catch (e: Throwable) {
             log("SHIZUKU_UNBIND_SHELL_SERVICE_FAILED " + e.toString())
