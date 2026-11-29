@@ -66,7 +66,13 @@ object BeastTackleEngine {
     @Volatile private var lastClosedLogMs = 0L
 
     fun window(frame: RuntimeFrame): BeastWindow {
-        val closed = { reason: String, ballSpeed: Float = Float.NaN, dist: Float = Float.NaN, dot: Float = Float.NaN ->
+        // CI REPAIR (2026-11-29, run 46284592013): `closed` was a lambda
+        // literal with default parameter values — Kotlin lambda
+        // literals do not support defaults, and named-argument calls
+        // on a lambda resolve to invoke() with the wrong arity. A
+        // local fun supports defaults + named arguments. Log text,
+        // 5 s throttle and every gate are identical.
+        fun closed(reason: String, ballSpeed: Float = Float.NaN, dist: Float = Float.NaN, dot: Float = Float.NaN): BeastWindow {
             val now = System.currentTimeMillis()
             if (now - lastClosedLogMs >= 5_000L) {
                 lastClosedLogMs = now
@@ -77,7 +83,7 @@ object BeastTackleEngine {
                     )
                 } catch (_: Throwable) { }
             }
-            BeastWindow(false, reason, null)
+            return BeastWindow(false, reason, null)
         }
         if (!frame.trusted || frame.hasBall) return closed("no-ball-or-ours")
         if (frame.captureWidth <= 0f || frame.captureHeight <= 0f) return closed("no-capture")
