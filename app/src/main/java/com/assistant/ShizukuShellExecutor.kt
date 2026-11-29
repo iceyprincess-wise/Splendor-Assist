@@ -49,7 +49,12 @@ object ShizukuShellExecutor {
 
     private const val TAG = "ShizukuShellExecutor"
     private const val PACKAGE_NAME = "com.assistant.overlay"
-    private const val SERVICE_VERSION = 1
+    // #148 (2026-11-29): bumped 1 -> 2. The Shizuku server keys its user-service
+    // record by package:tag and recreates it ONLY when the version code differs
+    // (UserServiceManager.createUserServiceRecordIfNeededLocked). v331/v332
+    // prove 147 valid v1 requests all timed out with no binder delivered, so
+    // the v1 record is presumed stale/stuck server-side; v2 forces recreation.
+    private const val SERVICE_VERSION = 2
     private const val SERVICE_TAG = "splendor-shell-service"
     private const val PROCESS_NAME_SUFFIX = "shell"
     private const val DEFAULT_TIMEOUT_MS = 10_000L
