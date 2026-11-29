@@ -41,7 +41,6 @@ import android.os.Looper
 import android.os.Process
 import android.util.DisplayMetrics
 import android.view.ContextThemeWrapper
-import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.WindowManager
@@ -84,10 +83,6 @@ class OverlayService : Service(), ComponentCallbacks2 {
             private set
 
         @JvmStatic
-        fun restartCaptureIfAlive(): Boolean =
-            instance?.restartCapture() ?: false
-
-        @JvmStatic
         fun projectionRevoked(): Boolean =
             instance?.isProjectionRevoked ?: false
 
@@ -119,11 +114,6 @@ class OverlayService : Service(), ComponentCallbacks2 {
         @JvmStatic
         fun currentCaptureGeometry(): Pair<Int, Int> =
             instance?.let { if (it.currentWidth > 0 && it.currentHeight > 0) it.currentWidth to it.currentHeight else 640 to 288 } ?: (640 to 288)
-
-        @JvmStatic
-        fun requestRecoveryPrompt() {
-            instance?.showCaptureRecoveryPrompt()
-        }
 
         // SPLENDOR_V42_AUTOHEAL_STATIC_BEGIN
         // Named requestAutoHeal() (not autoHealCapture()) to avoid JVM signature
@@ -407,8 +397,6 @@ class OverlayService : Service(), ComponentCallbacks2 {
     private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
     private var keepAliveHandler = Handler(Looper.getMainLooper())
     private var keepAliveRunnable: Runnable? = null
-    @Volatile private var recoveryPromptShown = false
-    private var recoveryPromptView: TextView? = null
     private var lastPanicState: Boolean? = null
 
     private fun teardownCaptureResources(finalState: CaptureState = CaptureState.IDLE) {
@@ -1382,78 +1370,6 @@ class OverlayService : Service(), ComponentCallbacks2 {
             txtEngineStatus.text = text
             txtEngineStatus.setTextColor(color)
         }
-    }
-
-    fun showCaptureRecoveryPrompt() {
-        Handler(Looper.getMainLooper()).post {
-            try {
-                if (recoveryPromptShown) return@post
-                recoveryPromptShown = true
-                val prompt = TextView(this).apply {
-                    text = "⚠️ CAPTURE STOPPED - TAP TO RESTORE"
-                    setTextColor(Color.WHITE)
-                    setBackgroundColor(Color.TRANSPARENT)
-                    textSize = 14f
-                    setPadding(24, 18, 24, 18)
-                    gravity = Gravity.CENTER
-                    setOnClickListener {
-                        dismissCaptureRecoveryPrompt()
-                        requestFreshProjectionAuthorization()
-                    }
-                }
-                recoveryPromptView = prompt
-                val params = WindowManager.LayoutParams(
-                    WindowManager.LayoutParams.WRAP_CONTENT,
-                    WindowManager.LayoutParams.WRAP_CONTENT,
-                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                    // SPLENDOR_FG_TRUTH_V1 - FLAG_NOT_FOCUSABLE keeps the
-                    // recovery prompt from taking input focus away from the
-                    // running game while it is on screen (it stays tappable).
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-                    PixelFormat.TRANSLUCENT
-                )
-                params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                params.y = 120
-                windowManager.addView(prompt, params)
-                postRecoveryNotification()
-                RuntimeLogger.log("CAPTURE RECOVERY PROMPT shown (user tap restores authorization)", "AGENT")
-            } catch (t: Throwable) {
-                recoveryPromptShown = false
-                RuntimeLogger.log("CAPTURE RECOVERY PROMPT failed: ${t.javaClass.simpleName}: ${t.message}", "AGENT")
-            }
-        }
-    }
-
-    private fun dismissCaptureRecoveryPrompt() {
-        recoveryPromptView?.let {
-            try { windowManager.removeView(it) } catch (_: Throwable) {}
-        }
-        recoveryPromptView = null
-        recoveryPromptShown = false
-        try { notificationManager.cancel(1103) } catch (_: Throwable) {}
-    }
-
-    private fun requestFreshProjectionAuthorization() {
-        try {
-            val intent = Intent("com.assistant.REQUEST_PROJECTION").setPackage(packageName)
-            sendBroadcast(intent)
-            RuntimeLogger.log("Requested fresh MediaProjection authorization (broadcast com.assistant.REQUEST_PROJECTION)", "AGENT")
-        } catch (t: Throwable) {
-            RuntimeLogger.log("Failed to request fresh projection: ${t.message}", "AGENT")
-        }
-    }
-
-    private fun postRecoveryNotification() {
-        try {
-            val channel = NotificationChannel("capture_recovery", "Capture Recovery", NotificationManager.IMPORTANCE_HIGH)
-            notificationManager.createNotificationChannel(channel)
-            val notification = NotificationCompat.Builder(this, "capture_recovery")
-                .setContentTitle("Capture Stopped")
-                .setContentText("Tap to restore AI agent capture")
-                .setSmallIcon(android.R.drawable.stat_notify_error)
-                .build()
-            notificationManager.notify(1103, notification)
-        } catch (_: Throwable) {}
     }
 
     private fun setupMediaProjection(code: Int, intent: Intent) {

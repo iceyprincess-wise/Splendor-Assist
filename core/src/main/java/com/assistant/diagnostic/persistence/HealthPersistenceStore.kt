@@ -223,6 +223,21 @@ object HealthPersistenceStore {
             // can never fire: readAll never throws). Log it here.
             com.assistant.diagnostic.RuntimeLogger.log("HealthPersistence read failed: " + e, "HEALTH_IO")
 
+            // #140: the store on Ed's phone is a leftover file of NUL
+            // bytes (146 "read failed" events, 2026-11-25 12:12-12:41) —
+            // it holds no snapshots, yet it threw on EVERY read because
+            // readAll left it in place and no write ever replaced it.
+            // Delete it (best-effort) so the next read finds no file
+            // instead of re-throwing; the next write recreates it.
+            // file() is re-derived here (store is try-block scoped) and
+            // the delete is swallowed, so readAll still never throws.
+            try {
+                if (file(context).delete()) {
+                    com.assistant.diagnostic.RuntimeLogger.log("HealthPersistence corrupt store deleted", "HEALTH_IO")
+                }
+            } catch (_: Exception) {
+            }
+
             emptyList()
         }
     }

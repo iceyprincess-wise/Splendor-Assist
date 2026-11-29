@@ -237,7 +237,7 @@ object RuntimeSelfHealEngine {
 
     // ─────────────────────────────────────────────────────────────────────
     // CAPTURE THREAD MONITOR — most critical check
-    // Root cause of "decisions=22412 frozen": HyperOS revokes media projection
+    // Suspected cause of "decisions=22412 frozen" (UNVERIFIED hypothesis): HyperOS may revoke media projection
     // Agent has FULL AUTHORITY to restart via OverlayService.restartCapture()
     // ─────────────────────────────────────────────────────────────────────
     @Volatile private var lastKnownFrameId: Long = -1L
@@ -560,7 +560,7 @@ object RuntimeSelfHealEngine {
                     timestamp = fmt.format(Date()),
                     category = "CAPTURE_RESTART",
                     detected = "ImageReader capture thread STALE for ${staleMs / 1000}s. " +
-                        "Root cause: HyperOS silent kill of media projection (unverified hypothesis — no kill count is tracked). " +
+                        "Suspected cause (UNVERIFIED hypothesis — no kill count is tracked): HyperOS may have silently killed media projection. " +
                         "decisions counter frozen at frameId=${f.frameId}. " +
                         "Attempt #$captureRestartAttempts of 3 (session #$captureRestartSessionTotal).",
                     fix = if (restarted) "RESTART SENT to OverlayService.restartCapture(); awaiting frame resumption for verification." else
