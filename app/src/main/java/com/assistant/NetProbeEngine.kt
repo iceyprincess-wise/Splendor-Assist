@@ -10,7 +10,7 @@ import java.util.Locale
 
 object NetProbeEngine {
 
-    private val TARGETS = listOf("8.8.8.8" to 53, "1.1.1.1" to 53)
+    private val TARGETS = listOf("8.8.8.8" to 53, "1.1.1.1" to 53, "9.9.9.9" to 53)
     // ADMIN-TUNABLE (defaults = original hard-coded values)
     private val FAST_MS: Long get() = 2000L
     private val CALM_MS: Long get() = 5000L
@@ -39,10 +39,10 @@ object NetProbeEngine {
      * Batch 6b — fastest-wins resolver selection (the missing "best
      * connection" consumer, honestly scoped). Nothing in the repo can
      * pick a game server or a route — no game-server address exists
-     * anywhere in the code — but the probe already measures TWO public
+     * anywhere in the code — but the probe already measures THREE public
      * resolvers, and until now it used first-success (8.8.8.8 unless
      * it failed) and every other engine hardcoded 8.8.8.8. The
-     * selection below measures both once per selection round and
+     * selection below measures all three once per selection round and
      * publishes the faster one; RadioKeepAliveEngine sends its
      * keepalive to the winner instead of the hardcoded address.
      * A resolver is only ever a DNS endpoint, never a game route —
@@ -52,25 +52,30 @@ object NetProbeEngine {
 
     /*
      * Pure fastest-wins pick (pinned): the faster measured RTT wins;
-     * a failed measurement (-1) loses to any success; both failed (or
+     * a failed measurement (-1) loses to any success; all failed (or
      * tied) keeps the first resolver. No network access here — the
-     * caller supplies the two measured values.
+     * caller supplies the measured values.
      */
-    fun pickFaster(firstMs: Long, secondMs: Long): String {
-        if (firstMs < 0 && secondMs < 0) return TARGETS[0].first
-        if (firstMs < 0) return TARGETS[1].first
-        if (secondMs < 0) return TARGETS[0].first
-        return if (secondMs < firstMs) TARGETS[1].first else TARGETS[0].first
+    fun pickFaster(vararg ms: Long): String {
+        var best = 0
+        var bestMs = ms.getOrElse(0) { -1L }
+        for (i in 1 until ms.size) {
+            val m = ms[i]
+            if (m < 0) continue
+            if (bestMs < 0 || m < bestMs) { best = i; bestMs = m }
+        }
+        return TARGETS[best].first
     }
 
-    /** One fastest-wins selection round: measure both, publish the winner. */
+    /** One fastest-wins selection round: measure all three, publish the winner. */
     fun selectPreferredResolver() {
         val first = tcpRtt(TARGETS[0].first, TARGETS[0].second)
         val second = tcpRtt(TARGETS[1].first, TARGETS[1].second)
-        val winner = pickFaster(first, second)
+        val third = tcpRtt(TARGETS[2].first, TARGETS[2].second)
+        val winner = pickFaster(first, second, third)
         if (winner != preferredResolver) {
             preferredResolver = winner
-            RuntimeLogger.log("preferred resolver now $winner (8.8.8.8=${first}ms 1.1.1.1=${second}ms)", "NETPROBE")
+            RuntimeLogger.log("preferred resolver now $winner (8.8.8.8=${first}ms 1.1.1.1=${second}ms 9.9.9.9=${third}ms)", "NETPROBE")
         }
     }
 

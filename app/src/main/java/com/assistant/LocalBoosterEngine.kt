@@ -14,7 +14,7 @@ import java.io.File
  * (FreeBoosterEngine.onPoll -> FreeBoosterController.onMatchStarted/Ended),
  * the REAL RTT measurement (NetProbeEngine TCP connect, rtt volatile),
  * the fastest-resolver PICK (NetProbeEngine.selectPreferredResolver, 8.8.8.8
- * vs 1.1.1.1 — stored only, never applied), the transport preference
+ * vs 1.1.1.1 vs 9.9.9.9 — stored only, never applied), the transport preference
  * request, the SCREEN_BRIGHT_WAKE_LOCK, RadioKeepAliveEngine, and
  * killBackgroundProcesses (AggressiveMemoryHoarding — memory-driven, not
  * data-driven). This file builds only what was MISSING:
@@ -76,9 +76,9 @@ object LocalBoosterEngine {
     private const val MAX_KILL_PER_MATCH = 5
 
     // IP -> private-DNS hostname. private_dns_specifier takes a HOSTNAME,
-    // not an IP. 9.9.9.9 is not probed by NetProbeEngine (it measures
-    // 8.8.8.8 and 1.1.1.1 only) — listed only so a future probe round can
-    // use it.
+    // not an IP. 9.9.9.9 has been probed by NetProbeEngine since #136 (it
+    // measures 8.8.8.8, 1.1.1.1 and 9.9.9.9) — it was listed here since
+    // #121 so a probe round could use it.
     private val DNS_HOSTS = mapOf(
         "8.8.8.8" to "dns.google",
         "1.1.1.1" to "one.one.one.one",
