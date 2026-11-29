@@ -801,6 +801,24 @@ class OverlayService : Service(), ComponentCallbacks2 {
                 // copy's stale-bytes envelope (see the N4 note below),
                 // it does not carry it over.
                 com.assistant.ControlMappingTrainer.observe(visionBuffer, width, height, rowStride, pixelStride)
+                // NEXT-FIX (2026-11-29): training-done signal (Ed's
+                // requirement 1) — the app must TELL him when training
+                // is done so he can leave the button-config page. The
+                // overlay TextView is dead after capture starts
+                // (No68-C-D20), so the signal is a Toast on the main
+                // thread + a TRAINING-DONE log line. The trainer raises
+                // the event once per config-page completion; this
+                // per-frame call site consumes it.
+                if (com.assistant.ControlMappingTrainer.takeTrainingDoneEvent()) {
+                    try {
+                        com.assistant.diagnostic.RuntimeLogger.log("TRAINING-DONE all 4 slots trained on the button-config page — you can leave this page", "TRAINER")
+                    } catch (_: Throwable) { }
+                    try {
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            android.widget.Toast.makeText(applicationContext, "Training done — all 4 buttons learned. You can leave this page.", android.widget.Toast.LENGTH_LONG).show()
+                        }
+                    } catch (_: Throwable) { }
+                }
                 stage("observe", t0); t0 = System.nanoTime()
                 com.assistant.VisionCore.process(normalized)
                 stage("visionCore", t0); t0 = System.nanoTime()

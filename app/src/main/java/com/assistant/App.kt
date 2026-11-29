@@ -75,6 +75,9 @@ class App : Application() {
         ShizukuShellExecutor.registerListeners()
         OverrideStore.initialize(this)
         EngineCreditStore.initialize(this)
+        // NEXT-FIX (2026-11-29): one-time slot training — load the
+        // persisted trained slots (if any) before the first frame.
+        try { com.assistant.ControlMappingTrainer.initialize(this) } catch (_: Throwable) { }
         installF47CrashMirror()
         registerComponentCallbacks(object : ComponentCallbacks2 {
             override fun onTrimMemory(level: Int) = DiagnosticSamplers.onTrimMemory(level)

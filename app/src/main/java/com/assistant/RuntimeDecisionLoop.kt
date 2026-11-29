@@ -642,12 +642,12 @@ object RuntimeDecisionLoop {
         // controlled man — so it is NOT a joystick move and must not
         // go through the aim-origin/deflection path below (that path
         // would flick toward the ball, not up). The swipe starts on
-        // the Pressure button (slot 1, the Match-up button — see
-        // requiredControlSlot) and flicks straight up by the standard
+        // the Pressure button (slot 4, the Dash & Pressure button —
+        // see requiredControlSlot) and flicks straight up by the standard
         // 8%-of-min-dimension radius, at the 20 ms tap duration. The
         // target is carried only for the dispatch log. Same
         // slot-trained gate as every slot-routed action: an untrained
-        // slot 1 means no flick, never a joystick fallback.
+        // slot 4 means no flick, never a joystick fallback.
         // DECISION ownership: the marking builder decides WHEN to call
         // (trap moment, escape-route cover, short bursts) and emits a
         // PRESSURE_CALL contribution; this branch is only the
@@ -723,7 +723,7 @@ object RuntimeDecisionLoop {
             // dispatches in the v328 match were exactly (115,207) ->
             // (115,207). 2 px is the smallest displacement that
             // survives int truncation. Slot-0 only: slot actions
-            // (TACKLE slot 2, PRESSURE_CALL slot 1) are taps/flicks
+            // (TACKLE slot 2, PRESSURE_CALL slot 4) are taps/flicks
             // whose intent distance is legitimately ~0 and must never
             // be dropped by this guard.
             if (controlSlot == 0 && hypot(leadX - startX, leadY - startY) < 2f) {
@@ -904,15 +904,18 @@ object RuntimeDecisionLoop {
             // on the Tackle button and is gated on slot 2 trained,
             // exactly like SHOT. DEFEND stays slot 0 (joystick drag).
             ActionClass.TACKLE -> 2
-            // PRESSURE_CALL (2026-11-29): Call for Pressure flicks
-            // the Pressure button UP — slot 1, the Match-up button
-            // (ButtonMappingEngine MATCHUP_THROUGH, defend label
-            // "Match-up"; Match-up is the Pressure-button gesture per
-            // Konami, so that button IS the Pressure button).
-            // NOTE: trainer SLOTS defend labels say slot 1 = "Switch"
-            // — contradicted by ButtonMappingEngine + d7SlotButton;
-            // the measured engine wins, on-device check still open.
-            ActionClass.PRESSURE_CALL -> 1
+            // PRESSURE_CALL (2026-11-29, NEXT-FIX): Call for Pressure
+            // flicks the Pressure button UP — slot 4, the Dash &
+            // Pressure button (trainer SlotDef 4 defend label "Dash &
+            // Pressure"; ButtonMappingEngine DASH defend label "Dash &
+            // Pressure"; Ed's correction 2026-11-29; settled 2026-11-24
+            // Patricia PASS 6/6 + Ed's screenshots). The old slot-1
+            // routing (Match-up) came from the Pressure-Style reading
+            // where Match-up was a slide on the Pressure button — in
+            // Standard defending (Ed's layout) Match-up is its own
+            // jockey button and Pressure lives on the Dash button.
+            // TACKLE stays slot 2, THROUGH stays slot 1, SWITCH slot 3.
+            ActionClass.PRESSURE_CALL -> 4
             // D13: a through pass is pressed on slot 1 (Through). A
             // THROUGH contribution therefore routes from the Through
             // button and is gated on slot 1 being trained, like every
@@ -933,12 +936,15 @@ object RuntimeDecisionLoop {
      * requiredControlSlot's mapping; MOVE/EVADE are the joystick (0);
      * SWITCH is slot 3, so a switch request is held while the user
      * holds the Switch button — the user's own switch press wins.
-     * TACKLE is slot 2 and PRESSURE_CALL slot 1, so a user holding
-     * the Tackle/Pressure button suppresses the assist tap/flick on
-     * that button — the user's own press wins, like SHOT.
+     * TACKLE is slot 2 and PRESSURE_CALL slot 4 (Dash & Pressure —
+     * NEXT-FIX 2026-11-29, was slot 1 Match-up on the old
+     * Pressure-Style reading), so a user holding the Tackle/Pressure
+     * button suppresses the assist tap/flick on that button — the
+     * user's own press wins, like SHOT.
      */
     private fun slotForRequest(actionClass: ActionClass?): Int = when (actionClass) {
-        ActionClass.THROUGH, ActionClass.PRESSURE_CALL -> 1
+        ActionClass.THROUGH -> 1
+        ActionClass.PRESSURE_CALL -> 4
         ActionClass.SHOT, ActionClass.TACKLE -> 2
         ActionClass.PASS, ActionClass.CROSS, ActionClass.SWITCH -> 3
         ActionClass.MOVE, ActionClass.EVADE -> 0
