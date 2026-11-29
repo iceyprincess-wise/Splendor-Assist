@@ -60,7 +60,7 @@ object RuntimeNotificationCoordinator{
             NotificationCompat.Builder(context,CHANNEL)
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentTitle("Splendor Assist")
-                .setContentText(text.ifBlank{com.assistant.SplendorCaptureRecovery.statusText("Engine Active") /* SPLD-PATCH-v2:STATUS */})
+                .setContentText(text.ifBlank{com.assistant.SplendorCaptureRecovery.statusText("Engine Active") /* SPLD-PATCH-v2:STATUS */ + com.assistant.CaptureAuthority.notificationSuffix()})
                 .setOngoing(true)
                 .build()
 

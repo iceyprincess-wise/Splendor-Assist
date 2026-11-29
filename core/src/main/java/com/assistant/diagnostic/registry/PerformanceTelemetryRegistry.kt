@@ -108,6 +108,28 @@ object PerformanceTelemetryRegistry {
         appendHistory("perf_systemview_history.txt", s + "|" + systemViewMs)
     }
 
+    // ---- CAPTURE BACKEND (Phase 2, CaptureAuthority) ----
+    // One-line current value + bounded history, mirroring
+    // publishSystemView. The authority publishes one line per backend
+    // switch, so a screencap-fed session is visible in the telemetry
+    // (the overlay status text is gone during capture, and the
+    // notification only shows it when the status text is blank).
+    @Volatile private var captureBackend = "MEDIA_PROJECTION"
+    @Volatile private var captureBackendMs = 0L
+    @Volatile private var cbfile: File? = null
+
+    @JvmStatic
+    fun publishCaptureBackend(summary: String) {
+        val s = pipeSafe(summary)
+        captureBackend = s; captureBackendMs = System.currentTimeMillis()
+        ensureFile()
+        try {
+            if (cbfile == null) cbfile = file?.parentFile?.let { File(it, "perf_capture_backend.txt") }
+            cbfile?.writeText(s + "|" + captureBackendMs)
+        } catch (_: Throwable) { }
+        appendHistory("perf_capture_backend_history.txt", s + "|" + captureBackendMs)
+    }
+
     /** Non-blocking. Never touches the network, never waits on an adapter. */
     @JvmStatic
     fun currentNet(): NetTelemetry {

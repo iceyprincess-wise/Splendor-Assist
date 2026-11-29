@@ -103,6 +103,23 @@ class OverlayService : Service(), ComponentCallbacks2 {
         fun captureState(): CaptureState =
             instance?.readCaptureState() ?: CaptureState.IDLE
 
+        // CAPTUREAUTHORITY (Phase 2, piece 2): backend-3 entry point. A
+        // screencap frame (already decoded to RGBA bytes) enters the SAME
+        // vision coroutine as a MediaProjection frame. Returns false when
+        // vision is busy (single-flight drop, same as backend 1) or the
+        // service is gone — never throws.
+        @JvmStatic
+        fun submitScreencapFrame(buffer: java.nio.ByteBuffer, width: Int, height: Int, rowStride: Int, pixelStride: Int): Boolean =
+            instance?.submitScreencapFrameImpl(buffer, width, height, rowStride, pixelStride) ?: false
+
+        // CAPTUREAUTHORITY: the current capture geometry for the screencap
+        // backend to scale to (640x288 landscape / 288x640 portrait at
+        // scale 0.4, same as the MediaProjection path). Falls back to
+        // 640x288 before the first capture setup.
+        @JvmStatic
+        fun currentCaptureGeometry(): Pair<Int, Int> =
+            instance?.let { if (it.currentWidth > 0 && it.currentHeight > 0) it.currentWidth to it.currentHeight else 640 to 288 } ?: (640 to 288)
+
         @JvmStatic
         fun requestRecoveryPrompt() {
             instance?.showCaptureRecoveryPrompt()
@@ -582,7 +599,46 @@ class OverlayService : Service(), ComponentCallbacks2 {
         image.close()
 
         // Launch Vision Coroutine with SAFE copied buffer
-        if (startVision) visionScope.launch {
+        if (startVision) launchVisionFrame(visionBuffer, width, height, rowStride, pixelStride, capturedAtNanos)
+
+        // Trigger OCR if interval met (uses already-populated reusableBitmap).
+        // Queue item 6 (F5): the due check already ran at the copy above
+        // (ocrDue, same instant) — ocrReady is true only when the copy ran
+        // for a due OCR, so no time re-check is needed here.
+
+        // No68-C-D19: OCR used to run inline at the end of the capture
+        // listener, on the same thread that must acquire the next frame —
+        // the bitmap snapshot copy blocked the next acquireLatestImage.
+        // Post it to the OCR handler instead so the listener returns and
+        // the next frame can be acquired; processBitmapForOCR then reads
+        // the latest bitmap, which is the right frame for advisory OCR at
+        // a 1.5 s cadence.
+        // Letter G: advisory OCR is non-critical work — under RED pressure
+        // the governor skips it for this frame (YELLOW: every 4th frame).
+        if (ocrReady && com.assistant.GameCoexistenceGovernor.shouldRunOcr()) {
+            lastOcrTime = System.currentTimeMillis()
+            val ocrHandler = ocrIoHandler ?: ocrIoThread?.looper?.let { Handler(it) }
+            if (ocrHandler != null) ocrHandler.post { processBitmapForOCR() } else processBitmapForOCR()
+        }
+    }
+
+    // CAPTUREAUTHORITY: the vision coroutine, shared by backend 1 (the
+    // MediaProjection listener below) and backend 3 (screencap submit via
+    // submitScreencapFrame). ONE vision path — the listener and the
+    // screencap poll both land here, so dedup / normalize / VisionCore /
+    // assemble / onFrame / keeper-scan behave identically whatever the
+    // source. The caller holds the single-flight flag (visionInFlight)
+    // before calling; the coroutine's finally clears it for the current
+    // generation, exactly as the listener did before the extraction.
+    private fun launchVisionFrame(
+        visionBuffer: java.nio.ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        capturedAtNanos: Long
+    ) {
+        visionScope.launch {
             // Letter G: feed the coexistence governor every frame so its
             // pressure level (and the OCR/analytics/diagnostics gates) is
             // driven by the real frame cadence, not left at GREEN forever.
@@ -639,6 +695,16 @@ class OverlayService : Service(), ComponentCallbacks2 {
                         RuntimeLogger.log("DEDUP_SKIP count=$duplicateFrameCount layout=" + width + "x" + height + " stride=$rowStride (identical frame: onFrame skipped, decision counter not advanced)", "OVERLAY")
                     }
                     // SPLENDOR_P6_DEDUP_DIAG_END
+                    // CAPTUREAUTHORITY: a duplicate frame is a liveness
+                    // heartbeat, not a dead frame. The post-assemble
+                    // heartbeat publish below never runs on this early
+                    // return — at ~1 fps (screencap backend) a static
+                    // screen duplicates every frame, and without this
+                    // stamp the 3 s capture-alive window
+                    // (currentCaptureAlive) and the staleness detectors
+                    // would read a live capture as dead.
+                    try { com.assistant.diagnostic.registry.PerformanceTelemetryRegistry.publishCaptureHeartbeat() } catch (_: Throwable) {}
+                    try { com.assistant.SplendorCaptureRecovery.markFrame() } catch (_: Throwable) {}
                     com.assistant.FrameAssembler.current()?.let { com.assistant.ActionOutcomeVerifier.verify(it) }
                     return@launch
                 }
@@ -745,26 +811,6 @@ class OverlayService : Service(), ComponentCallbacks2 {
                 }
             }
         }
-
-        // Trigger OCR if interval met (uses already-populated reusableBitmap).
-        // Queue item 6 (F5): the due check already ran at the copy above
-        // (ocrDue, same instant) — ocrReady is true only when the copy ran
-        // for a due OCR, so no time re-check is needed here.
-
-        // No68-C-D19: OCR used to run inline at the end of the capture
-        // listener, on the same thread that must acquire the next frame —
-        // the bitmap snapshot copy blocked the next acquireLatestImage.
-        // Post it to the OCR handler instead so the listener returns and
-        // the next frame can be acquired; processBitmapForOCR then reads
-        // the latest bitmap, which is the right frame for advisory OCR at
-        // a 1.5 s cadence.
-        // Letter G: advisory OCR is non-critical work — under RED pressure
-        // the governor skips it for this frame (YELLOW: every 4th frame).
-        if (ocrReady && com.assistant.GameCoexistenceGovernor.shouldRunOcr()) {
-            lastOcrTime = System.currentTimeMillis()
-            val ocrHandler = ocrIoHandler ?: ocrIoThread?.looper?.let { Handler(it) }
-            if (ocrHandler != null) ocrHandler.post { processBitmapForOCR() } else processBitmapForOCR()
-        }
     }
 
     fun applyFreshProjection(code: Int, data: Intent) {
@@ -775,6 +821,32 @@ class OverlayService : Service(), ComponentCallbacks2 {
         } finally {
             captureLock.unlock()
         }
+    }
+
+    // CAPTUREAUTHORITY (Phase 2, piece 2): backend-3 submit. Takes the
+    // single-flight flag exactly as the listener does, stamps the same
+    // liveness signals (lastFrameProcessedMs for the keepalive,
+    // markFrame for the recovery checker), then launches the SAME vision
+    // coroutine as backend 1. The buffer is the authority's own fresh
+    // per-frame allocation — never the shared reusableVisionBuffer, so
+    // the N4 generation hazard cannot apply here.
+    fun submitScreencapFrameImpl(buffer: java.nio.ByteBuffer, width: Int, height: Int, rowStride: Int, pixelStride: Int): Boolean {
+        if (!visionInFlight.compareAndSet(false, true)) {
+            visionBusySkips++
+            return false
+        }
+        lastFrameProcessedMs = System.currentTimeMillis()
+        com.assistant.SplendorCaptureRecovery.markFrame()
+        launchVisionFrame(buffer, width, height, rowStride, pixelStride, System.nanoTime())
+        return true
+    }
+
+    // CAPTUREAUTHORITY: a backend switch is a new capture era — the
+    // previous frame must not dedup-match or feed optical variance
+    // across the switch. Called by CaptureAuthority.setBackend().
+    fun resetFrameHistory() {
+        previousVisionBuffer = null
+        previousVisionLayout = null
     }
 
     // SPLENDOR_V42_AUTOHEAL_METHOD_BEGIN
@@ -988,6 +1060,10 @@ class OverlayService : Service(), ComponentCallbacks2 {
     override fun onCreate() {
         com.assistant.CrashForensics.install()
         com.assistant.SplendorCaptureRecovery.attach(this)
+        // CAPTUREAUTHORITY: start the capture-backend monitor (Phase 2,
+        // piece 2). It only watches and escalates; backend 1 runs exactly
+        // as before while it delivers frames.
+        com.assistant.CaptureAuthority.start(applicationContext)
         // CAPTUREFIX-1: give the self-heal agent an application context so
         // it can silently re-start this service when the service object
         // dies under it (instance == null). init() is idempotent.
@@ -1739,6 +1815,9 @@ class OverlayService : Service(), ComponentCallbacks2 {
     }
 
     override fun onDestroy() {
+        // CAPTUREAUTHORITY: stop the capture-backend monitor and the
+        // screencap poll before the surfaces go away.
+        com.assistant.CaptureAuthority.stop()
         // Tear down both surfaces so engine shutdown cannot leave a stale
         // control surface floating over the game.
         modMenuController?.hideLauncher()
