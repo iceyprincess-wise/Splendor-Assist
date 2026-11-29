@@ -7,8 +7,6 @@ import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.os.Environment
-import android.os.Handler
-import android.os.Looper
 import android.provider.Settings
 import android.view.View
 import android.widget.ProgressBar
@@ -23,9 +21,9 @@ import androidx.core.view.WindowInsetsCompat
 import java.io.File
 
 /**
- * In-app update page (updater Pieces 3 + 4) — inflates the orphaned
- * activity_update layout (File No 96, no60 premium re-touch), tuned
- * to the eFootball maintenance style.
+ * In-app update page (updater Pieces 3 + 4, Phase 2 update fix) —
+ * inflates the orphaned activity_update layout (File No 96, no60
+ * premium re-touch), tuned to the eFootball maintenance style.
  *
  * This page appears ONLY when an update is CONFIRMED available — the
  * splash hook (SplashActivity.maybeShowUpdatePage) enforces that; this
@@ -33,20 +31,35 @@ import java.io.File
  * (and the release notes, when the checker fetched them) with a
  * DOWNLOAD & INSTALL button and a SKIP FOR NOW button.
  *
- * SKIP FOR NOW does NOT enter the app — it exits (finishAffinity). If
- * a download is in progress, SKIP cancels it first.
+ * VERSION SELECTION (Ed's rule): the checker (UpdateChecker) reads
+ * the LATEST release only (releases/latest) — there is no code path
+ * that steps through intermediate versions. Six pushes behind means
+ * one download of the latest version, never v1 then v2 then v3.
+ * The redownload pain Ed reported was not stepping — it was the old
+ * DownloadManager download restarting from byte 0 on every failure.
  *
- * DOWNLOAD & INSTALL (Piece 4): downloads the release APK with
- * DownloadManager (progress into updateProgressBar / progressText),
- * then installs it via FileProvider. The install-unknown-apps flow
- * (REQUEST_INSTALL_PACKAGES) is checked first: if the app cannot
- * request installs, the user is sent to the "Allow from this source"
- * settings page and the download resumes when they return.
+ * DOWNLOAD & INSTALL (Phase 2 fix): the button is a state button —
+ * DOWNLOAD & INSTALL → PAUSE while downloading → RESUME while paused.
+ * The download runs on [UpdateDownloader], a ranged downloader: a
+ * failure or a pause keeps the partial file and the next resume
+ * continues from the bytes already fetched, never from 0. The
+ * install-unknown-apps flow (REQUEST_INSTALL_PACKAGES) is checked
+ * first: if the app cannot request installs, the user is sent to the
+ * "Allow from this source" settings page and the download starts
+ * when they return.
  *
- * Download failure stays on screen with a retry (the DOWNLOAD button
- * is re-enabled); it does NOT exit and does NOT enter the app.
- * Fail-open applies to the CHECK only (Piece 3) — a download failure
- * is not a check failure.
+ * SKIP FOR NOW (Ed's rule, supersedes the old forced-update rule):
+ * dismisses the update and enters the app (MainActivity) WITHOUT
+ * updating and WITHOUT closing the app. If a download is in progress,
+ * SKIP cancels it first (the partial file is deleted). Skipping is
+ * per-launch — the splash re-checks on the next launch and shows the
+ * page again while a newer version is still available.
+ *
+ * A download that is running when this activity is recreated
+ * (rotation / process death) resumes automatically from the partial
+ * file — the pending state (custom flag + version) survives in
+ * SharedPreferences, and the splash's APK cleanup refuses to delete
+ * while it is set.
  *
  * After the install intent fires, the app schedules its own restart
  * (AlarmManager, ~30s, relaunching SplashActivity) and closes, so the
@@ -72,11 +85,18 @@ class UpdateActivity : AppCompatActivity() {
 
         private const val PREFS_NAME = "splendor_update_history"
         private const val KEY_HISTORY = "update_history"
+        // Migration-only: the old DownloadManager download id, written
+        // by the pre-fix build. New code never writes it; onCreate
+        // removes the stale DownloadManager download once and clears
+        // it. Kept (read-only) so a mid-download user on the old build
+        // is not left with an orphaned system download.
         private const val KEY_PENDING_DOWNLOAD_ID = "pending_download_id"
         private const val KEY_PENDING_DOWNLOAD_VERSION = "pending_download_version"
+        /** A ranged ([UpdateDownloader]) download is pending / partial. */
+        private const val KEY_PENDING_CUSTOM = "pending_custom_download"
         private const val HISTORY_MAX_ENTRIES = 20
         private const val APK_FILE_NAME = "app-release.apk"
-        private const val PROGRESS_POLL_MS = 500L
+
         // Updater cleanup piece: 30s (was 5s). The alarm fires after
         // the install INTENT, not after the install completes — the
         // user still has to confirm in the package installer UI. 5s
@@ -121,8 +141,9 @@ class UpdateActivity : AppCompatActivity() {
          * can never pile up — but Ed wants it gone after install).
          *
          * Two guards, both fail-closed (do NOT delete):
-         * 1. A download is pending (KEY_PENDING_DOWNLOAD_ID set) — the
-         *    DownloadManager is still writing this file, or
+         * 1. A download is pending — either the old DownloadManager
+         *    id (migration) or the ranged downloader's pending flag.
+         *    The download is still writing this file, or
          *    UpdateActivity will resume it. Pending state is cleared
          *    on download success, so after a completed download there
          *    is no pending state.
@@ -136,6 +157,7 @@ class UpdateActivity : AppCompatActivity() {
         fun deleteDownloadedApk(context: Context): Boolean {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             if (prefs.getLong(KEY_PENDING_DOWNLOAD_ID, -1L) >= 0) return false
+            if (prefs.getBoolean(KEY_PENDING_CUSTOM, false)) return false
             val installed = UpdateChecker.installedVersionCode(context)
             val latestRecorded = readHistory(context).firstOrNull()?.first ?: 0L
             if (installed < 0 || installed < latestRecorded) return false
@@ -147,13 +169,13 @@ class UpdateActivity : AppCompatActivity() {
         }
     }
 
-    private var downloadId: Long = -1L
+    private enum class DownloadState { IDLE, DOWNLOADING, PAUSED }
+
+    private var downloader: UpdateDownloader? = null
+    private var downloadState = DownloadState.IDLE
     private var latestVersionCode: Long = -1L
     private var apkDownloadUrl: String? = null
     private var pendingUnknownSources: Boolean = false
-    private var downloadInProgress: Boolean = false
-    private val pollHandler = Handler(Looper.getMainLooper())
-    private val pollRunnable = Runnable { pollDownload() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -184,29 +206,47 @@ class UpdateActivity : AppCompatActivity() {
             subtitle?.text = if (!notes.isNullOrBlank()) "$versionLine\n\n$notes" else versionLine
         }
 
-        // DOWNLOAD & INSTALL — Piece 4: DownloadManager + install.
-        findViewById<android.view.View>(com.assistant.overlay.R.id.btnDownloadUpdate)
-            ?.setOnClickListener { startUpdateDownload() }
+        // One-time migration: a DownloadManager download left pending
+        // by the pre-fix build cannot be resumed by the ranged
+        // downloader. Remove it and its partial file, then clear the
+        // pending state — the user re-downloads once, with resume from
+        // then on. This is the only DownloadManager call left.
+        migrateStaleDownloadManagerDownload()
 
-        // SKIP FOR NOW — does NOT enter the app; it exits. Cancels an
-        // in-progress download first.
+        // DOWNLOAD & INSTALL — state button: DOWNLOAD & INSTALL when
+        // idle, PAUSE while downloading, RESUME while paused.
+        findViewById<android.view.View>(com.assistant.overlay.R.id.btnDownloadUpdate)
+            ?.setOnClickListener { onDownloadButtonClicked() }
+
+        // SKIP FOR NOW — dismisses the update and enters the app
+        // WITHOUT updating and WITHOUT closing it (Ed's rule — this
+        // supersedes the old forced-update behaviour, which called
+        // finishAffinity() here). Cancels an in-progress download
+        // first (the partial file is deleted).
         findViewById<android.view.View>(com.assistant.overlay.R.id.btnSkipUpdate)
             ?.setOnClickListener {
                 cancelDownloadIfRunning()
-                finishAffinity()
+                startActivity(Intent(this, MainActivity::class.java))
+                finish()
             }
 
-        // Resume a download that was running when this activity was
-        // recreated (rotation / process death). The DownloadManager
-        // keeps the download going; we just re-attach the polling.
+        // Resume a ranged download that was running when this activity
+        // was recreated (rotation / process death). The partial file
+        // is the state — resume continues from its length. Auto-resume
+        // matches the old behaviour (the system download kept going);
+        // the bytes already fetched are never re-downloaded.
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val pendingId = prefs.getLong(KEY_PENDING_DOWNLOAD_ID, -1L)
+        val pendingCustom = prefs.getBoolean(KEY_PENDING_CUSTOM, false)
         val pendingVersion = prefs.getLong(KEY_PENDING_DOWNLOAD_VERSION, -1L)
-        if (pendingId >= 0 && pendingVersion == latestVersionCode) {
-            downloadId = pendingId
-            downloadInProgress = true
-            setDownloadingUi(true)
-            pollHandler.post(pollRunnable)
+        if (pendingCustom && pendingVersion == latestVersionCode) {
+            val apkFile = File(
+                getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), APK_FILE_NAME
+            )
+            if (apkFile.exists() && apkFile.length() > 0) {
+                beginDownload()
+            } else {
+                clearPendingDownload()
+            }
         }
     }
 
@@ -226,17 +266,47 @@ class UpdateActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        pollHandler.removeCallbacks(pollRunnable)
+        // Rotation / leaving the page pauses the worker thread; the
+        // partial file stays and onCreate resumes it. This avoids
+        // callbacks into a destroyed activity (the downloader holds
+        // its listener). Skip and install cancel/complete first, so
+        // this is a no-op on those paths.
+        if (downloadState == DownloadState.DOWNLOADING) {
+            downloader?.pause()
+        }
         super.onDestroy()
+    }
+
+    /**
+     * The download button's state machine: idle starts the download,
+     * downloading pauses it, paused resumes it. The button text is
+     * the state — DOWNLOAD & INSTALL / PAUSE / RESUME.
+     */
+    private fun onDownloadButtonClicked() {
+        when (downloadState) {
+            DownloadState.IDLE -> startUpdateDownload()
+            DownloadState.DOWNLOADING -> {
+                downloader?.pause()
+                downloadState = DownloadState.PAUSED
+                setDownloadButtonText("RESUME")
+                setProgressText("Paused. Tap RESUME to continue — nothing is re-downloaded.")
+            }
+            DownloadState.PAUSED -> {
+                downloader?.resume()
+                downloadState = DownloadState.DOWNLOADING
+                setDownloadButtonText("PAUSE")
+                setProgressText("Resuming download…")
+            }
+        }
     }
 
     /**
      * DOWNLOAD & INSTALL entry point. Checks the install-unknown-apps
      * permission first (Ed's Piece 4 decision), then starts the
-     * DownloadManager download.
+     * ranged download.
      */
     private fun startUpdateDownload() {
-        if (downloadInProgress) return
+        if (downloadState == DownloadState.DOWNLOADING) return
         if (apkDownloadUrl.isNullOrBlank()) {
             setProgressText("Download link not available.")
             return
@@ -255,103 +325,100 @@ class UpdateActivity : AppCompatActivity() {
         beginDownload()
     }
 
-    /** Enqueues the APK download and starts progress polling. */
+    /** Starts (or resumes) the ranged APK download. */
     private fun beginDownload() {
         val url = apkDownloadUrl ?: return
-        val request = DownloadManager.Request(url.toUri()).apply {
-            setTitle("Splendor Assist update")
-            setDescription("Downloading version $latestVersionCode")
-            setNotificationVisibility(
-                DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-            )
-            setDestinationInExternalFilesDir(
-                this@UpdateActivity, Environment.DIRECTORY_DOWNLOADS, APK_FILE_NAME
-            )
-            setMimeType("application/vnd.android.package-archive")
-        }
-        val manager = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
-        downloadId = manager.enqueue(request)
-        downloadInProgress = true
+        val apkFile = File(
+            getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), APK_FILE_NAME
+        )
+        downloader = UpdateDownloader(url, apkFile, object : UpdateDownloader.Listener {
+            override fun onProgress(downloadedBytes: Long, totalBytes: Long) {
+                if (totalBytes > 0) {
+                    val percent = (downloadedBytes * 100 / totalBytes).toInt().coerceIn(0, 100)
+                    setDownloadProgress(percent)
+                    setProgressText(
+                        "Downloading… $percent% (${formatMb(downloadedBytes)} / ${formatMb(totalBytes)})"
+                    )
+                } else {
+                    setProgressText("Downloading… ${formatMb(downloadedBytes)}")
+                }
+            }
+
+            override fun onPaused(downloadedBytes: Long, totalBytes: Long) {
+                downloadState = DownloadState.PAUSED
+                setDownloadingUi(false)
+                setDownloadButtonText("RESUME")
+                val at = if (totalBytes > 0) {
+                    val percent = (downloadedBytes * 100 / totalBytes).toInt().coerceIn(0, 100)
+                    "$percent% (${formatMb(downloadedBytes)} / ${formatMb(totalBytes)})"
+                } else {
+                    formatMb(downloadedBytes)
+                }
+                setProgressText("Download stopped at $at. Tap RESUME to continue — nothing is re-downloaded.")
+                setDownloadButtonEnabled(true)
+            }
+
+            override fun onComplete() {
+                downloadState = DownloadState.IDLE
+                clearPendingDownload()
+                installDownloadedApk()
+            }
+
+            override fun onError(message: String) {
+                downloadState = DownloadState.PAUSED
+                setDownloadingUi(false)
+                setDownloadButtonText("RESUME")
+                setProgressText("$message Tap RESUME to retry — downloaded bytes are kept.")
+                setDownloadButtonEnabled(true)
+            }
+        })
+        downloadState = DownloadState.DOWNLOADING
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
-            putLong(KEY_PENDING_DOWNLOAD_ID, downloadId)
+            putBoolean(KEY_PENDING_CUSTOM, true)
             putLong(KEY_PENDING_DOWNLOAD_VERSION, latestVersionCode)
         }
         setDownloadingUi(true)
+        setDownloadButtonText("PAUSE")
         setProgressText("Downloading… 0%")
-        pollHandler.post(pollRunnable)
-    }
-
-    /** Polls the DownloadManager for progress / completion / failure. */
-    private fun pollDownload() {
-        if (!downloadInProgress || downloadId < 0) return
-        val manager = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
-        val cursor = manager.query(DownloadManager.Query().setFilterById(downloadId))
-        if (cursor == null) {
-            onDownloadFailed()
-            return
-        }
-        cursor.use {
-            if (!it.moveToFirst()) {
-                onDownloadFailed()
-                return
-            }
-            val status = it.getInt(it.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
-            when (status) {
-                DownloadManager.STATUS_SUCCESSFUL -> {
-                    downloadInProgress = false
-                    clearPendingDownload()
-                    installDownloadedApk()
-                }
-                DownloadManager.STATUS_FAILED -> onDownloadFailed()
-                DownloadManager.STATUS_RUNNING, DownloadManager.STATUS_PAUSED,
-                DownloadManager.STATUS_PENDING -> {
-                    val downloaded = it.getLong(
-                        it.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
-                    )
-                    val total = it.getLong(
-                        it.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
-                    )
-                    if (total > 0) {
-                        val percent = (downloaded * 100 / total).toInt().coerceIn(0, 100)
-                        setDownloadProgress(percent)
-                        setProgressText("Downloading… $percent%")
-                    } else {
-                        setProgressText("Downloading…")
-                    }
-                    pollHandler.postDelayed(pollRunnable, PROGRESS_POLL_MS)
-                }
-                else -> pollHandler.postDelayed(pollRunnable, PROGRESS_POLL_MS)
-            }
-        }
-    }
-
-    /** The download failed: stay on screen, show the failure, allow retry. */
-    private fun onDownloadFailed() {
-        downloadInProgress = false
-        clearPendingDownload()
-        pollHandler.removeCallbacks(pollRunnable)
-        setDownloadingUi(false)
-        setProgressText("Download failed. Tap DOWNLOAD & INSTALL to retry.")
-        setDownloadButtonEnabled(true)
+        downloader?.start()
     }
 
     /** Cancels a running download (SKIP) and clears the pending state. */
     private fun cancelDownloadIfRunning() {
-        if (downloadInProgress && downloadId >= 0) {
-            runCatching {
-                (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).remove(downloadId)
-            }
-        }
-        downloadInProgress = false
+        downloader?.cancel()
+        downloader = null
+        downloadState = DownloadState.IDLE
         clearPendingDownload()
-        pollHandler.removeCallbacks(pollRunnable)
     }
 
     private fun clearPendingDownload() {
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
             remove(KEY_PENDING_DOWNLOAD_ID)
+            remove(KEY_PENDING_CUSTOM)
             remove(KEY_PENDING_DOWNLOAD_VERSION)
         }
+    }
+
+    /**
+     * One-time migration for a DownloadManager download left pending
+     * by the pre-fix build. The ranged downloader cannot resume a
+     * system download, so it is removed and its partial file deleted;
+     * the user re-downloads once, with resume from then on. This is
+     * the only DownloadManager call in the file.
+     */
+    private fun migrateStaleDownloadManagerDownload() {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val oldId = prefs.getLong(KEY_PENDING_DOWNLOAD_ID, -1L)
+        if (oldId < 0 || prefs.getBoolean(KEY_PENDING_CUSTOM, false)) return
+        runCatching {
+            (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).remove(oldId)
+        }
+        runCatching {
+            File(
+                getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), APK_FILE_NAME
+            ).delete()
+        }
+        clearPendingDownload()
     }
 
     /**
@@ -364,7 +431,11 @@ class UpdateActivity : AppCompatActivity() {
             getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), APK_FILE_NAME
         )
         if (!apkFile.exists()) {
-            onDownloadFailed()
+            downloadState = DownloadState.PAUSED
+            setDownloadingUi(false)
+            setDownloadButtonText("RESUME")
+            setProgressText("Download failed. Tap RESUME to retry.")
+            setDownloadButtonEnabled(true)
             return
         }
         val uri = FileProvider.getUriForFile(
@@ -428,11 +499,16 @@ class UpdateActivity : AppCompatActivity() {
         prefs.edit { putString(KEY_HISTORY, stored) }
     }
 
+    private fun formatMb(bytes: Long): String {
+        val mb = bytes.toDouble() / (1024.0 * 1024.0)
+        return if (mb < 10) "%.1f MB".format(mb) else "%.0f MB".format(mb)
+    }
+
     private fun setDownloadingUi(downloading: Boolean) {
         val bar = findViewById<ProgressBar>(com.assistant.overlay.R.id.updateProgressBar)
         val text = findViewById<TextView>(com.assistant.overlay.R.id.progressText)
         bar?.visibility = if (downloading) View.VISIBLE else View.GONE
-        text?.visibility = if (downloading) View.VISIBLE else View.VISIBLE
+        text?.visibility = View.VISIBLE
         if (downloading) bar?.progress = 0
         setDownloadButtonEnabled(!downloading)
     }
@@ -451,5 +527,9 @@ class UpdateActivity : AppCompatActivity() {
     private fun setDownloadButtonEnabled(enabled: Boolean) {
         findViewById<android.view.View>(com.assistant.overlay.R.id.btnDownloadUpdate)
             ?.isEnabled = enabled
+    }
+
+    private fun setDownloadButtonText(text: String) {
+        findViewById<TextView>(com.assistant.overlay.R.id.btnDownloadUpdate)?.text = text
     }
 }

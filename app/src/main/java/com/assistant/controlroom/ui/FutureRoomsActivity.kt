@@ -14,6 +14,11 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import com.assistant.CaptureAuthority
+import com.assistant.DiagnosticsAuthority
+import com.assistant.ShizukuConnectionState
+import com.assistant.ShizukuSetupGuide
+import com.assistant.ShizukuShellExecutor
 import com.assistant.UpdateActivity
 import com.assistant.UpdateChecker
 import java.text.SimpleDateFormat
@@ -23,18 +28,13 @@ import java.util.Locale
 /**
  * PHASE4 UPGRADE: FutureRoomsActivity
  *
- * Room directory: real room cards with navigation to active subsystems.
+ * Room directory: app info, the Permissions room, and the Shizuku
+ * shell-channel status — the settings page for this app.
  *
- * Active rooms:
- *   - AI Self-Heal Agent Monitor — navigates to AgentHubActivity, the
- *     single authoritative agent monitor (No66-D44: the inline agent
- *     screen that used to live here duplicated AgentHub, and its
- *     "Force Heal Cycle Now" button was a no-op whenever the daemon was
- *     already running — RuntimeSelfHealEngine.start() returns at once
- *     when running, so the button only showed a toast. AgentHub's
- *     button genuinely forces a cycle via InAppAgentCore.runNow()).
- *
- * Future stubs: 15 planned rooms listed below active rooms.
+ * (Ed, 29 Nov 2026: the rooms directory was trimmed to what is
+ * actually wired. The unwired rooms list and the duplicate monitor
+ * button were removed from this page; the monitor itself still
+ * lives in AgentHubActivity.)
  *
  * App info: read-only app details (name, version, package, SDKs,
  * install dates, update channel, in-app update history) at the top —
@@ -64,6 +64,19 @@ class FutureRoomsActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         showHome()
+    }
+
+    // The Shizuku permission request returns via the Shizuku app; when
+    // Ed comes back, rebuild the page so the new state shows. Only set
+    // by the Shizuku permission button — a plain open never rebuilds.
+    private var shizukuRefreshPending = false
+
+    override fun onResume() {
+        super.onResume()
+        if (shizukuRefreshPending) {
+            shizukuRefreshPending = false
+            showHome()
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -211,6 +224,50 @@ class FutureRoomsActivity : AppCompatActivity() {
         divider(root)
     }
 
+    /**
+     * The Shizuku status line, from the live state — never hardcoded.
+     * READY also names the server uid (2000) and version when the
+     * server answers them.
+     */
+    private fun shizukuStatusLine(state: ShizukuConnectionState): String {
+        return when (state) {
+            ShizukuConnectionState.READY -> {
+                val uid = ShizukuShellExecutor.serverUid()
+                val version = ShizukuShellExecutor.serverVersion()
+                val extra = listOfNotNull(
+                    uid?.let { "uid $it" },
+                    version?.let { "server v$it" }
+                ).joinToString(", ")
+                if (extra.isEmpty()) "Active — shell channel ready"
+                else "Active — shell channel ready ($extra)"
+            }
+            ShizukuConnectionState.NOT_INSTALLED ->
+                "Not installed — install the Shizuku app first"
+            ShizukuConnectionState.SERVER_STOPPED ->
+                "Installed, server stopped — start it, and re-start it after every reboot"
+            ShizukuConnectionState.PERMISSION_DENIED ->
+                "Server running, permission not granted yet"
+            ShizukuConnectionState.PERMISSION_RATIONALE ->
+                "Permission denied — re-enable it inside the Shizuku app"
+        }
+    }
+
+    /**
+     * The capture-backend line, read LIVE from the authority every time
+     * this page is built. CaptureAuthority.currentBackend is a public
+     * @Volatile read (private set) on the authority object — no IPC,
+     * no I/O, no file read. The authority starts at MEDIA_PROJECTION
+     * and switches only on its own monitor's verdicts, so this row
+     * reports exactly what the authority holds, never a hardcoded claim.
+     * (Considered and rejected: parsing statusLine() — a display
+     * string is the wrong seam for a value the enum already carries.)
+     */
+    private fun captureBackendLine(): String = when (CaptureAuthority.currentBackend) {
+        CaptureAuthority.CaptureBackend.MEDIA_PROJECTION -> "MediaProjection — full rate"
+        CaptureAuthority.CaptureBackend.SCREENCAP -> "screencap ~1 fps (fallback)"
+        CaptureAuthority.CaptureBackend.NONE -> "no capture"
+    }
+
     // ─────────────────────────────────────────────────────────────────────
     // HOME SCREEN — Room Cards
     // ─────────────────────────────────────────────────────────────────────
@@ -226,13 +283,6 @@ class FutureRoomsActivity : AppCompatActivity() {
         // room for this app needs (all read live, no toggles).
         showAppInfo(root)
 
-        text(root, "ACTIVE ROOMS", 13f, bold = true, color = paletteSuccess)
-
-        btn(root, "🤖   AI Self-Heal Agent Monitor", paletteButtonAlt) {
-            startActivity(Intent(this, AgentHubActivity::class.java))
-        }
-        text(root, "   Detects and fixes broken engine states while you play. Logs every fix to SplendorHealLog.txt", 11f, color = paletteTextMuted)
-
         // F-PERMS3: the Permissions room — every permission the app needs
         // with granted / missing status, tap a missing one to open its
         // settings page. Lives here because the Settings card opens this
@@ -242,31 +292,42 @@ class FutureRoomsActivity : AppCompatActivity() {
         }
         text(root, "   Every permission the app needs, with granted / missing status. Tap a missing one to open its settings page — the system's App info page only lists Notifications and Phone.", 11f, color = paletteTextMuted)
 
-        text(root, "  ⚙️  Admin Settings — removed", 11f, color = ThemeTokens.TEXT_DIM)
-
-        divider(root)
-
-        text(root, "COMING SOON (not wired yet)", 13f, bold = true, color = ThemeTokens.WARN)
-
-        val planned = listOf(
-            "📊  Live Frame Monitor          — real-time VisionCore frame display",
-            "🧠  Tactical Intelligence Room  — formation + behavior recognition",
-            "🎯  Shot Accuracy Lab           — shooting lane analysis + keeper bias",
-            "🛡️  Defensive Analysis Room     — intercept matrix + zone pressure",
-            "📡  Network Quality Room        — packet loss + congestion sentinel",
-            "🔥  Thermal Management Room     — device heat + engine duty cycle",
-            "🏃  Player Tracking Room        — jersey segmentation + NMS tuning",
-            "⚡  Input Response Room         — dispatch latency + touch IRQ stalls",
-            "💾  Memory Optimization Room    — RAM tier + LMK lifecycle control",
-            "🔄  Sync Monitor Room           — accessibility liveness + heal count",
-            "📈  Match Analytics Room        — session stats + contribution rates",
-            "🎮  Gameplay Replay Room        — DVR session review",
-            "🩺  Health Diagnostics Room     — full engine audit on demand",
-            "🌍  Formation Engine Room       — team shape + defensive line",
-            "🏆  Keeper Command Room         — goalkeeper beast save configuration"
-        )
-        for (r in planned) {
-            text(root, "  $r", 11f, color = ThemeTokens.TEXT_DIM)
+        // SHIZUKU (Phase 2 update fix; Ed 29 Nov: complete, not
+        // minimal): everything Shizuku-relevant the app can show,
+        // read LIVE every time this page is built — never a hardcoded
+        // claim. Server version/uid are null when the server does not
+        // answer; the two input backends report from
+        // isShellServiceBound(), the exact flag their dispatch()
+        // gates on; capture reports the authority's live currentBackend
+        // (MEDIA_PROJECTION / SCREENCAP ~1fps / NONE) on every page
+        // build; diagnostics reports the cached SYSTEM VIEW's
+        // collection time, or not-collected-yet.
+        // The permission button appears only when an in-app request
+        // can be shown (PERMISSION_DENIED); after the request,
+        // onResume rebuilds the page so the new state shows.
+        text(root, "SHIZUKU", 13f, bold = true, color = paletteSuccess)
+        val shizukuState = ShizukuShellExecutor.state(this)
+        text(root, "   " + shizukuStatusLine(shizukuState), 12f, color = paletteText)
+        val readLogsGranted = ShizukuShellExecutor.isReadLogsGranted(this)
+        text(root, "   READ_LOGS: " + if (readLogsGranted) "granted — system log lines available" else "not granted — system log lines unavailable", 11f, color = paletteText)
+        val shellBound = ShizukuShellExecutor.isShellServiceBound()
+        text(root, "   Shell service: " + if (shellBound) "bound — commands can run" else "not bound", 11f, color = paletteText)
+        val backendStatus = if (shellBound) "ready — shell service bound" else "unavailable — shell service not bound"
+        text(root, "   Shell input (backend 2): $backendStatus", 11f, color = paletteText)
+        text(root, "   Binder injection (backend 3): $backendStatus", 11f, color = paletteText)
+        text(root, "   Capture backend: " + captureBackendLine(), 11f, color = paletteText)
+        val lastView = DiagnosticsAuthority.cachedSystemView()
+        text(root, "   Diagnostics (system view): " + if (lastView == null) "not collected yet" else "last collected " + fmtTime(lastView.collectedMs), 11f, color = paletteText)
+        for (step in ShizukuSetupGuide.steps(shizukuState)) {
+            val mark = if (step.done) "✓" else "○"
+            text(root, "   $mark ${step.title}", 11f, color = paletteText)
+            text(root, "      ${step.detail}", 11f, color = paletteTextMuted)
+        }
+        if (shizukuState == ShizukuConnectionState.PERMISSION_DENIED) {
+            btn(root, "Request Shizuku permission", paletteButtonAlt) {
+                shizukuRefreshPending = true
+                ShizukuShellExecutor.requestPermission()
+            }
         }
 
         divider(root)
