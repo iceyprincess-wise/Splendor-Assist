@@ -29,11 +29,12 @@ package com.assistant
  * Performance-rule proof: the adapter only changes the processed-frame
  * interval, and only while the game is not foreground — when the game
  * is foreground there is a live match to decide on, so no gameplay
- * decision can change. The in-game full-rate path returns exactly the
- * interval OverlayService computed before (combined memory/brake
- * interval, capped at 33 ms by the V10 floor); D1 holds — CRITICAL
- * memory still cannot slow in-game capture, because the memory/brake
- * interval is an input, never an output, of this adapter. Restoration
+ * decision can change. The in-game path returns exactly the interval
+ * OverlayService computed (combined memory/brake interval, un-capped
+ * since #116); D1 holds — CRITICAL memory still cannot slow in-game
+ * capture (the memory gate itself caps at 16 ms in-game), because the
+ * memory/brake interval is an input, never an output, of this adapter;
+ * only a live brake can raise the in-game interval. Restoration
  * is automatic: [intervalMs] is evaluated on every frame from live
  * foreground state, so the first frame after the game returns to the
  * foreground runs at the full interval.
@@ -46,8 +47,14 @@ object OffMatchRateAdapter {
     /** Processed-frame interval while no match is live (5 fps). */
     const val OFF_MATCH_INTERVAL_MS = 200L
 
-    /** V10 in-game floor: the interval never exceeds 33 ms at full rate. */
-    const val IN_GAME_MAX_INTERVAL_MS = 33L
+    // #116 (gap 2): the V10 in-game floor (IN_GAME_MAX_INTERVAL_MS = 33L)
+    // is DELETED with the cap. It crushed the brake's 66/100 ms to 33 ms,
+    // so LIGHT/HEAVY admitted exactly like NONE — and the brake never even
+    // arrived in the main process (see OverlayService.captureFrameIntervalMs),
+    // so the cap only ever bound the brake path. In-game now returns
+    // `combinedMs` as-is: NONE stays 16 ms (the memory gate's own in-game
+    // cap), LIGHT 66 ms, HEAVY 100 ms. No other caller of the constant
+    // existed (repo-wide grep).
 
     @Volatile private var lowered = false
 
@@ -71,6 +78,6 @@ object OffMatchRateAdapter {
         val loweredNow = !inGame
         lowered = loweredNow
         return if (loweredNow) maxOf(combinedMs, OFF_MATCH_INTERVAL_MS)
-        else combinedMs.coerceAtMost(IN_GAME_MAX_INTERVAL_MS)
+        else combinedMs
     }
 }

@@ -293,24 +293,65 @@ class OverlayService : Service(), ComponentCallbacks2 {
     private val captureFrameIntervalMs: Long
         get() {
             val memory = com.assistant.MemoryCaptureGateEngine.recommendedIntervalMs()
-            // No68-C-D4: LoadShedCaptureBrakeEngine.recommendedIntervalMs()
-            // used to have zero callers — the load-shed brake published to
-            // the bus and stopped there, so LIGHT (15 fps) / HEAVY (10 fps)
-            // never throttled capture despite the engine's KDoc. Take the
-            // slower of the two gates, but never let a brake starve the
-            // decision loop in-game: the V10 latency principle floors
-            // in-game capture at 30 fps (33 ms). The brake still sheds
-            // (16 ms -> 33 ms at target 60) but cannot drop the game-time
-            // decision rate below 30 fps. Out of game the full brake
-            // applies (HEAVY 100 ms, LIGHT 66 ms).
-            val brake = try { com.assistant.LoadShedCaptureBrakeEngine.recommendedIntervalMs() } catch (_: Throwable) { 0L }
+            // No68-C-D4 (superseded by #116, gap 2): the brake used to be
+            // read here from LoadShedCaptureBrakeEngine.recommendedIntervalMs()
+            // — a :survival-only singleton field read from the MAIN process.
+            // The brake engine starts only in PerformanceEngineService
+            // (:survival) and every fast-brake setter is called only by
+            // :survival engines, so the main-process copy of executionBrake
+            // was NEVER written: the read returned 0L always, and the
+            // in-game interval was 16 ms in every level (NONE/LIGHT/HEAVY
+            // identical — the trace's "LIGHT/HEAVY -> 33 ms" never happened).
+            // The brake now arrives the way #115's degrade reads it: the
+            // registry device snapshot, published by the :survival brake
+            // engine every 500 ms. Same 15 s freshness rule as
+            // VisionCore.isVisionDegraded — a stale snapshot (dead shed)
+            // reads brake 0, so a dead shed can never slow capture.
+            // Gap 2: under a live brake the in-game interval is now the
+            // brake's own 66 ms (LIGHT) / 100 ms (HEAVY) — HEAVY admits
+            // ~10 fps instead of ~60 fps, so HEAVY is measurably different
+            // from NONE in-game. NONE is unchanged (16 ms, memory gate).
+            // The decision engines themselves are untouched: same decisions
+            // on the freshest admitted frame, lower cadence under shed.
+            val brake = try {
+                val s = com.assistant.diagnostic.registry.PerformanceTelemetryRegistry.currentDeviceState()
+                val fresh = System.currentTimeMillis() - s.updatedMs < 15_000L
+                if (fresh) when (s.executionBrake) { 2 -> 100L; 1 -> 66L; else -> 0L } else 0L
+            } catch (_: Throwable) { 0L }
             val combined = if (brake > 0L) maxOf(memory, brake) else memory
-            // N7: in-game the memory brake is capped to 33 ms (and the gate
-            // itself to 16 ms at target 60 fps), so a CRITICAL tier changes
-            // nothing here. Say so, throttled, instead of letting the gate
-            // log claim a reduction that never happened. In-game only: out
-            // of game the memory interval applies in full, so there is no
-            // override to witness.
+            // P3: off-match rate adapter — lowers the processed-frame
+            // interval to 200 ms ONLY while the game is not foreground,
+            // and restores the full in-game interval otherwise. Ball
+            // absence NEVER lowers in-game (batch 5b fix): v219 showed
+            // ballTrust=0 in-game lowering the rate to 200 ms, which
+            // starved the very detection that would restore the ball
+            // (ball unseen -> slower -> ball stays unseen). In-game the
+            // interval is now `combined` un-capped (#116: the old 33 ms
+            // cap is gone — it crushed the brake's 66/100 ms to 33 ms);
+            // D1 holds — memory still cannot slow in-game capture (the
+            // memory gate itself caps at 16 ms in-game), only the live
+            // brake can raise the in-game interval. Transitions are
+            // logged (rare by construction: re-lowering needs the game
+            // to leave the foreground).
+            val interval = try {
+                val wasLowered = com.assistant.OffMatchRateAdapter.isLowered()
+                val i = com.assistant.OffMatchRateAdapter.intervalMs(
+                    com.assistant.VisionTrust.isGameForeground(),
+                    combined
+                )
+                if (com.assistant.OffMatchRateAdapter.isLowered() != wasLowered) {
+                    try { com.assistant.diagnostic.RuntimeLogger.log(
+                        "OFFMATCH_RATE lowered=${com.assistant.OffMatchRateAdapter.isLowered()} intervalMs=$i (gameForeground=${com.assistant.VisionTrust.isGameForeground()} ballTrust=${com.assistant.VisionTrust.ballTrust()})",
+                        "OVERLAY"
+                    ) } catch (_: Throwable) {}
+                }
+                i
+            } catch (_: Throwable) { combined }
+            // N7: in-game the memory brake is capped to 16 ms (at target
+            // 60 fps), so a CRITICAL tier changes nothing here — log the
+            // ACTUAL effective interval (not a capped guess) so the next
+            // audit is not misled. In-game only: out of game the memory
+            // interval applies in full, so there is no override to witness.
             if (com.assistant.MemoryCaptureGateEngine.captureThrottle >= 3) {
                 val inGame = try { com.assistant.VisionTrust.isGameForeground() } catch (_: Throwable) { false }
                 if (inGame) {
@@ -318,38 +359,13 @@ class OverlayService : Service(), ComponentCallbacks2 {
                     if (nowMs - lastGateOverrideLogMs > 30_000L) {
                         lastGateOverrideLogMs = nowMs
                         try { com.assistant.diagnostic.RuntimeLogger.log(
-                            "CAPTURE GATE OVERRIDE: memory CRITICAL (throttle=3) but in-game interval stays ${combined.coerceAtMost(33L)}ms (memory asked ${memory}ms)",
+                            "CAPTURE GATE OVERRIDE: memory CRITICAL (throttle=3) but memory asked ${memory}ms, brake=${brake}ms, effective in-game interval=${interval}ms",
                             "MEMORY"
                         ) } catch (_: Throwable) {}
                     }
                 }
             }
-            // P3: off-match rate adapter — lowers the processed-frame
-            // interval to 200 ms ONLY while the game is not foreground,
-            // and restores the full in-game interval otherwise. Ball
-            // absence NEVER lowers in-game (batch 5b fix): v219 showed
-            // ballTrust=0 in-game lowering the rate to 200 ms, which
-            // starved the very detection that would restore the ball
-            // (ball unseen -> slower -> ball stays unseen). The in-game
-            // full-rate path below is unchanged (combined, capped at
-            // 33 ms); D1 holds — memory still cannot slow in-game
-            // capture, the adapter only sheds off-match work. Transitions
-            // are logged (rare by construction: re-lowering needs the
-            // game to leave the foreground).
-            return try {
-                val wasLowered = com.assistant.OffMatchRateAdapter.isLowered()
-                val interval = com.assistant.OffMatchRateAdapter.intervalMs(
-                    com.assistant.VisionTrust.isGameForeground(),
-                    combined
-                )
-                if (com.assistant.OffMatchRateAdapter.isLowered() != wasLowered) {
-                    try { com.assistant.diagnostic.RuntimeLogger.log(
-                        "OFFMATCH_RATE lowered=${com.assistant.OffMatchRateAdapter.isLowered()} intervalMs=$interval (gameForeground=${com.assistant.VisionTrust.isGameForeground()} ballTrust=${com.assistant.VisionTrust.ballTrust()})",
-                        "OVERLAY"
-                    ) } catch (_: Throwable) {}
-                }
-                interval
-            } catch (_: Throwable) { combined }
+            return interval
         }
 
     @Volatile private var captureFrameCount = 0L
