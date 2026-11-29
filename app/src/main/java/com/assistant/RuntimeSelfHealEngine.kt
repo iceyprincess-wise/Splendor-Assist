@@ -75,7 +75,7 @@ object RuntimeSelfHealEngine {
             try { Thread.sleep(3_000L) } catch (_: Throwable) { return@Thread }
             agentStatus = "MONITORING"
             RuntimeLogger.log("AI Self-Heal Agent: MONITORING ACTIVE (5s cycle, immediate start)", "AGENT")
-            writeToFile(null, header = true)  // write session header to HealLog
+            healLogExecutor.execute { try { writeToFile(null, header = true) } catch (_: Throwable) {} }  // write session header to HealLog
             while (running) {
                 try { runChecks() }
                 catch (e: Throwable) {
@@ -1003,6 +1003,23 @@ object RuntimeSelfHealEngine {
     // ─────────────────────────────────────────────────────────────────────
     // File + memory logging
     // ─────────────────────────────────────────────────────────────────────
+    // LOGGING-STOP (a): the HealLog write used to run synchronously on the
+    // calling (agent) thread — a stalled disk write stalled the agent.
+    // Heal events now post to a single-thread executor, same pattern as
+    // the field log (256-deep queue, drop-counting rejection handler).
+    private val healLogDropped = java.util.concurrent.atomic.AtomicLong()
+    fun healLogDroppedCount(): Long = healLogDropped.get()
+
+    private val healLogExecutor = java.util.concurrent.ThreadPoolExecutor(
+        1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+        java.util.concurrent.ArrayBlockingQueue<Runnable>(256),
+        java.util.concurrent.ThreadFactory { r -> Thread(r, "HealLogIO").apply { isDaemon = true } },
+        java.util.concurrent.RejectedExecutionHandler { _, _ ->
+            val total = healLogDropped.incrementAndGet()
+            try { android.util.Log.w("RuntimeSelfHealEngine", "heal log write dropped (queue full); total dropped=$total") } catch (_: Throwable) {}
+        }
+    )
+
     private fun record(ev: HealEvent) {
         // SPLENDOR_P12_T4_SOURCE: writeToFile() used to call currentLocation()
         // itself, so every HealEvent SOURCE pointed at the writer, never the
@@ -1011,7 +1028,7 @@ object RuntimeSelfHealEngine {
         val sourced = if (ev.source.isEmpty()) ev.copy(source = CrashForensics.currentLocation()) else ev
         healEvents.add(sourced)
         while (healEvents.size > 100) try { healEvents.removeAt(0) } catch (_: Throwable) {}
-        writeToFile(sourced)
+        healLogExecutor.execute { try { writeToFile(sourced) } catch (_: Throwable) {} }
         try {
             // F37-D11: the old .take(120) cut every CRITICAL line
             // mid-word (COLLECT_STALL "80" for 800, "43" for 4378). The

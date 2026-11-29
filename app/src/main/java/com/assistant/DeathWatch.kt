@@ -281,6 +281,18 @@ object DeathWatch {
         sb.appendLine("VERDICT       : " + verdict)
         sb.appendLine("Report source : " + CrashForensics.currentLocation())
         sb.appendLine("Marker state  : last beat " + at(0) + " (heartbeat every " + (HEARTBEAT_MS / 1000L) + "s; marker present means no clean exit)")
+        // LOGGING-STOP (d): the drop counters are the only record of writes
+        // the logging system silently discarded — a wedged logger shows up
+        // here as a climbing count even when the field log itself stops
+        // mid-match. Best-effort: never let a counter read fail the report.
+        val loggingDrops = try {
+            "field droppedWrites=" + com.assistant.diagnostic.RuntimeLogger.droppedWriteCount() +
+                " mirror droppedRecords=" + com.assistant.diagnostic.LogMirror.droppedCount() +
+                " heal dropped=" + com.assistant.RuntimeSelfHealEngine.healLogDroppedCount()
+        } catch (_: Throwable) {
+            "field droppedWrites=? mirror droppedRecords=? heal dropped=?"
+        }
+        sb.appendLine("Logging drops : " + loggingDrops)
         if (nativeCrashDetails.isNotBlank()) {
             sb.appendLine()
             sb.appendLine("--- NATIVE CRASH DETAILED FORENSICS ---")

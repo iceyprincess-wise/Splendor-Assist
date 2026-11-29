@@ -49,8 +49,90 @@ object RuntimeLogger {
     @Volatile
     private var sessionHeaderWritten = false
 
+    // LOGGING-STOP F1: monitor watchdog. A daemon thread probes the global
+    // log monitor every 5 s by calling a @Synchronized no-op from a probe
+    // thread and joining it with a 2 s timeout: if the probe is still alive,
+    // some thread holds the monitor (the only in-funnel wedge) and the
+    // warning — plus the live drop counts — goes to logcat, which survives
+    // even when the field log is wedged. When the monitor is healthy the
+    // drop counts surface to logcat once a minute. Started once per process
+    // from initialize().
+    @Volatile
+    private var monitorWatchdogStarted = false
+
+    @Volatile
+    private var lastWatchdogDropSurfaceMs = 0L
+
+    @Synchronized
+    private fun monitorProbe() {
+        // No-op: acquiring the monitor is the test.
+    }
+
+    private fun startMonitorWatchdog() {
+        if (monitorWatchdogStarted) return
+        monitorWatchdogStarted = true
+        Thread({
+            while (true) {
+                try {
+                    Thread.sleep(5000L)
+                } catch (_: Throwable) {
+                    return
+                }
+                val probe = Thread(
+                    { try { monitorProbe() } catch (_: Throwable) {} },
+                    "RuntimeLogger-MonitorProbe"
+                )
+                probe.isDaemon = true
+                probe.start()
+                try {
+                    probe.join(2000L)
+                } catch (_: Throwable) {
+                }
+                if (probe.isAlive) {
+                    // A stuck probe stays parked on the monitor until it
+                    // frees; at most one probe per 5 s cycle is created.
+                    try {
+                        android.util.Log.w(
+                            "RuntimeLogger",
+                            "MONITOR STUCK: global log monitor held > 2000ms; droppedWrites=${droppedWriteCount()} mirrorDropped=${LogMirror.droppedCount()}"
+                        )
+                    } catch (_: Throwable) {
+                    }
+                } else {
+                    val now = System.currentTimeMillis()
+                    if (now - lastWatchdogDropSurfaceMs >= 60_000L) {
+                        lastWatchdogDropSurfaceMs = now
+                        try {
+                            android.util.Log.i(
+                                "RuntimeLogger",
+                                "monitor ok; droppedWrites=${droppedWriteCount()} mirrorDropped=${LogMirror.droppedCount()}"
+                            )
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            }
+        }, "RuntimeLogger-MonitorWatchdog").apply { isDaemon = true }.start()
+    }
+
+    // LOGGING-STOP F3: logcat-only initialize entry/exit trace. Uses
+    // callerLocation() (skips logger frames) so the line names the real
+    // caller — a mid-session re-init is visible in logcat even when the
+    // field log is wedged.
+    private fun initTrace(where: String) {
+        try {
+            android.util.Log.i(
+                "RuntimeLogger",
+                "initialize() $where thread=${Thread.currentThread().name} caller=${callerLocation()}"
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
     @Synchronized
     fun initialize(context: Context) {
+        startMonitorWatchdog()
+        initTrace("entry")
 
         // Logging destination: /sdcard/Splendor-Assist only (SplendorStorageRoot).
 
@@ -97,9 +179,16 @@ object RuntimeLogger {
             }
         }
 
+        // LOGGING-STOP F2: the retention sweep used to run here, inside
+        // initialize()'s @Synchronized section — disk I/O (listFiles /
+        // delete / rename) under the global log monitor, the only
+        // in-funnel wedge. It now runs on the single RuntimeLogIO thread
+        // (submitted before any session append can queue behind it, so the
+        // sweep still runs before the session appends anything), and
+        // reconcileExpired() itself no longer takes the monitor.
         // Retention: runs after forensicDir is assigned above. Before this fix it
         // ran first, while forensicDir was still null, so the sweep deleted nothing.
-        reconcileExpired()
+        logIoExecutor.execute { try { reconcileExpired() } catch (_: Throwable) {} }
 
         if (!isMainProcess) {
             // Background processes used to return here silently, writing
@@ -111,10 +200,14 @@ object RuntimeLogger {
                     "\n=== SESSION START (background process): ${sessionTimestamp()} | versionName=$versionName versionCode=$versionCode ===\n"
                 )
             }
+            initTrace("exit-background")
             return
         }
 
-        if (sessionHeaderWritten) return
+        if (sessionHeaderWritten) {
+            initTrace("exit-header-written")
+            return
+        }
         sessionHeaderWritten = true
 
         // F40-D2: dropped writes were counted and never surfaced anywhere.
@@ -140,6 +233,7 @@ object RuntimeLogger {
             "Application started",
             "BOOT"
         )
+        initTrace("exit")
     }
 
     // F40-D7: initialize() allocated a fresh SimpleDateFormat for the
@@ -222,7 +316,12 @@ object RuntimeLogger {
      * directory whose last write is older than RETENTION_MS. No-op until
      * initialize() has assigned forensicDir (main process only).
      */
-    @Synchronized
+    // LOGGING-STOP F2: no longer @Synchronized — the sweep must never hold
+    // the global log monitor while doing disk I/O. Safe: its only caller is
+    // the single RuntimeLogIO task submitted from initialize(); forensicDir
+    // is @Volatile (visible to that thread); the file ops are idempotent
+    // (delete-if-old, rename-if-oversize) and nothing else mutates the
+    // forensic dir at startup.
     fun reconcileExpired(now: Long = System.currentTimeMillis()) {
         val dir = forensicDir ?: return
         val files = dir.listFiles() ?: return

@@ -23,6 +23,40 @@ object RuntimeDecisionLoop {
 
     private const val MAX_OPTICAL_VARIANCE_FOR_ACTION = 0.85f
     private var lastCaptureId = -1L
+
+    // LOGGING-STOP (c): producer-side liveness beat, bypassing RuntimeLogger
+    // entirely. The agent thread (this onFrame, once per frame from the
+    // vision coroutine) overwrites a tiny beat file with the latest cycle
+    // count + timestamp, at most once per second — a direct FileOutputStream
+    // write, no logger monitor, no queue. If the field log wedges mid-match
+    // but the agent is alive, this file keeps advancing; if it stops, the
+    // agent itself stopped. Throttled to 1/s: a write per frame (20/s)
+    // would be 20 disk opens a second for the same proof.
+    @Volatile
+    private var agentBeatFile: java.io.File? = null
+
+    @Volatile
+    private var agentBeatResolved = false
+
+    @Volatile
+    private var lastAgentBeatMs = 0L
+
+    private fun writeAgentBeat() {
+        val now = System.currentTimeMillis()
+        if (now - lastAgentBeatMs < 1000L) return
+        lastAgentBeatMs = now
+        try {
+            if (!agentBeatResolved) {
+                agentBeatResolved = true
+                agentBeatFile = try { com.assistant.storage.SplendorStorageRoot.file("agent-beat.txt") } catch (_: Throwable) { null }
+            }
+            val file = agentBeatFile ?: return
+            java.io.FileOutputStream(file, false).use { fos ->
+                fos.write("agent-beat decisions=${decisions.get()} ts=$now\n".toByteArray(Charsets.UTF_8))
+            }
+        } catch (_: Throwable) {
+        }
+    }
     // PARKED-LANE WIRING (D11): floor between triggerInstantExecution
     // calls. The trigger runs the whole legacy injectWinningVector (heavy)
     // and routes a direct legacy request, so it must not run every frame.
@@ -90,6 +124,7 @@ object RuntimeDecisionLoop {
 
     /* Called once per assembled frame by OverlayService's capture loop. */
     @Synchronized fun onFrame(frame: RuntimeFrame): Boolean {
+        writeAgentBeat()
         ActionOutcomeVerifier.verify(frame)
         if (com.assistant.execution.UiExecutionGate.blocked()) { gateBlocked.incrementAndGet(); CentralExecutionBus.clearPending(); return false }
         if (frame.frameId <= lastCaptureId) { staleFrame.incrementAndGet(); return false }

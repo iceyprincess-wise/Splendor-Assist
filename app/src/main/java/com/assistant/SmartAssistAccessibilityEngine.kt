@@ -199,7 +199,12 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
     // GestureExecutionAuthority.lastRejectReason after the authority call.
     @Volatile private var lastRejectReason = "none"
 
-    @Synchronized fun executeDirectRequest(request: com.assistant.execution.ExecutionRequest): Boolean {
+    // LOGGING-STOP (b): no longer @Synchronized across the whole call —
+    // the dispatch below (GestureExecutionAuthority.execute, whose shell
+    // fallbacks can block for seconds) used to run under the engine
+    // monitor, so a slow dispatch held the monitor across the bus poll.
+    // Only the latch check-and-set below takes the monitor now.
+    fun executeDirectRequest(request: com.assistant.execution.ExecutionRequest): Boolean {
         lastRejectReason = "none"
         // FINAL EXECUTION GATE
         // Never turn a stale bus request into an Accessibility gesture
@@ -268,7 +273,22 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
             lastRejectReason = "cooling"
             return false
         }
-        if (isDispatching) {
+        // LOGGING-STOP (b): the latch check-and-set is the ONLY part that
+        // runs under the engine monitor — the dispatch itself runs outside
+        // it. The log lines stay outside the monitor too (log() takes the
+        // logger monitor; nesting the two is what this piece removes).
+        val latchTaken = synchronized(this@SmartAssistAccessibilityEngine) {
+            if (isDispatching) {
+                false
+            } else {
+                currentActionId = request.actionId
+                isDispatching = true
+                dispatchStartedMs = System.currentTimeMillis()
+                dispatchingPriority = HybridExecutionTerminal.priority(request.source)
+                true
+            }
+        }
+        if (!latchTaken) {
             // SPLENDOR_P11_D02: was a silent early return — a dispatch
             // dropped while a stroke is live left no trace.
             RuntimeLogger.execution("BUS_DROPPED", "reason=latch-held heldBy=$currentActionId actionId=${request.actionId}")
@@ -276,11 +296,6 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
             lastRejectReason = "latch-held"
             return false // Completion callbacks own the live stroke, not a duration estimate.
         }
-
-        currentActionId = request.actionId
-        isDispatching = true
-        dispatchStartedMs = System.currentTimeMillis()
-        dispatchingPriority = HybridExecutionTerminal.priority(request.source)
 
         return try {
             // SPLENDOR_CAPTURE_TO_SCREEN_V1 - every ExecutionRequest is built in
@@ -394,17 +409,24 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
 
     private val busRunnable = object : Runnable {
         override fun run() {
+        try {
+            // F38-D1: heartbeat — one line per minute proving the bus
+            // loop is alive, with live bus counts. A dead loop leaves
+            // no trace today; the heartbeat makes its absence provable.
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastBusHeartbeatMs >= 60_000L) {
+                lastBusHeartbeatMs = nowMs
+                val busStats = CentralExecutionBus.statistics.value
+                RuntimeLogger.log("BUS_ALIVE pending=${CentralExecutionBus.pendingCount()} accepted=${busStats.acceptedCount} consumed=${busStats.consumedCount} reservationDrops=${busStats.reservationDrops}", "SMART_ASSIST")
+            }
+            // LOGGING-STOP (b): the stuck-check + force-release must stay
+            // atomic under the engine monitor (a completion callback
+            // between the check and the release could otherwise
+            // force-release a NEW stroke). Only this block takes the
+            // monitor now — the consume/dispatch below runs outside it.
+            // The log lines inside are stuck-episode-only, never the
+            // per-poll path.
             synchronized(this@SmartAssistAccessibilityEngine) {
-            try {
-                // F38-D1: heartbeat — one line per minute proving the bus
-                // loop is alive, with live bus counts. A dead loop leaves
-                // no trace today; the heartbeat makes its absence provable.
-                val nowMs = System.currentTimeMillis()
-                if (nowMs - lastBusHeartbeatMs >= 60_000L) {
-                    lastBusHeartbeatMs = nowMs
-                    val busStats = CentralExecutionBus.statistics.value
-                    RuntimeLogger.log("BUS_ALIVE pending=${CentralExecutionBus.pendingCount()} accepted=${busStats.acceptedCount} consumed=${busStats.consumedCount} reservationDrops=${busStats.reservationDrops}", "SMART_ASSIST")
-                }
                 if (latchStuck()) {
                     if (reportedStallActionId != currentActionId) {
                         reportedStallActionId = currentActionId
@@ -415,128 +437,128 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
                         releaseDispatch()
                     }
                 }
+            }
 
-                // F38-D1: the idle branch used to return silently, so a
-                // loop parked here looked identical to a dead loop. Log
-                // once per reason, and once when it clears.
-                // Keeper fix (Ed, 2026-11-23): when Smart Assist is OFF
-                // the loop still runs to serve a waiting emergency save
-                // (GOALKEEPER/INTERCEPTION head, see hasEmergencyHead)
-                // — v231 showed emergency offers accepted=412 into the
-                // bus while this branch parked the loop. SMART_ASSIST /
-                // STUTTER heads still park here when SA is OFF, and the
-                // UI gate above still idles everything.
-                val busIdleReason = when {
-                    com.assistant.execution.UiExecutionGate.blocked() -> "uiGate:${com.assistant.execution.UiExecutionGate.reason}"
-                    !SmartAssistRepository.enabled() && !hasEmergencyHead() -> "smartAssistDisabled"
-                    else -> null
+            // F38-D1: the idle branch used to return silently, so a
+            // loop parked here looked identical to a dead loop. Log
+            // once per reason, and once when it clears.
+            // Keeper fix (Ed, 2026-11-23): when Smart Assist is OFF
+            // the loop still runs to serve a waiting emergency save
+            // (GOALKEEPER/INTERCEPTION head, see hasEmergencyHead)
+            // — v231 showed emergency offers accepted=412 into the
+            // bus while this branch parked the loop. SMART_ASSIST /
+            // STUTTER heads still park here when SA is OFF, and the
+            // UI gate above still idles everything.
+            val busIdleReason = when {
+                com.assistant.execution.UiExecutionGate.blocked() -> "uiGate:${com.assistant.execution.UiExecutionGate.reason}"
+                !SmartAssistRepository.enabled() && !hasEmergencyHead() -> "smartAssistDisabled"
+                else -> null
+            }
+            if (busIdleReason != null) {
+                if (busIdleReason != lastBusIdleReason) {
+                    lastBusIdleReason = busIdleReason
+                    RuntimeLogger.log("Bus loop idle: $busIdleReason", "SMART_ASSIST")
                 }
-                if (busIdleReason != null) {
-                    if (busIdleReason != lastBusIdleReason) {
-                        lastBusIdleReason = busIdleReason
-                        RuntimeLogger.log("Bus loop idle: $busIdleReason", "SMART_ASSIST")
-                    }
+                busHandler.postDelayed(this, BUS_POLL_RATE_MS)
+                return
+            }
+            if (lastBusIdleReason != null) {
+                lastBusIdleReason = null
+                RuntimeLogger.log("Bus loop idle cleared - resuming", "SMART_ASSIST")
+            }
+
+            if (isDispatching) {
+                val headSource = CentralExecutionBus.peekSource()
+                val headPriority = if (headSource != null) HybridExecutionTerminal.priority(headSource) else Int.MIN_VALUE
+                val preempt =
+                    headSource != null &&
+                        headPriority > dispatchingPriority
+                if (!preempt) {
+                    // Batch 6b: not waiting — clear the episode key
+                    // so a later head for this stroke logs as new.
+                    lastPreemptKey = null
                     busHandler.postDelayed(this, BUS_POLL_RATE_MS)
                     return
                 }
-                if (lastBusIdleReason != null) {
-                    lastBusIdleReason = null
-                    RuntimeLogger.log("Bus loop idle cleared - resuming", "SMART_ASSIST")
-                }
-
-                if (isDispatching) {
-                    val headSource = CentralExecutionBus.peekSource()
-                    val headPriority = if (headSource != null) HybridExecutionTerminal.priority(headSource) else Int.MIN_VALUE
-                    val preempt =
-                        headSource != null &&
-                            headPriority > dispatchingPriority
-                    if (!preempt) {
-                        // Batch 6b: not waiting — clear the episode key
-                        // so a later head for this stroke logs as new.
-                        lastPreemptKey = null
-                        busHandler.postDelayed(this, BUS_POLL_RATE_MS)
-                        return
-                    }
-                    // No68-H-D6: the old code released the latch here, which
-                    // abandoned the live stroke (its completion callback
-                    // became a no-op via the actionId check) and let the
-                    // head request dispatch while the old stroke was still
-                    // running on screen — either losing the head (the OS
-                    // refuses overlapping gestures) or overlapping two
-                    // strokes. Wait instead: the live stroke is at most
-                    // 250ms and the head (GK/INT, 300ms maxAge) stays
-                    // queued; the latch-stuck guard above force-releases a
-                    // lost callback, so this wait is bounded.
-                    // Batch 6b: log once per wait episode (see
-                    // lastPreemptKey) — the 9 ms poll used to repeat this
-                    // identical line for the whole wait.
-                    val preemptKey = "$headSource/$headPriority/$dispatchingPriority/$currentActionId"
-                    if (preemptKey != lastPreemptKey) {
-                        lastPreemptKey = preemptKey
-                        RuntimeLogger.execution(
-                            "BUS_PREEMPT",
-                            "head=$headSource headPriority=$headPriority currentPriority=$dispatchingPriority waitingForStroke"
-                        )
-                    }
-                    busHandler.postDelayed(this, BUS_POLL_RATE_MS)
-                    return
-                }
-                // Not waiting on a preemption any more — a later wait is
-                // a new episode and logs again (batch 6b).
-                lastPreemptKey = null
-
-                // G2 (item 20): expire submissions never dispatched, once per
-                // 9ms poll, before consuming — bus queue pressure shows here
-                // first (120ms), before the bus's own 250-350ms staleness drop.
-                GestureTimingFeedbackEngine.checkExpiry()
-                val request = CentralExecutionBus.consume()
-                if (request != null) {
-                    SmartAssistMetrics.recordBusConsumed(request)
-                    // G2 (item 20): timing-feedback dispatch leg — submit to
-                    // consume latency for this actionId.
-                    GestureTimingFeedbackEngine.recordDispatch(request.actionId)
-
-                    val accepted = executeDirectRequest(request)
-                    // Bus-reservation release (Ed, 2026-11-23): the
-                    // reservation for (source, phase) releases as soon as
-                    // the dispatch decision is made — accepted or not —
-                    // instead of being held until the gesture's completion
-                    // callback fires. That callback can be lost/late (up
-                    // to ~750 ms on the stuck-grace path), and while it was
-                    // held every same-phase submit dropped as
-                    // "reservation" (7,326 drops vs 715 dispatches in the
-                    // 2026-11-23 session). The dispatch LATCH
-                    // (isDispatching, released by the callback or the stuck
-                    // guard) still serializes live strokes — this only
-                    // stops the bus reservation from being a second,
-                    // longer-lived lock. complete() is by actionId value,
-                    // so it can never release another request's
-                    // reservation; the callback's later releaseDispatch()
-                    // is a safe no-op for the bus.
-                    CentralExecutionBus.complete(request.actionId)
-
-                    SmartAssistMetrics.recordBusDispatchResult(request, accepted)
-                    if (accepted) {
-                        SmartAssistMetrics.executeRequest()
-                    }
-
+                // No68-H-D6: the old code released the latch here, which
+                // abandoned the live stroke (its completion callback
+                // became a no-op via the actionId check) and let the
+                // head request dispatch while the old stroke was still
+                // running on screen — either losing the head (the OS
+                // refuses overlapping gestures) or overlapping two
+                // strokes. Wait instead: the live stroke is at most
+                // 250ms and the head (GK/INT, 300ms maxAge) stays
+                // queued; the latch-stuck guard above force-releases a
+                // lost callback, so this wait is bounded.
+                // Batch 6b: log once per wait episode (see
+                // lastPreemptKey) — the 9 ms poll used to repeat this
+                // identical line for the whole wait.
+                val preemptKey = "$headSource/$headPriority/$dispatchingPriority/$currentActionId"
+                if (preemptKey != lastPreemptKey) {
+                    lastPreemptKey = preemptKey
                     RuntimeLogger.execution(
-                        "BUS_DISPATCH",
-                        "actionId=${request.actionId} source=${request.source} phase=${request.phase} dispatched=$accepted reason=${if (accepted) "none" else lastRejectReason} start=(${request.startX},${request.startY}) end=(${request.endX},${request.endY})"
+                        "BUS_PREEMPT",
+                        "head=$headSource headPriority=$headPriority currentPriority=$dispatchingPriority waitingForStroke"
                     )
                 }
-            } catch (e: Throwable) {
-                // F38-D1: the catch was Exception-only, so an Error
-                // (OOM, stack overflow, linkage) escaped, skipped the
-                // re-post below, and killed the bus loop silently — the
-                // 2026-11-16 session's 22:09:48 consumer death matches
-                // this shape exactly. Log the Error; the re-post below
-                // keeps the loop alive.
-                RuntimeLogger.log("Bus execution FATAL ${e::class.simpleName}: ${e.message}", "SMART_ASSIST")
+                busHandler.postDelayed(this, BUS_POLL_RATE_MS)
+                return
             }
+            // Not waiting on a preemption any more — a later wait is
+            // a new episode and logs again (batch 6b).
+            lastPreemptKey = null
 
-            busHandler.postDelayed(this, BUS_POLL_RATE_MS)
+            // G2 (item 20): expire submissions never dispatched, once per
+            // 9ms poll, before consuming — bus queue pressure shows here
+            // first (120ms), before the bus's own 250-350ms staleness drop.
+            GestureTimingFeedbackEngine.checkExpiry()
+            val request = CentralExecutionBus.consume()
+            if (request != null) {
+                SmartAssistMetrics.recordBusConsumed(request)
+                // G2 (item 20): timing-feedback dispatch leg — submit to
+                // consume latency for this actionId.
+                GestureTimingFeedbackEngine.recordDispatch(request.actionId)
+
+                val accepted = executeDirectRequest(request)
+                // Bus-reservation release (Ed, 2026-11-23): the
+                // reservation for (source, phase) releases as soon as
+                // the dispatch decision is made — accepted or not —
+                // instead of being held until the gesture's completion
+                // callback fires. That callback can be lost/late (up
+                // to ~750 ms on the stuck-grace path), and while it was
+                // held every same-phase submit dropped as
+                // "reservation" (7,326 drops vs 715 dispatches in the
+                // 2026-11-23 session). The dispatch LATCH
+                // (isDispatching, released by the callback or the stuck
+                // guard) still serializes live strokes — this only
+                // stops the bus reservation from being a second,
+                // longer-lived lock. complete() is by actionId value,
+                // so it can never release another request's
+                // reservation; the callback's later releaseDispatch()
+                // is a safe no-op for the bus.
+                CentralExecutionBus.complete(request.actionId)
+
+                SmartAssistMetrics.recordBusDispatchResult(request, accepted)
+                if (accepted) {
+                    SmartAssistMetrics.executeRequest()
+                }
+
+                RuntimeLogger.execution(
+                    "BUS_DISPATCH",
+                    "actionId=${request.actionId} source=${request.source} phase=${request.phase} dispatched=$accepted reason=${if (accepted) "none" else lastRejectReason} start=(${request.startX},${request.startY}) end=(${request.endX},${request.endY})"
+                )
             }
+        } catch (e: Throwable) {
+            // F38-D1: the catch was Exception-only, so an Error
+            // (OOM, stack overflow, linkage) escaped, skipped the
+            // re-post below, and killed the bus loop silently — the
+            // 2026-11-16 session's 22:09:48 consumer death matches
+            // this shape exactly. Log the Error; the re-post below
+            // keeps the loop alive.
+            RuntimeLogger.log("Bus execution FATAL ${e::class.simpleName}: ${e.message}", "SMART_ASSIST")
+        }
+
+        busHandler.postDelayed(this, BUS_POLL_RATE_MS)
         }
     }
 
