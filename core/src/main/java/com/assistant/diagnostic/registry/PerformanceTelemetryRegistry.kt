@@ -416,6 +416,77 @@ object PerformanceTelemetryRegistry {
         return if (now - visionGoalReadCacheMs < 15_000L) visionGoalReadCache else -1f
     }
 
+    // ---- PANEL GAP (Choreographer vsync gaps; #118, gap 5) ----
+    // The coexistence governor's thresholds (22/30 ms) were written for
+    // vsync gaps and fed admitted-vision-frame deltas by mistake — the
+    // thresholds were right, the input was wrong. The panel gap is the
+    // signal that can discriminate: FramePacingEngine measures the
+    // Choreographer vsync cadence in :survival (a real choke shows
+    // sustained multi-vsync gaps; a normal match shows ~1 vsync budget
+    // even while vision itself takes 100-859 ms a frame), and the
+    // governor runs in main, so it arrives through this file-backed
+    // channel — the same pattern as F47FPS/vision cost above, opposite
+    // direction (measuring process :survival, deciding process main).
+    // Only the :survival copy publishes (FramePacingEngine runs only in
+    // :survival), so the main copy can never clobber the real value.
+    // -1f means "no fresh sample" — never 0 ms, so the absence of a
+    // measurement is never mistaken for a perfectly smooth panel. File
+    // write throttled to 1 per 1000 ms inside publish (doFrame calls it
+    // up to every vsync); the in-memory value always updates. Format:
+    // "avgGapMs|vsyncBudgetMs|ts" — the measured budget travels with the
+    // sample because the main-process copy of DisplayProfileEngine is
+    // never updated (detect() runs only in :survival) and would read
+    // the 16.67f default forever.
+    @Volatile private var panelGapMs = -1f
+    @Volatile private var panelVsyncMs = -1f
+    @Volatile private var panelGapAt = 0L
+    @Volatile private var panelFile: File? = null
+    @Volatile private var panelWriteAt = 0L
+    @Volatile private var panelGapReadAt = 0L
+    @Volatile private var panelGapReadCache = -1f
+    @Volatile private var panelVsyncReadCache = -1f
+    @Volatile private var panelGapReadCacheMs = 0L
+
+    @JvmStatic
+    fun publishPanelGap(avgGapMs: Float, vsyncBudgetMs: Float) {
+        panelGapMs = avgGapMs; panelVsyncMs = vsyncBudgetMs; panelGapAt = System.currentTimeMillis()
+        val now = panelGapAt
+        if (now - panelWriteAt < 1000L) return
+        panelWriteAt = now
+        ensureFile()
+        try {
+            if (panelFile == null) panelFile = file?.parentFile?.let { File(it, "perf_panelgap.txt") }
+            panelFile?.writeText(avgGapMs.toString() + "|" + vsyncBudgetMs.toString() + "|" + panelGapAt)
+        } catch (_: Throwable) { }
+    }
+
+    /** Fresh in-memory value wins, else a throttled file read. (-1f, -1f) when no fresh sample exists. */
+    @JvmStatic
+    fun currentPanelGap(): Pair<Float, Float> {
+        val now = System.currentTimeMillis()
+        if (now - panelGapAt < 15_000L) return Pair(panelGapMs, panelVsyncMs)
+        if (now - panelGapReadAt < 2_000L) return if (now - panelGapReadCacheMs < 15_000L) Pair(panelGapReadCache, panelVsyncReadCache) else Pair(-1f, -1f)
+        panelGapReadAt = now
+        ensureFile()
+        try {
+            if (panelFile == null) panelFile = file?.parentFile?.let { File(it, "perf_panelgap.txt") }
+            val f = panelFile?.takeIf { it.exists() } ?: return if (now - panelGapReadCacheMs < 15_000L) Pair(panelGapReadCache, panelVsyncReadCache) else Pair(-1f, -1f)
+            val p = f.readText().split("|")
+            if (p.isNotEmpty() && p[0].isNotEmpty()) {
+                val ts = if (p.size >= 3) p[2].toLongOrNull() ?: 0L else 0L
+                if (ts > 0L && now - ts < 15_000L) {
+                    panelGapReadCache = p[0].toFloatOrNull() ?: -1f
+                    panelVsyncReadCache = if (p.size >= 2) p[1].toFloatOrNull() ?: -1f else -1f
+                    panelGapReadCacheMs = ts
+                } else {
+                    panelGapReadCache = -1f; panelVsyncReadCache = -1f; panelGapReadCacheMs = 0L
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return if (now - panelGapReadCacheMs < 15_000L) Pair(panelGapReadCache, panelVsyncReadCache) else Pair(-1f, -1f)
+    }
+
     // ---- CAPTURE HEARTBEAT (F37-D7) ----
     @JvmStatic
     fun publishCaptureHeartbeat() {

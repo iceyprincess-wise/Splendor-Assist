@@ -4,6 +4,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Choreographer
 import com.assistant.diagnostic.RuntimeLogger
+import com.assistant.diagnostic.registry.PerformanceTelemetryRegistry
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -46,6 +47,14 @@ object FramePacingEngine {
                     jitterMs = jitterMs * (1 - a) + d * a
                 }
                 lastGap = gap
+                // #118 (gap 5): publish the panel gap for the main-process
+                // coexistence governor (registry file channel — the governor
+                // cannot read this :survival volatile directly). File write
+                // throttled to 1/s inside publish; the in-memory value
+                // updates every vsync. Guarded to a real measurement only.
+                if (avgGapMs > 0f) {
+                    try { PerformanceTelemetryRegistry.publishPanelGap(avgGapMs, DisplayProfileEngine.vsyncBudgetMs) } catch (_: Throwable) { }
+                }
                 if (gap > worstGapMs) worstGapMs = gap
                 if (gap > STALL_MS) { winStalls++; totalStalls++ }
                 else {
