@@ -191,6 +191,60 @@ object FilterEngine {
         else -> "Nominal operation."
     }
 
+    // #125 (gap 9): the unified shed policy — ONE place that decides the
+    // aggression ceiling from the live brake level. The brake is already
+    // in the same device snapshot this function scores
+    // (currentDeviceState().executionBrake, published by the :survival
+    // brake engine every 500 ms; a stale snapshot returns early above,
+    // so the ceiling below always reads a fresh brake or nothing at all).
+    //
+    // The conflict it resolves (PROVEN in code, §6 gap 9): the filter
+    // and the shed read the SAME strain signals and issue OPPOSITE
+    // directives to the SAME consumer. Under strain the filter pushes
+    // the multiplier toward 1.8x and SpeedCompensationContributor fires
+    // its extremist branch (aggro > 1.5 -> 1.2x longer holds, up to
+    // 90 ms) — while the governor is HEAVY and shedding capture rate,
+    // vision work and OCR. The codebase names the fight itself:
+    // "Execution brake applied despite Filter Extremist Push (1.80x)"
+    // (LagVerdictEngine, BurstForensicsEngine). The only gameplay
+    // consumer of the multiplier is that extremist branch, so capping
+    // the multiplier IS capping the fight.
+    //
+    // Ceilings (the numbers come from the code's own ladder, not from
+    // a new tune): HEAVY -> 1.0x (baseline, no push at all while the
+    // full shed is active); LIGHT -> 1.3x (the score<85 target rung —
+    // a moderate push is still allowed under a partial shed, but 1.3
+    // < 1.5 so the extremist branch cannot fire); NONE -> no cap
+    // (null), behaviour byte-identical to base. An unknown brake value
+    // (negative, or above 2 — the engine only ever publishes 0/1/2)
+    // also returns null: fail-open, the filter behaves as before.
+    //
+    // The clamp is applied AFTER the smoothing (see below), not to the
+    // target: the 0.7/0.3 smoothing lags one tick, so a target-only cap
+    // would still let the extremist fire once after HEAVY engages
+    // (1.8 -> 0.7*1.8 + 0.3*1.0 = 1.56 > 1.5). The post-smoothing clamp
+    // kills it on the very first tick under brake. On release the stored
+    // value re-arms gradually from the clamped value with the same
+    // smoothing — the filter re-earns its aggression instead of
+    // snapping back to extremist.
+    //
+    // The #119 distinction, stated explicitly: #119's rule is that the
+    // brake must not SHORTEN gestures (brake -> shorter holds weakens
+    // the gameplay execution). This policy is the opposite direction:
+    // the brake must not be FOUGHT by LONGER gestures either (brake ->
+    // longer holds pushes the engines harder while the shed lightens
+    // them). Both directions violate the same standing rule; this piece
+    // fixes the second direction only, by capping the push. It touches
+    // no shortening branch and shortens nothing below the unbraked
+    // baseline — the clamp only ever lowers the multiplier toward the
+    // ceiling, never below 1.0x (the registry coerces publishes to
+    // 1.0–3.0 anyway).
+    internal fun aggressionCeilingForBrake(executionBrake: Int): Float? = when {
+        executionBrake >= 2 -> 1.0f
+        executionBrake == 1 -> 1.3f
+        else -> null
+    }
+
     private fun calculateEffectivenessAndPush() {
         // SPLENDOR_P7_XPROC_READ_BEGIN
         // Task 2A: read the cross-process registry snapshot, NOT the
@@ -245,7 +299,12 @@ object FilterEngine {
             score < 85 -> 1.3f
             else -> 1.0f
         }
-        aggressionMultiplier = (aggressionMultiplier * 0.7f) + (targetMultiplier * 0.3f)
+        // #125 (gap 9): the ceiling is a post-smoothing clamp, not a
+        // target cap — see aggressionCeilingForBrake. The brake level
+        // comes from the same snapshot scored above (state.executionBrake).
+        val ceiling = aggressionCeilingForBrake(state.executionBrake)
+        aggressionMultiplier = ((aggressionMultiplier * 0.7f) + (targetMultiplier * 0.3f))
+            .coerceAtMost(ceiling ?: Float.MAX_VALUE)
         // Letter A item 39: the AdapterSignalBus.publishFilterAggression
         // call that was here is REMOVED — the bus value was write-only
         // (zero readers; the bus is in-process only and the :survival
