@@ -186,6 +186,12 @@ object CaptureAuthority {
 
     private fun monitorTick() {
         if (OverlayService.instance == null) return
+        // Ungated shell bind (repair #114, 2026-11-29): this tick runs
+        // every 2 s for the whole session whether or not any gesture
+        // passes the GEA gate, so it is the one path that can bind after
+        // the server starts mid-session. Bounded inside (5 s cooldown,
+        // one in-flight attempt, ≤250 ms wait, no-op once bound).
+        try { ShizukuShellExecutor.ensureShellBound() } catch (_: Throwable) { }
         val now = System.currentTimeMillis()
         val frame = try { FrameAssembler.current() } catch (_: Throwable) { null }
         val frameId = frame?.frameId ?: -1L

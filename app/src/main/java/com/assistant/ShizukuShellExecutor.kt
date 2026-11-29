@@ -79,6 +79,20 @@ object ShizukuShellExecutor {
     @Volatile
     private var listenersRegistered = false
 
+    /** One bind attempt in flight at a time — concurrent callers wait for it, never re-bind. */
+    private val bindInFlight = AtomicBoolean(false)
+
+    /** Start (ms) of the last bind attempt. Attempts inside the cooldown return fast, no spam. */
+    @Volatile
+    private var lastBindAttemptMs = 0L
+
+    /** Bound for waiting on the daemon shell service to connect (matches both backends). */
+    private const val BIND_WAIT_MS = 250L
+    private const val BIND_POLL_MS = 10L
+
+    /** Minimum gap between bind attempts (a failed bind is not retried on every call). */
+    private const val BIND_RETRY_COOLDOWN_MS = 5_000L
+
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         binderAlive = true
         log("SHIZUKU_BINDER_RECEIVED")
@@ -215,6 +229,11 @@ object ShizukuShellExecutor {
         if (!alive) {
             shellServiceBound = false
             shellService = null
+        } else if (!shellServiceBound) {
+            // The server is up but the service was never bound (v300 root
+            // cause, 2026-11-29) — bind now instead of reporting READY
+            // with a dead shell channel. Bounded (250 ms) inside.
+            tryBindNow()
         }
         return state(context)
     }
@@ -297,6 +316,87 @@ object ShizukuShellExecutor {
         }
     }
 
+    /**
+     * Bind the shell UserService when the server is READY and we are not
+     * bound — the bridge the v300 session was missing (root cause,
+     * 2026-11-29): nothing ever called [bindShellService] after the
+     * server started, because the only call sites sit behind the
+     * dispatch gate (which needs the bind) or behind a capture
+     * escalation that never fired. Called from [runCommand], [ensureReady],
+     * and [ensureShellBound] (monitor-tick trigger), so the first command —
+     * or the first monitor tick — after the server starts binds instead of
+     * failing. One attempt in flight at a time, 5 s cooldown
+     * between attempts, at most 250 ms waited. Never throws.
+     */
+    private fun tryBindNow(): Boolean {
+        if (shellServiceBound) return true
+        val now = System.currentTimeMillis()
+        if (!bindInFlight.get() && now - lastBindAttemptMs < BIND_RETRY_COOLDOWN_MS) return false
+        if (bindInFlight.compareAndSet(false, true)) {
+            try {
+                lastBindAttemptMs = System.currentTimeMillis()
+                if (!isBinderAlive() || !isPermissionGranted()) return false
+                bindShellServiceInternal()
+            } catch (_: Throwable) {
+                return false
+            } finally {
+                bindInFlight.set(false)
+            }
+        }
+        val deadlineMs = System.currentTimeMillis() + BIND_WAIT_MS
+        while (System.currentTimeMillis() < deadlineMs) {
+            if (shellServiceBound) return true
+            try {
+                Thread.sleep(BIND_POLL_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            } catch (_: Throwable) {
+                return false
+            }
+        }
+        return shellServiceBound
+    }
+
+    /**
+     * Bind-on-demand entry point for UNGATED session threads — the
+     * CaptureAuthority monitor tick (every 2 s, daemon, started from
+     * OverlayService.onCreate). This is the trigger the v300 deadlock
+     * needs (repair #114, 2026-11-29): [tryBindNow] is also called from
+     * [runCommand] and [ensureReady], but every caller of those sits
+     * behind the GEA per-source gate or an early-return-when-unbound,
+     * so in the deadlock state (server stopped at app start, started
+     * mid-session, bypass OFF, touch starved) no first command ever
+     * arrives and the bind never fires. The monitor tick runs whether
+     * or not any gesture passes the gate, so it binds within ~2 s of
+     * the server starting. Bounded inside [tryBindNow] (5 s cooldown,
+     * one in-flight attempt, ≤250 ms wait); returns immediately once
+     * bound. Never throws. Call off the main thread.
+     */
+    @JvmStatic
+    fun ensureShellBound(): Boolean {
+        return try { tryBindNow() } catch (_: Throwable) { false }
+    }
+
+    /**
+     * Same bind as [bindShellService] but without a Context: the
+     * ComponentName is built from the package + service class names,
+     * which is exactly what ComponentName(context, Class) resolves to.
+     * Lets [tryBindNow] run from [runCommand], which has no Context.
+     */
+    private fun bindShellServiceInternal(): Boolean {
+        return try {
+            val args = Shizuku.UserServiceArgs(
+                ComponentName(PACKAGE_NAME, ShellUserService::class.java.name)
+            ).daemon(true).version(SERVICE_VERSION).tag(SERVICE_TAG)
+            Shizuku.bindUserService(args, shellServiceConnection)
+            true
+        } catch (e: Throwable) {
+            log("SHIZUKU_BIND_SHELL_SERVICE_FAILED " + e.toString())
+            false
+        }
+    }
+
     /** Unbind the shell UserService. The service process is NOT killed by unbind (Shizuku behaviour). */
     @JvmStatic
     fun unbindShellService(context: Context) {
@@ -320,9 +420,18 @@ object ShizukuShellExecutor {
      */
     @JvmStatic
     fun runCommand(argv: Array<String>, timeoutMs: Long = DEFAULT_TIMEOUT_MS): ShellResult {
-        val service = shellService
+        var service = shellService
         if (service == null || !shellServiceBound) {
-            return ShellResult(-1, "", "", false, "shell service not bound")
+            // Bind-on-demand: the server may have started after the last
+            // attempt (v300 root cause). One bounded attempt, then fail
+            // exactly as before when still unbound.
+            if (!tryBindNow()) {
+                return ShellResult(-1, "", "", false, "shell service not bound")
+            }
+            service = shellService
+            if (service == null || !shellServiceBound) {
+                return ShellResult(-1, "", "", false, "shell service not bound")
+            }
         }
         return try {
             val out = arrayOfNulls<String>(1)
