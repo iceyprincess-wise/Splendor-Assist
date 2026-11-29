@@ -3,6 +3,7 @@ package com.assistant
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import com.assistant.diagnostic.RuntimeLogger
 import java.io.File
 import java.nio.ByteBuffer
 
