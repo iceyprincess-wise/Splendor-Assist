@@ -331,12 +331,15 @@ object ShizukuShellExecutor {
      */
     private fun tryBindNow(): Boolean {
         if (shellServiceBound) return true
+        var attempted = false
         val now = System.currentTimeMillis()
         if (!bindInFlight.get() && now - lastBindAttemptMs < BIND_RETRY_COOLDOWN_MS) return false
         if (bindInFlight.compareAndSet(false, true)) {
             try {
                 lastBindAttemptMs = System.currentTimeMillis()
+                log("SHIZUKU_BIND_ATTEMPT alive=" + isBinderAlive() + " permitted=" + isPermissionGranted() + " bound=" + shellServiceBound)
                 if (!isBinderAlive() || !isPermissionGranted()) return false
+                attempted = true
                 bindShellServiceInternal()
             } catch (_: Throwable) {
                 return false
@@ -356,6 +359,7 @@ object ShizukuShellExecutor {
                 return false
             }
         }
+        if (attempted && !shellServiceBound) log("SHIZUKU_BIND_WAIT_TIMEOUT bound=false")
         return shellServiceBound
     }
 
@@ -391,6 +395,7 @@ object ShizukuShellExecutor {
                 ComponentName(PACKAGE_NAME, ShellUserService::class.java.name)
             ).daemon(true).version(SERVICE_VERSION).tag(SERVICE_TAG).processNameSuffix(PROCESS_NAME_SUFFIX)
             Shizuku.bindUserService(args, shellServiceConnection)
+            log("SHIZUKU_BIND_REQUEST_SENT")
             true
         } catch (e: Throwable) {
             log("SHIZUKU_BIND_SHELL_SERVICE_FAILED " + e.toString())
