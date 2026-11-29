@@ -97,6 +97,15 @@ object InstantInterceptContributor : GameplayContributor {
     override val engineName   = "InstantIntercept"
     override val capabilities = setOf(EngineCapability.DEFENSE)
 
+    // Fix 11 (#143): the per-call FloatArray(5) is a reused field buffer.
+    // Safe on both counts: contribute() runs only inside
+    // RuntimeDecisionLoop.onFrame(), which is @Synchronized with a single
+    // caller (OverlayService:853), so no two threads can share the buffer;
+    // and fill(0f) before the native call preserves the No68-I-D16
+    // stale-hole closure — the C code can early-return without writing
+    // (native_gameplay_compute.c), and a fresh zeroed buffer read [0] = 0.
+    private val nativeBuffer = FloatArray(5)
+
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         // No68-I-D15: see BuildUpPressContributor — `nativeLoaded` can be
         // false while the native library is loaded; isNativeReady is the
@@ -113,8 +122,9 @@ object InstantInterceptContributor : GameplayContributor {
         val ownership = try { Phase3WorldStateStore.current().ownership } catch(_:Throwable) { com.assistant.BallOwnershipResult(false) }
         val owner = ownership.owner
 
-        // No68-I-D16: per-call local buffer (see BuildUpPressContributor).
-        val nativeBuffer = FloatArray(5)
+        // Fix 11 (#143): reused field buffer, zeroed before the call (see
+        // the field comment — the zeroing is what keeps No68-I-D16 closed).
+        nativeBuffer.fill(0f)
         NativeBridge.nativeInstantInterceptCompute(
             frame.hasBall,
             frame.trusted,

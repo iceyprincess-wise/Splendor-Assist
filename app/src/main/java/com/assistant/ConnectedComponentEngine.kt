@@ -117,6 +117,26 @@ object ConnectedComponentEngine {
     private val threadLocalLookup = ThreadLocal.withInitial { HashMap<Int, Int>(2048) }
     private val threadLocalVisited = ThreadLocal.withInitial { HashSet<Int>(2048) }
 
+    // Fix 9 (#143): IntArray-indexed lookup replaces the HashMap above on the
+    // hot path. Keys are packed (x shl 16) | y, so a direct index needs a
+    // stride from the frame's own bounds (two cheap scalar passes over
+    // `data`, no allocation). The table is ThreadLocal + grow-only; it is
+    // reset by replaying a `touched` list (O(count), no full clear) and -1
+    // means "absent". The HashMap is kept as the fallback for an absurdly
+    // large frame (needed > MAX_LOOKUP_ENTRIES) so a garbage geometry can
+    // never OOM the table. Duplicate keys keep LAST-wins, exactly like
+    // HashMap put. (The visited HashSet and the ArrayDeque<Int> queue still
+    // box per pixel — same churn class, separate follow-up, not this fix.)
+    private const val MAX_LOOKUP_ENTRIES = 2_000_000 // 8 MB worst case
+
+    private class LookupTable {
+        var table = IntArray(184_320) { -1 } // 288x640 real geometry
+        var touched = IntArray(8192)
+        var touchedCount = 0
+    }
+
+    private val threadLocalLookupTable = ThreadLocal.withInitial { LookupTable() }
+
     fun extract(
         buffer: FrameScanner.PixelSampleBuffer
     ): List<Blob> {
@@ -125,16 +145,53 @@ object ConnectedComponentEngine {
         
         val data = buffer.data
 
-        // Phase 3 optimization: packed Int keys (x shl 16 or y)
-        // Map stores the INDEX in the PixelSampleBuffer to retrieve RGB values
-        val lookup = threadLocalLookup.get()!!
-        lookup.clear()
+        // Fix 9 (#143): bounds pass first (the stride comes from the frame's
+        // own data, so any geometry works), then fill the IntArray table —
+        // or the HashMap fallback when the frame is absurdly large.
+        // The table stores the INDEX in the PixelSampleBuffer to retrieve
+        // RGB values, keyed by y * stride + x.
+        var frameMaxX = 0
+        var frameMaxY = 0
         for (i in 0 until count) {
             val packed = data[i]
             val x = (packed shr 40 and 0xFFFF).toInt()
             val y = (packed shr 24 and 0xFFFF).toInt()
-            val key = (x shl 16) or y
-            lookup[key] = i
+            if (x > frameMaxX) frameMaxX = x
+            if (y > frameMaxY) frameMaxY = y
+        }
+        val stride = frameMaxX + 1
+        val needed = (frameMaxX + 1).toLong() * (frameMaxY + 1)
+        val useArray = needed <= MAX_LOOKUP_ENTRIES
+        val lookupTable = if (useArray) threadLocalLookupTable.get()!! else null
+        val lookupMap = if (useArray) null else threadLocalLookup.get()!!
+        if (useArray) {
+            val t = lookupTable!!
+            if (t.table.size < needed) {
+                t.table = IntArray(needed.toInt()) { -1 }
+                t.touchedCount = 0
+            } else {
+                for (k in 0 until t.touchedCount) t.table[t.touched[k]] = -1
+                t.touchedCount = 0
+            }
+            if (t.touched.size < count) t.touched = IntArray(count)
+            for (i in 0 until count) {
+                val packed = data[i]
+                val x = (packed shr 40 and 0xFFFF).toInt()
+                val y = (packed shr 24 and 0xFFFF).toInt()
+                val idx = y * stride + x
+                if (t.table[idx] == -1) t.touched[t.touchedCount++] = idx
+                t.table[idx] = i
+            }
+        } else {
+            val lookup = lookupMap!!
+            lookup.clear()
+            for (i in 0 until count) {
+                val packed = data[i]
+                val x = (packed shr 40 and 0xFFFF).toInt()
+                val y = (packed shr 24 and 0xFFFF).toInt()
+                val key = (x shl 16) or y
+                lookup[key] = i
+            }
         }
 
         val visited = threadLocalVisited.get()!!
@@ -168,7 +225,17 @@ object ConnectedComponentEngine {
             while (queue.isNotEmpty()) {
                 val current = queue.removeFirst()
                 
-                val idx = lookup[current] ?: continue
+                // Fix 9 (#143): array path indexes y * stride + x (-1 =
+                // absent); map path is the HashMap fallback. `ushr` recovers
+                // x for all 16-bit values (shr would sign-extend past 32767).
+                val idx = if (useArray) {
+                    val kx = current ushr 16
+                    val ky = current and 0xFFFF
+                    if (kx > frameMaxX || ky > frameMaxY) -1 else lookupTable!!.table[ky * stride + kx]
+                } else {
+                    lookupMap!![current] ?: -1
+                }
+                if (idx < 0) continue
                 val currentPacked = data[idx]
                 
                 val cx = (currentPacked shr 40 and 0xFFFF).toInt()
@@ -194,7 +261,13 @@ object ConnectedComponentEngine {
                     val nextKey = (nx shl 16) or ny
 
                     if (nx < 0 || ny < 0) continue
-                    val neighbor = lookup[nextKey] ?: continue
+                    // Fix 9 (#143): same two-path lookup as above.
+                    val neighbor = if (useArray) {
+                        if (nx > frameMaxX || ny > frameMaxY) -1 else lookupTable!!.table[ny * stride + nx]
+                    } else {
+                        lookupMap!![nextKey] ?: -1
+                    }
+                    if (neighbor < 0) continue
                     val rgb = data[neighbor]
                     if (ForegroundPixel.kind((rgb shr 16 and 255).toInt(), (rgb shr 8 and 255).toInt(), (rgb and 255).toInt()) != startKind) continue
                     if (visited.add(nextKey)) queue.add(nextKey)

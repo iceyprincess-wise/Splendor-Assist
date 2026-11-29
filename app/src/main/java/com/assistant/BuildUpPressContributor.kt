@@ -97,6 +97,17 @@ object BuildUpPressContributor : GameplayContributor {
     override val engineName   = "BuildUpPress"
     override val capabilities = setOf(EngineCapability.DEFENSE)
 
+    // Fix 11 (#143): the per-call FloatArray(4) is a reused field buffer.
+    // Safe on both counts: contribute() runs only inside
+    // RuntimeDecisionLoop.onFrame(), which is @Synchronized with a single
+    // caller (OverlayService:853), so no two threads can share the buffer;
+    // and fill(0f) before the native call preserves the No68-I-D16
+    // stale-hole closure — the C code can early-return without writing
+    // (native_gameplay_compute.c), and a fresh zeroed buffer read [0] = 0.
+    // (No68-I-D16 made it a per-call local for exactly that stale hole;
+    // the zeroing below keeps the closure without the allocation.)
+    private val nativeBuffer = FloatArray(4)
+
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         // No68-I-D15: `nativeLoaded` can be false while the native library is
         // loaded (TrainedDetectionEngine marks preprocess unavailable without
@@ -118,10 +129,9 @@ object BuildUpPressContributor : GameplayContributor {
         val ownership = try { Phase3WorldStateStore.current().ownership } catch(_:Throwable) { com.assistant.BallOwnershipResult(false) }
         val owner = ownership.owner
 
-        // No68-I-D16: the shared mutable nativeBuffer is now a per-call local
-        // (No67-D16/D17/D26/D34 precedent). A fresh zeroed buffer also closes
-        // the C early-return stale hole: an unwritten buffer reads [0] = 0.
-        val nativeBuffer = FloatArray(4)
+        // Fix 11 (#143): reused field buffer, zeroed before the call (see
+        // the field comment — the zeroing is what keeps No68-I-D16 closed).
+        nativeBuffer.fill(0f)
         NativeBridge.nativeBuildUpPressCompute(
             frame.hasBall,
             frame.trusted,

@@ -51,6 +51,24 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     
     const jint rc = (*env)->RegisterNatives(env, bridge, methods, sizeof(methods) / sizeof(methods[0]));
     (*env)->DeleteLocalRef(env, bridge);
-    
-    return rc == 0 ? JNI_VERSION_1_6 : JNI_ERR;
+
+    if (rc != 0) {
+        /* Fix 10 (#143) — fail-open: the three methods above also carry
+         * standard JNIEXPORT names (native_kicking_posture.c,
+         * native_agility_physics.c, native_shot_scan.c), so the VM resolves
+         * them by name lookup even without explicit registration, and the
+         * other 21 externals always resolve that way. Returning JNI_ERR
+         * here used to kill the whole library load — all 24 natives — for
+         * one bad signature (proven in the no58 round). Clear the pending
+         * NoSuchMethodError and load anyway; a bad method then fails lazily
+         * at its first call instead of taking the other 23 down. */
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+#ifdef SPLENDOR_BREADCRUMBS
+        splendor_native_breadcrumb("JNI_OnLoad_RegisterNatives_failed_fail_open");
+        splendor_native_breadcrumb_flush(env);
+#endif
+    }
+    return JNI_VERSION_1_6;
 }
