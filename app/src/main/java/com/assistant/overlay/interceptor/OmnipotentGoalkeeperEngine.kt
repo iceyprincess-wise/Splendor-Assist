@@ -993,6 +993,14 @@ object OmnipotentGoalkeeperEngine {
                     ballPred.accelerationX, ballPred.accelerationY
                 )
                 val goalBound = keeperGoalBoundResult.goalBound
+                // Curve fix (item 3a, 2026-11-29): the item-2
+                // in-flight test, recomputed from the prediction
+                // already in scope — the shot has been struck
+                // when the prediction is valid, moving
+                // down-frame, at >= 2 px/frame (the same speed
+                // floor MotionTracker uses for a real
+                // displacement).
+                val ballInFlightTowardGoal = ballPred.valid && ballPred.velocityY > 0f && ballPred.speed >= 2f
                 val promotedAction =
                     if (goalBound && (action == GoalkeeperAction.TRACK || action == GoalkeeperAction.CATCH_CENTER)) {
                         GoalkeeperActionRouter.route(decision.copy(priority = 100))
@@ -1010,6 +1018,28 @@ object OmnipotentGoalkeeperEngine {
                         // rushes (isOneVsOne) are excluded, as are
                         // CROSS-direction rushes.
                         GoalkeeperActionRouter.route(decision.copy(priority = 100))
+                    } else if (goalBound && action == GoalkeeperAction.RUSH_OUT &&
+                        decision.isOneVsOne && decision.direction == ShotDirection.CENTER &&
+                        decision.zone == ThreatZone.GOAL_AREA && ballInFlightTowardGoal) {
+                        // Curve fix (item 3a, 2026-11-29): the in-box
+                        // 1v1 CENTER shot. For 2-4 frames after the
+                        // strike the ball is still within 60 px of the
+                        // attacker (PreShotRushEngine possession rule),
+                        // so isOneVsOne is stale-true and the router's
+                        // SAVE-band arm keeps routing RUSH_OUT — while
+                        // the ball is already in flight toward goal
+                        // (the item-2 test, recomputed above). It is a
+                        // shot, not a 1v1 to rush. Re-route it at
+                        // priority 100 with the stale flag cleared on
+                        // the copy only: with the flag set, the
+                        // SAVE-band arm would return RUSH_OUT again on
+                        // the re-route (it sits above the matrix), so
+                        // the re-route would be a no-op. The decision
+                        // itself is untouched, so the log line and the
+                        // state machine still see the true 1v1 flag.
+                        // Genuine pre-shot 1v1s (ball not in flight)
+                        // still rush as before.
+                        GoalkeeperActionRouter.route(decision.copy(priority = 100, isOneVsOne = false))
                     } else {
                         action
                     }
