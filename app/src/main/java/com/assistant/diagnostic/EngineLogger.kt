@@ -239,7 +239,7 @@ object EngineLogger {
                 if (cur == null && lastActMs.putIfAbsent(name, -1L) != null) {
                     // already reported UNKNOWN once; skip.
                 } else {
-                    val creditVal = credit[name]?.get("effective")
+                    val creditVal = credit[name]?.get("effective")?.toString()
                     val ageMs = if (newLast > 0L) nowMs - newLast else null
                     sb.append(
                         EngineLogRow.format(ts(nowMs), name, state, ageMs, cur, creditVal)
