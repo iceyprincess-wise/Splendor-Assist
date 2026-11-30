@@ -40,6 +40,7 @@ import com.assistant.diagnostic.RuntimeLogger
 
 import com.assistant.execution.ExecutionSource
 import com.assistant.overlay.interceptor.PerSourceTouchPolicy
+import com.assistant.overlay.interceptor.DispatcherDesyncGuard
 import com.assistant.runtime.*
 
 
@@ -224,12 +225,21 @@ object GestureExecutionAuthority {
         lastOrigin = origin
         lastUpdatedMs = System.currentTimeMillis()
 
-        if (com.assistant.execution.UiExecutionGate.blocked()) {
+        val gateBlocked = com.assistant.execution.UiExecutionGate.blocked()
+        DispatcherDesyncGuard.noteGateState(gateBlocked, System.currentTimeMillis())
+        DispatcherDesyncGuard.noteTouchSample(UserTouchState.isTouching(), System.currentTimeMillis())
+        if (gateBlocked) {
             // SPLENDOR_P11_D01: was a silent discard — requested was counted
             // but neither accepted nor rejected, so execution counters
             // under-reported rejections.
             rejected.incrementAndGet()
             RuntimeLogger.log("GestureExecutionAuthority rejected: UiExecutionGate blocked", "SMART_ASSIST")
+            return false
+        }
+        if (!DispatcherDesyncGuard.mayDispatch(System.currentTimeMillis())) {
+            rejected.incrementAndGet()
+            lastRejectReason = DispatcherDesyncGuard.REJECT_REASON
+            RuntimeLogger.log("GestureExecutionAuthority rejected: desync guard", "SMART_ASSIST")
             return false
         }
         val actionId = actionIdParam ?: createCorrelationId()
@@ -253,6 +263,7 @@ object GestureExecutionAuthority {
                 callback?.onCompleted(gestureDescription)
             }
             override fun onCancelled(gestureDescription: GestureDescription?) {
+                DispatcherDesyncGuard.noteGestureCancelled(System.currentTimeMillis())
                 // TOUCHSOURCE-DISCRIMINATOR (Phase 0 #1): close the dispatch
                 // window on cancel too — a cancelled gesture is no longer
                 // live, and its events must not be attributed to us.
