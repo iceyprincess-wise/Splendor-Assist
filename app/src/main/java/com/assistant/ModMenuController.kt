@@ -483,10 +483,10 @@ class ModMenuController(private val context: Context) {
         // DispatcherDesyncGuard.reset(), Freeze ->
         // DiagnosticsAuthority.requestCollection("manual-freeze"),
         // Restart -> OverlayService.requestAutoHealSilent().
-        // UserGuidedRoomActivity.kt + its Manifest entry are left in
-        // place, DEPRECATED and unlaunched: a full-repo caller grep was
-        // BLOCKED (GitHub code-search API needs auth, 401), so deletion
-        // could not be proven safe. Nothing in this file references it.
+        // UserGuidedRoomActivity.kt + its Manifest entry are DELETED
+        // (Phase 2 push, 2026-11-30): James proved deletion safe with an
+        // authenticated repo-wide grep — only 3 files referenced it, all
+        // handled. Nothing in this file references it.
         val userGuidedPanel = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(PANEL_BG.toColorInt())

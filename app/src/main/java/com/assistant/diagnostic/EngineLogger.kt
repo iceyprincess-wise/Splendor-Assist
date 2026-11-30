@@ -1,5 +1,6 @@
 package com.assistant.diagnostic
 
+import com.assistant.EngineCreditStore
 import com.assistant.diagnostic.registry.AdapterHealthRegistry
 import com.assistant.diagnostic.registry.PerformanceTelemetryRegistry
 import com.assistant.runtime.GameplayEngineRegistry
