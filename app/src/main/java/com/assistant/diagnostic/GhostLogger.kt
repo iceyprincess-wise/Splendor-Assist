@@ -23,9 +23,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  *     (the app holds READ_LOGS, granted 2026-11-29, declared in the
  *     manifest: "The executor grants it; the log reader reads
  *     logcat"). This path does NOT depend on the shell being bound.
- *     Fallback when the direct stream is dead: periodic
- *     `logcat -d -t 200` polls through the Shizuku shell (uid 2000),
- *     the DiagnosticsAuthority pattern, only while bound.
+ *     Fallback when the direct stream is dead — and, since #154,
+ *     ALWAYS while the shell is bound: the direct logcat (app uid)
+ *     cannot see the system-buffer tags (v337: 6,241 SYS lines, zero
+ *     InputDispatcher), only the shell (uid 2000) can.
+ *     Periodic `logcat -d -t 5000` / `-T` polls through the Shizuku
+ *     shell (uid 2000), the DiagnosticsAuthority pattern.
  *  2. APP lines — tailed from Splendor_Field_Logs.txt (the same file
  *     TruthLogcatEngine tails). PROVEN NECESSARY: the app's
  *     BUS_DISPATCH / keeper / SHIZUKU_BIND lines never reach the
@@ -241,9 +244,19 @@ object GhostLogger {
         }, "GhostLogger-Logcat").apply { isDaemon = true; priority = Thread.MIN_PRIORITY })
 
         // Thread 2 — shell fallback: periodic `logcat -d` polls through
-        // the bound Shizuku shell. Only runs while the direct stream is
-        // dead. Same DiagnosticsAuthority pattern (runShellLine, capped,
-        // never throws). #152: the #151 "-t 200" window is TOO NARROW
+        // the bound Shizuku shell. #154: runs whenever the shell is
+        // bound, NOT only while the direct stream is dead. v337 proved
+        // the direct logcat (app uid, READ_LOGS) is BLIND to the
+        // system-buffer tags: 6,241 SYS lines in 5 min, ZERO
+        // InputDispatcher / system_server / WindowManager /
+        // ActivityManager — while the shell (uid 2000) caught the
+        // 02:56:17.467 dropping lines in the same session. The direct
+        // stream never died (one SRC note; auditd lines flowed through
+        // the storm window), so gating this thread on directDead left
+        // the storm invisible. Dedupe (timestamp+line) keeps the
+        // overlap with the direct stream harmless. Same
+        // DiagnosticsAuthority pattern (runShellLine, capped, never
+        // throws). #152: the #151 "-t 200" window is TOO NARROW
         // on this chatty ring — the v336 storm fell outside it between
         // polls (the ring churns >200 lines in ~2 s during a match).
         // Now the first dump is wide ("-t 5000") and every later poll
@@ -260,7 +273,7 @@ object GhostLogger {
             var lastSeenMs: Long? = null
             while (running.get()) {
                 try {
-                    if (directDead && ShizukuShellExecutor.isShellServiceBound()) {
+                    if (ShizukuShellExecutor.isShellServiceBound()) {
                         val cmd = if (lastSeenMs == null) {
                             "logcat -d -b all -t 5000 -v threadtime | grep -e InputDispatcher -e InputReader -e MIUIInput -e WindowManager -e ActivityManager -e AndroidRuntime -e system_server -e com.assistant.overlay"
                         } else {
