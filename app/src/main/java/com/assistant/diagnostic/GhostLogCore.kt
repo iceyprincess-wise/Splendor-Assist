@@ -37,9 +37,11 @@ object GhostLogCore {
 
     /** Merge window: lines are held this long so a late line from the
      * other stream still lands in timestamp order. Both streams are
-     * live, so 1 s is ample; the ghost analysis needs second-level
-     * correlation, not microsecond order. */
-    const val MERGE_WINDOW_MS = 1000L
+     * live, so 500 ms is ample (#152: was 1,000 ms — the wider window
+     * held the last ~1 s of app lines in the buffer on process death,
+     * which is how v336 lost 2 of 39 gate lines); the ghost analysis
+     * needs second-level correlation, not microsecond order. */
+    const val MERGE_WINDOW_MS = 500L
 
     /** Gate poll cadence. Block durations are 1,000–5,000 ms
      * (UiExecutionGate.block default 1,500 ms), so a 250 ms poll cannot
@@ -284,6 +286,18 @@ object GhostLogCore {
     class ToggleTransitionDetector {
         private var lastGk: Boolean? = null
         private var lastInt: Boolean? = null
+        private var baselineSuppressed = false
+
+        /** #152 defect 3: the v336 session has TWO baselines 6 s apart
+         * (the logger started twice — process restart / second
+         * main-process start). When the caller finds a baseline
+         * already in the live file from the last 120 s, it calls this
+         * and the first poll records the state silently instead of
+         * emitting a duplicate baseline line. */
+        @Synchronized
+        fun suppressBaseline() {
+            baselineSuppressed = true
+        }
 
         @Synchronized
         fun poll(gkEnabled: Boolean, intEnabled: Boolean, nowMs: Long): String? {
@@ -292,7 +306,8 @@ object GhostLogCore {
             if (prevGk == null || prevInt == null) {
                 lastGk = gkEnabled
                 lastInt = intEnabled
-                return "GHOST_KEEPER_INT GK=${onOff(gkEnabled)} INT=${onOff(intEnabled)} (baseline)"
+                return if (baselineSuppressed) null
+                else "GHOST_KEEPER_INT GK=${onOff(gkEnabled)} INT=${onOff(intEnabled)} (baseline)"
             }
             if (gkEnabled == prevGk && intEnabled == prevInt) return null
             val changed = ArrayList<String>()
@@ -406,6 +421,14 @@ object GhostLogCore {
         private val events = ArrayList<Triple<Long, String, String>>() // (ts, kind, channel)
         private var openSinceMs: Long? = null
         private var openCount: Int = 0
+        // #152: prune against the MAX timestamp seen, not the incoming
+        // line's timestamp. The v336 END summary spanned 01:47:29–
+        // 01:56:10 (count=87) because storm lines arrive out of order
+        // (ring-dump lines carry old timestamps); pruning against a
+        // line older than the ones already held pruned nothing and the
+        // window never closed. Max-seen pruning keeps the burst window
+        // honest even when lines arrive late.
+        private var maxSeenMs: Long = 0L
 
         /** A storm line is a "dropping inconsistent" or "Inconsistent
          * event" line. Returns a GHOST_STORM START line when a burst
@@ -420,7 +443,8 @@ object GhostLogCore {
             val channel = Regex("channel ([^~]+)~").find(line)?.groupValues?.get(1)?.trim()
                 ?: Regex("channel (\\S+)").find(line)?.groupValues?.get(1) ?: "unknown"
             events.add(Triple(timestampMs, kind, channel))
-            while (events.isNotEmpty() && events.first().first < timestampMs - 2000L) events.removeAt(0)
+            if (timestampMs > maxSeenMs) maxSeenMs = timestampMs
+            while (events.isNotEmpty() && events.first().first < maxSeenMs - 2000L) events.removeAt(0)
             if (openSinceMs == null && events.size >= 3) {
                 openSinceMs = events.first().first
                 openCount = events.size
@@ -460,6 +484,20 @@ object GhostLogCore {
         cal.timeInMillis = epochMs
         return String.format(
             "%02d:%02d:%02d.%03d",
+            cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE),
+            cal.get(Calendar.SECOND), cal.get(Calendar.MILLISECOND)
+        )
+    }
+
+    /** #152: logcat "-T" time ("MM-DD HH:MM:SS.mmm") for the shell
+     * fallback's since-last-seen fetch. Round-trips with
+     * [parseLogcatTimestamp] (same format, same current-year rule). */
+    fun formatLogcatTime(epochMs: Long): String {
+        val cal = Calendar.getInstance()
+        cal.timeInMillis = epochMs
+        return String.format(
+            "%02d-%02d %02d:%02d:%02d.%03d",
+            cal.get(Calendar.MONTH) + 1, cal.get(Calendar.DAY_OF_MONTH),
             cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE),
             cal.get(Calendar.SECOND), cal.get(Calendar.MILLISECOND)
         )

@@ -45,6 +45,29 @@ import java.util.concurrent.atomic.AtomicBoolean
  * unbound shell degrades the logger, never the engine.
  *
  * OBSERVES ONLY: this round changes nothing the app dispatches.
+ *
+ * Round #152 (2026-11-30) repairs the first live run (v336):
+ *  1. Direct logcat RETRIES every 10 s instead of dying once, reads
+ *     "-b all", and notes GHOST_SYS_SRC transitions — the v336 direct
+ *     stream was dead (no READ_LOGS grant; Ed tapped "Allow one-time
+ *     access" only after the session) and the one-time grant is never
+ *     assumed persistent.
+ *  2. Shell fallback fetches since-last-seen ("-T") after a wide
+ *     first dump ("-t 5000"), polls every 1 s, reads "-b all", and
+ *     feeds the storm detector — the #151 "-t 200" window missed the
+ *     01:53:07 storm on this chatty ring.
+ *  3. The app tailer reads stroke_log.txt too (BUS_DISPATCH lives
+ *     there: 1,243 in v336, 0 in the field log) — the #151 LINK
+ *     enrichment never fired.
+ *  4. A baseline already in the live file (last 120 s) suppresses
+ *     the duplicate TOGGLE baseline on re-start.
+ *  5. The first writer drain is held 5 s (ring dump lands in order);
+ *     drains every 250 ms with a 500 ms merge window (v336 lost 2
+ *     of 39 gate lines to the 1 s buffer on process death).
+ *  6. UiExecutionGate.blocked() DOES reflect block() calls (source:
+ *     blockedUntilNanos set by block(), read by blocked()) — the
+ *     v336 gate poller worked (18 GHOST_UI_GATE lines; the v336
+ *     report's "0" was a miscount, corrected here).
  */
 object GhostLogger {
     private val running = AtomicBoolean(false)
@@ -54,6 +77,7 @@ object GhostLogger {
     private val registry = GhostLogCore.DispatchRegistry()
     private val stormDetector = GhostLogCore.StormDetector()
     @Volatile private var directDead = false
+    @Volatile private var directWasDead: Boolean? = null
     @Volatile private var logcatProcess: Process? = null
     private var threads: List<Thread> = emptyList()
 
@@ -71,73 +95,178 @@ object GhostLogger {
         }
     }
 
+    /** Per-file tail state for thread 3 (one per tailed file). */
+    private class TailState(val name: String) {
+        var file: File? = null
+        var pointer: Long = 0L
+    }
+
+    /**
+     * Transition-only source-state note: offered to the merger as a
+     * SRC line when the direct stream changes state (dead <-> live),
+     * so the merged file records which source was live when. Silent
+     * while the state is unchanged — a dead stream does not spam one
+     * note per retry.
+     */
+    private fun noteSourceTransition(nowDead: Boolean, message: String) {
+        if (nowDead == directWasDead) return
+        directWasDead = nowDead
+        try {
+            merger.offer(System.currentTimeMillis(), "SRC", "GHOST_SYS_SRC $message")
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * #152 defect 3: true when the live ghost.log already holds a
+     * GHOST_KEEPER_INT baseline from the last 120 s (this start is a
+     * re-start, not a new session). Reads only the last 8 KB — the
+     * baseline is always near the end of a live session file.
+     */
+    private fun hasRecentBaseline(): Boolean {
+        return try {
+            val dir = resolveDir() ?: return false
+            val live = File(dir, GhostLogCore.LIVE_NAME)
+            if (!live.exists()) return false
+            val bytes = live.readBytes()
+            val tail = String(
+                bytes.copyOfRange(maxOf(0, bytes.size - 8192), bytes.size),
+                Charsets.UTF_8
+            )
+            val now = System.currentTimeMillis()
+            for (line in tail.lineSequence()) {
+                if (!line.contains("GHOST_KEEPER_INT")) continue
+                val m = Regex("""\[(\d\d):(\d\d):(\d\d)\.(\d\d\d)\]""").find(line) ?: continue
+                val (hh, mm, ss, ms) = m.destructured
+                val cal = java.util.Calendar.getInstance()
+                cal.set(java.util.Calendar.HOUR_OF_DAY, hh.toInt())
+                cal.set(java.util.Calendar.MINUTE, mm.toInt())
+                cal.set(java.util.Calendar.SECOND, ss.toInt())
+                cal.set(java.util.Calendar.MILLISECOND, ms.toInt())
+                if (now - cal.timeInMillis in 0..120_000L) return true
+            }
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     fun start() {
         if (running.getAndSet(true)) return
         directDead = false
+        // #152 defect 3: the v336 session has two TOGGLE baselines 6 s
+        // apart (the logger started twice). If the live file already
+        // holds a baseline from the last 120 s, this start is a
+        // re-start, not a new session — suppress the duplicate.
+        try {
+            if (hasRecentBaseline()) toggleDetector.suppressBaseline()
+        } catch (_: Throwable) {
+        }
         val ts = ArrayList<Thread>()
 
         // Thread 1 — direct system logcat stream (preferred path).
+        // #152: RETRIES instead of dying once. In v336 the direct
+        // stream was dead (no READ_LOGS grant — Ed tapped "Allow
+        // one-time access" only after the session) and the #151 code
+        // exited the thread permanently, leaving only the narrow
+        // 200-line shell fallback. Now a dead stream retries every
+        // 10 s, so a grant tapped mid-session is picked up without a
+        // restart — and a one-time grant is never assumed persistent.
+        // "-b all" reads every buffer explicitly (main + system +
+        // crash + radio + events): InputDispatcher lives in the
+        // system buffer, and the ROM default must not decide what the
+        // logger sees. Transition-only GHOST_SYS_SRC notes record
+        // which source was live, so the next session shows the grant
+        // state over time instead of leaving it to guesswork.
         ts.add(Thread({
-            var proc: Process? = null
-            try {
-                proc = Runtime.getRuntime().exec(arrayOf("logcat", "-v", "threadtime"))
-                logcatProcess = proc
-                // If the process dies at once (no READ_LOGS), the direct
-                // path is dead and the shell fallback takes over.
-                Thread.sleep(2000)
-                if (!running.get()) return@Thread
-                if (!proc.isAlive) {
-                    directDead = true
-                    return@Thread
-                }
-                val reader = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8))
-                var line: String?
-                while (running.get()) {
-                    line = try {
-                        reader.readLine()
-                    } catch (_: Throwable) {
-                        null
-                    } ?: break
-                    if (GhostLogCore.isGhostSystemLine(line)) {
-                        val tsMs = GhostLogCore.parseLogcatTimestamp(line)
-                            ?: System.currentTimeMillis()
-                        merger.offer(tsMs, "SYS", line)
-                        // Storm linkage: a burst of dropping /
-                        // inconsistent lines opens a GHOST_STORM summary
-                        // that names the dispatches behind it.
-                        stormDetector.onStormLine(line, tsMs)?.let { storm ->
-                            merger.offer(tsMs, "STORM", storm)
-                        }
-                    }
-                }
-            } catch (_: Throwable) {
-                directDead = true
-            } finally {
+            var attempt = 0
+            while (running.get()) {
+                attempt++
+                var proc: Process? = null
                 try {
-                    proc?.destroy()
+                    proc = Runtime.getRuntime().exec(arrayOf("logcat", "-b", "all", "-v", "threadtime"))
+                    logcatProcess = proc
+                    // If the process dies at once (no READ_LOGS), the
+                    // direct path is dead and the shell fallback runs
+                    // until the next retry.
+                    Thread.sleep(2000)
+                    if (!running.get()) return@Thread
+                    if (!proc.isAlive) {
+                        directDead = true
+                        noteSourceTransition(true, "direct died at once (attempt=$attempt, no READ_LOGS grant?) — shell fallback active, retry in 10s")
+                    } else {
+                        directDead = false
+                        noteSourceTransition(false, "direct live (attempt=$attempt, buffers=all)")
+                        val reader = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8))
+                        var line: String?
+                        while (running.get()) {
+                            line = try {
+                                reader.readLine()
+                            } catch (_: Throwable) {
+                                null
+                            } ?: break
+                            if (GhostLogCore.isGhostSystemLine(line)) {
+                                val tsMs = GhostLogCore.parseLogcatTimestamp(line)
+                                    ?: System.currentTimeMillis()
+                                merger.offer(tsMs, "SYS", line)
+                                // Storm linkage: a burst of dropping /
+                                // inconsistent lines opens a GHOST_STORM summary
+                                // that names the dispatches behind it.
+                                stormDetector.onStormLine(line, tsMs)?.let { storm ->
+                                    merger.offer(tsMs, "STORM", storm)
+                                }
+                            }
+                        }
+                        directDead = true
+                        noteSourceTransition(true, "direct stream ended (attempt=$attempt) — shell fallback active, retry in 10s")
+                    }
                 } catch (_: Throwable) {
+                    directDead = true
+                } finally {
+                    try {
+                        proc?.destroy()
+                    } catch (_: Throwable) {
+                    }
+                    if (logcatProcess === proc) logcatProcess = null
+                    // A dead direct stream hands over to the shell fallback;
+                    // the fallback thread below notices directDead.
+                    directDead = true
                 }
-                if (logcatProcess === proc) logcatProcess = null
-                // A dead direct stream hands over to the shell fallback;
-                // the fallback thread below notices directDead.
-                directDead = true
+                try {
+                    Thread.sleep(10000)
+                } catch (_: Throwable) {
+                    break
+                }
             }
         }, "GhostLogger-Logcat").apply { isDaemon = true; priority = Thread.MIN_PRIORITY })
 
         // Thread 2 — shell fallback: periodic `logcat -d` polls through
         // the bound Shizuku shell. Only runs while the direct stream is
         // dead. Same DiagnosticsAuthority pattern (runShellLine, capped,
-        // never throws). Dedupe by (timestamp + line): each -d dump
-        // overlaps the previous one.
+        // never throws). #152: the #151 "-t 200" window is TOO NARROW
+        // on this chatty ring — the v336 storm fell outside it between
+        // polls (the ring churns >200 lines in ~2 s during a match).
+        // Now the first dump is wide ("-t 5000") and every later poll
+        // fetches everything SINCE the last seen timestamp ("-T"), so
+        // a storm cannot fall outside the window between polls as long
+        // as the ring still holds it. Polls every 1 s (was 2 s).
+        // "-b all" reads every buffer explicitly. Dedupe by
+        // (timestamp + line): each -d dump overlaps the previous one.
+        // Storm lines from the fallback ALSO feed the storm detector
+        // (#151 fed it only from the direct stream — in v336 the
+        // fallback was the only source, so no GHOST_STORM ever fired).
         ts.add(Thread({
             val seen = LinkedHashSet<String>()
+            var lastSeenMs: Long? = null
             while (running.get()) {
                 try {
                     if (directDead && ShizukuShellExecutor.isShellServiceBound()) {
-                        val r = ShizukuShellExecutor.runShellLine(
-                            "logcat -d -t 200 -v threadtime | grep -e InputDispatcher -e InputReader -e MIUIInput -e WindowManager -e ActivityManager -e AndroidRuntime -e system_server -e com.assistant.overlay",
-                            10_000L
-                        )
+                        val cmd = if (lastSeenMs == null) {
+                            "logcat -d -b all -t 5000 -v threadtime | grep -e InputDispatcher -e InputReader -e MIUIInput -e WindowManager -e ActivityManager -e AndroidRuntime -e system_server -e com.assistant.overlay"
+                        } else {
+                            "logcat -d -b all -T \"${GhostLogCore.formatLogcatTime(lastSeenMs!!)}\" -v threadtime | grep -e InputDispatcher -e InputReader -e MIUIInput -e WindowManager -e ActivityManager -e AndroidRuntime -e system_server -e com.assistant.overlay"
+                        }
+                        val r = ShizukuShellExecutor.runShellLine(cmd, 10_000L)
                         if (r.ok) {
                             for (line in r.stdout.lineSequence()) {
                                 val l = line.trim()
@@ -145,76 +274,95 @@ object GhostLogger {
                                 if (!GhostLogCore.isGhostSystemLine(l)) continue
                                 val tsMs = GhostLogCore.parseLogcatTimestamp(l)
                                     ?: System.currentTimeMillis()
+                                if (lastSeenMs == null || tsMs > lastSeenMs!!) lastSeenMs = tsMs
                                 val key = "$tsMs|$l"
                                 if (seen.add(key)) {
                                     merger.offer(tsMs, "SYS", l)
+                                    stormDetector.onStormLine(l, tsMs)?.let { storm ->
+                                        merger.offer(tsMs, "STORM", storm)
+                                    }
                                 }
                             }
-                            if (seen.size > 2000) seen.clear()
+                            if (seen.size > 5000) seen.clear()
                         }
                     }
                 } catch (_: Throwable) {
                 }
                 try {
-                    Thread.sleep(2000)
+                    Thread.sleep(1000)
                 } catch (_: Throwable) {
                     break
                 }
             }
         }, "GhostLogger-ShellFallback").apply { isDaemon = true; priority = Thread.MIN_PRIORITY })
 
-        // Thread 3 — app-line tailer: Splendor_Field_Logs.txt, the same
-        // file TruthLogcatEngine tails, same RandomAccessFile poll
-        // pattern (500 ms, re-resolve on rotation, fail-open).
+        // Thread 3 — app-line tailer. #152 defect 2: the #151 tailer
+        // read only Splendor_Field_Logs.txt, which has ZERO BUS_DISPATCH
+        // lines (they live in stroke_log.txt: 1,243 in v336) — so the
+        // LINK enrichment never fired. Now it tails BOTH files with the
+        // same RandomAccessFile poll pattern (500 ms, re-resolve on
+        // rotation, fail-open). Both files feed the merger and the
+        // registry, so a BUS_DISPATCH from either file carries its
+        // backend + nearest decision.
         ts.add(Thread({
-            var sourceFile: File? = null
-            var filePointer = 0L
+            val states = listOf(TailState("Splendor_Field_Logs.txt"), TailState("stroke_log.txt"))
             while (running.get()) {
-                try {
-                    if (sourceFile == null || !sourceFile.exists()) {
-                        sourceFile = SplendorStorageRoot.file("Splendor_Field_Logs.txt")
-                        if (!sourceFile.exists()) sourceFile.createNewFile()
-                        filePointer = sourceFile.length()
-                    }
-                    val raf = RandomAccessFile(sourceFile, "r")
-                    try {
-                        val fileLength = raf.length()
-                        if (fileLength < filePointer) filePointer = 0L
-                        raf.seek(filePointer)
-                        var line = raf.readLine()?.let {
-                            String(it.toByteArray(Charsets.ISO_8859_1), Charsets.UTF_8)
-                        }
-                        while (true) {
-                            // Elvis + break: the null check and the
-                            // non-null local are one step, so no smart
-                            // cast on the reassigned var is needed.
-                            val current: String = line ?: break
-                            if (GhostLogCore.isGhostAppLine(current)) {
-                                val tsMs = GhostLogCore.parseLogcatTimestamp(current)
-                                    ?: System.currentTimeMillis()
-                                merger.offer(tsMs, "APP", current)
-                                feedRegistry(current, tsMs)
-                            }
-                            line = raf.readLine()?.let {
-                                String(it.toByteArray(Charsets.ISO_8859_1), Charsets.UTF_8)
-                            }
-                        }
-                        filePointer = raf.filePointer
-                    } finally {
-                        try {
-                            raf.close()
-                        } catch (_: Throwable) {
-                        }
-                    }
-                    Thread.sleep(500)
-                } catch (t: Throwable) {
-                    if (!running.get()) break
-                    sourceFile = null
-                    try {
-                        Thread.sleep(500)
-                    } catch (_: Throwable) {
+                var stopped = false
+                for (st in states) {
+                    if (!running.get()) {
+                        stopped = true
                         break
                     }
+                    try {
+                        if (st.file == null || !st.file!!.exists()) {
+                            st.file = SplendorStorageRoot.file(st.name)
+                            if (!st.file!!.exists()) st.file!!.createNewFile()
+                            st.pointer = st.file!!.length()
+                        }
+                        val src: File = st.file ?: continue
+                        val raf = RandomAccessFile(src, "r")
+                        try {
+                            val fileLength = raf.length()
+                            if (fileLength < st.pointer) st.pointer = 0L
+                            raf.seek(st.pointer)
+                            var line = raf.readLine()?.let {
+                                String(it.toByteArray(Charsets.ISO_8859_1), Charsets.UTF_8)
+                            }
+                            while (true) {
+                                // Elvis + break: the null check and the
+                                // non-null local are one step, so no smart
+                                // cast on the reassigned var is needed.
+                                val current: String = line ?: break
+                                if (GhostLogCore.isGhostAppLine(current)) {
+                                    val tsMs = GhostLogCore.parseLogcatTimestamp(current)
+                                        ?: System.currentTimeMillis()
+                                    merger.offer(tsMs, "APP", current)
+                                    feedRegistry(current, tsMs)
+                                }
+                                line = raf.readLine()?.let {
+                                    String(it.toByteArray(Charsets.ISO_8859_1), Charsets.UTF_8)
+                                }
+                            }
+                            st.pointer = raf.filePointer
+                        } finally {
+                            try {
+                                raf.close()
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        if (!running.get()) {
+                            stopped = true
+                            break
+                        }
+                        st.file = null
+                    }
+                }
+                if (stopped) break
+                try {
+                    Thread.sleep(500)
+                } catch (_: Throwable) {
+                    break
                 }
             }
         }, "GhostLogger-AppTail").apply { isDaemon = true; priority = Thread.MIN_PRIORITY })
@@ -255,8 +403,26 @@ object GhostLogger {
         // resolved on every drain (TruthLogcatEngine lesson: a grant
         // that lands late heals the writer instead of a cached null
         // failing forever).
+        // #152 defect 4: the FIRST drain is held 5 s so the direct
+        // stream's ring-buffer dump (old timestamps, e.g. 01:09:58)
+        // lands in the merge queue BEFORE anything drains — otherwise
+        // the 01:46:54 baseline drains first and the older SYS lines
+        // follow it, out of order. #152 defect 5: drains every
+        // 250 ms (was 500 ms) with the 500 ms merge window, so a
+        // process death loses at most ~0.5 s of buffered lines
+        // (v336 lost 2 of 39 gate lines to the 1 s buffer).
         ts.add(Thread({
+            var first = true
             while (running.get()) {
+                if (first) {
+                    first = false
+                    try {
+                        Thread.sleep(5000)
+                    } catch (_: Throwable) {
+                        break
+                    }
+                    continue
+                }
                 try {
                     val dir = resolveDir()
                     if (dir != null) {
@@ -274,7 +440,7 @@ object GhostLogger {
                 } catch (_: Throwable) {
                 }
                 try {
-                    Thread.sleep(500)
+                    Thread.sleep(250)
                 } catch (_: Throwable) {
                     break
                 }
