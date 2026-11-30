@@ -557,6 +557,9 @@ object ControlMappingTrainer {
 
     @Volatile var currentConfigTab: ConfigTab = ConfigTab.UNKNOWN; private set
     @Volatile private var lastTabProbeMs = 0L
+    @Volatile private var lastObserveMs = 0L
+    @Volatile private var lastAttackLum = -1
+    @Volatile private var lastDefendLum = -1
     private var lastTabLogged = ConfigTab.UNKNOWN
     // #155: rolling window of the last per-frame tab readings (see
     // detectConfigTab). Only the stable majority reaches
@@ -585,6 +588,13 @@ object ControlMappingTrainer {
 
     /** The Train button's entry point: arm a manual session for the tab on screen, or refuse visibly. */
     fun requestManualTrain(): ManualTrainRequest {
+        // #159: every refusal is decision-logged (was: only OK logged).
+        val decision = requestManualTrainInner()
+        logTrainDecision(source = "button", result = decision, overrideTab = null)
+        return decision
+    }
+
+    private fun requestManualTrainInner(): ManualTrainRequest {
         if (uiMode != UiMode.SETTINGS) return ManualTrainRequest.NOT_ON_CONFIG_PAGE
         val tab = currentConfigTab
         if (tab == ConfigTab.UNKNOWN) return ManualTrainRequest.TAB_UNKNOWN
@@ -593,13 +603,54 @@ object ControlMappingTrainer {
         manualTrainTab = tab
         manualTrainStartedMs = System.currentTimeMillis()
         for (s in SLOTS) manualTrainHits[s.id] = 0
+        return ManualTrainRequest.OK
+    }
+
+    // #159 (manual override): "I'm on Attacking / Defending" buttons.
+    // The user asserts the page, so the uiMode gate and the tab vote are
+    // bypassed — but NOTHING else is: the session still needs green-disc
+    // hits on live frames, still times out after MANUAL_TRAIN_TIMEOUT_MS,
+    // and still blocks dispatch via the G5 injection lock while armed.
+    @Volatile private var manualTrainOverride = false
+    fun isManualTrainArmed(): Boolean = manualTrainTab != ConfigTab.UNKNOWN
+
+    fun requestManualTrainOverride(tab: ConfigTab): ManualTrainRequest {
+        if (tab == ConfigTab.UNKNOWN) return ManualTrainRequest.TAB_UNKNOWN
+        if (trainedSlots() >= 4) {
+            logTrainDecision(source = "override", result = ManualTrainRequest.ALREADY_TRAINED, overrideTab = tab)
+            return ManualTrainRequest.ALREADY_TRAINED
+        }
+        manualTrainTab = tab
+        manualTrainOverride = true
+        manualTrainStartedMs = System.currentTimeMillis()
+        for (s in SLOTS) manualTrainHits[s.id] = 0
+        logTrainDecision(source = "override", result = ManualTrainRequest.OK, overrideTab = tab)
+        return ManualTrainRequest.OK
+    }
+
+    // #159: one decision line per Train tap (button AND override), on
+    // EVERY outcome including refusals. Fields are all read from existing
+    // state — no new infrastructure. Foreground package: no
+    // package-string getter was verified, so the log carries
+    // VisionTrust.isGameForeground() (boolean) plus uiMode; the package
+    // name itself is a next-piece item, not invented here. Self-mask
+    // rects are already logged per frame under the SELFMASK tag and
+    // correlate via this line's wall timestamp. No downscaled
+    // failure-capture path was verified, so none is added — next piece.
+    private fun logTrainDecision(source: String, result: ManualTrainRequest, overrideTab: ConfigTab?) {
+        val now = System.currentTimeMillis()
+        val gameFg = try { com.assistant.VisionTrust.isGameForeground() } catch (_: Throwable) { false }
         try {
             com.assistant.diagnostic.RuntimeLogger.log(
-                "TRAINING-MANUAL requested tab=$tab trainedSlots=${trainedSlots()}",
+                "TRAINING-DECISION source=$source result=$result overrideTab=${overrideTab?.name ?: "-"} " +
+                "uiMode=$uiMode tab=$currentConfigTab frameAgeMs=${now - lastObserveMs} " +
+                "observed=${observed.get()} settingsFrames=${settingsFrames.get()} matchFrames=${matchFrames.get()} " +
+                "tabProbeAgeMs=${if (lastTabProbeMs == 0L) -1 else now - lastTabProbeMs} " +
+                "votes=${tabVotes.toList()} attackLum=$lastAttackLum defendLum=$lastDefendLum " +
+                "gameForeground=$gameFg trainedSlots=${trainedSlots()}",
                 "TRAINER"
             )
         } catch (_: Throwable) { }
-        return ManualTrainRequest.OK
     }
 
     /** Take-once manual-training completion (tab + count + missing). Consumed by OverlayService. */
@@ -612,6 +663,7 @@ object ControlMappingTrainer {
     private fun finishManualTrain(cancelled: Boolean) {
         val tab = manualTrainTab
         manualTrainTab = ConfigTab.UNKNOWN
+        manualTrainOverride = false
         val missing = SLOTS.filter { slotHits[it.id] < 3 }.map { it.id }
         val trained = 4 - missing.size
         if (!cancelled) trainingSignalled = true
@@ -721,6 +773,8 @@ object ControlMappingTrainer {
         } else {
             val aLum = (attack[0] + attack[1] + attack[2]) / 3
             val dLum = (defend[0] + defend[1] + defend[2]) / 3
+            lastAttackLum = aLum
+            lastDefendLum = dLum
             val aGray = kotlin.math.abs(attack[0] - attack[1]) <= 20 && kotlin.math.abs(attack[1] - attack[2]) <= 20
             val dGray = kotlin.math.abs(defend[0] - defend[1]) <= 20 && kotlin.math.abs(defend[1] - defend[2]) <= 20
             when {
@@ -832,9 +886,31 @@ object ControlMappingTrainer {
         } catch (_: Throwable) { }
     }
 
+    // #159 (root cause, fx0x 2026-11-30): the old SETTINGS signature
+    // (tabGray && backBlue) can never fire on the button-config page —
+    // the reference stills read (29,30,35) at (TAB_NX,TAB_NY) and (0,0,0)
+    // at (BACK_NX,BACK_NY), so uiMode fell through to IN_MATCH on the
+    // config page. The tab pills ARE the config-page marker: both pills
+    // grayish and inside [TAB_PILL_LUM_MIN, TAB_PILL_LUM_MAX] (same test
+    // detectConfigTab already uses) plus >=2 green slot discs. The old
+    // signature is kept as an OR so the generic Play Settings list page
+    // still counts as SETTINGS; the pill test only ADDS the config page.
+    // UNVERIFIED: an in-match frame must still classify NOT SETTINGS —
+    // no in-match reference frame was available (acceptance check).
+    private fun pillPairPresent(b: ByteBuffer, w: Int, h: Int, stride: Int, pixelStride: Int): Boolean {
+        val attack = probePatchRgb(b, w, h, stride, TAB_ATTACK_NX, TAB_ATTACK_NY, pixelStride) ?: return false
+        val defend = probePatchRgb(b, w, h, stride, TAB_DEFEND_NX, TAB_DEFEND_NY, pixelStride) ?: return false
+        val aLum = (attack[0] + attack[1] + attack[2]) / 3
+        val dLum = (defend[0] + defend[1] + defend[2]) / 3
+        val aGray = kotlin.math.abs(attack[0] - attack[1]) <= 20 && kotlin.math.abs(attack[1] - attack[2]) <= 20
+        val dGray = kotlin.math.abs(defend[0] - defend[1]) <= 20 && kotlin.math.abs(defend[1] - defend[2]) <= 20
+        return aGray && dGray && aLum in TAB_PILL_LUM_MIN..TAB_PILL_LUM_MAX && dLum in TAB_PILL_LUM_MIN..TAB_PILL_LUM_MAX
+    }
+
     fun observe(buffer: ByteBuffer, w: Int, h: Int, rowStride: Int, pixelStride: Int = 4) {
         if (w <= 0 || h <= 0) return
         observed.incrementAndGet()
+        lastObserveMs = System.currentTimeMillis()
         val tabGray = probe(buffer, w, h, rowStride, TAB_NX, TAB_NY, pixelStride) && isGray()
         val backBlue = probe(buffer, w, h, rowStride, BACK_NX, BACK_NY, pixelStride) && isBlue()
         var green = 0
@@ -845,8 +921,13 @@ object ControlMappingTrainer {
             if (probe(buffer, w, h, rowStride, cx, cy, pixelStride) && isGreen()) green++
         }
         val joyGray = probe(buffer, w, h, rowStride, JOY_NX, JOY_NY, pixelStride) && (isGray() || isGreen())
+        // #159: pill-pair entry (see pillPairPresent). SETTINGS is checked
+        // BEFORE IN_MATCH so the config page can no longer fall through
+        // to the in-match branch (which also ran the maxDrag probe and
+        // kept dispatching in fx0x while the config page was up).
+        val pillsPresent = pillPairPresent(buffer, w, h, rowStride, pixelStride)
         val next = when {
-            tabGray && backBlue -> UiMode.SETTINGS
+            tabGray && backBlue || pillsPresent && green >= 2 -> UiMode.SETTINGS
             green >= 2 && joyGray -> UiMode.IN_MATCH
             else -> UiMode.UNKNOWN
         }
@@ -856,9 +937,11 @@ object ControlMappingTrainer {
         // does NOT — the page is still up, only a non-config frame).
         if (next != UiMode.SETTINGS) configPageActive = false
         // #153: leaving the settings page cancels an armed manual
-        // session (visible cancel, not a silent drop).
-        if (next != UiMode.SETTINGS && manualTrainTab != ConfigTab.UNKNOWN) finishManualTrain(cancelled = true)
-        if (next == UiMode.SETTINGS) {
+        // session (visible cancel, not a silent drop). #159: an override
+        // session is NOT cancelled by one misclassified frame — the user
+        // asserted the page; it ends by timeout, completion, or reset.
+        if (next != UiMode.SETTINGS && !manualTrainOverride && manualTrainTab != ConfigTab.UNKNOWN) finishManualTrain(cancelled = true)
+        if (next == UiMode.SETTINGS || manualTrainOverride) {
             settingsFrames.incrementAndGet()
             // #153: re-detect the tab pill highlight on every settings frame.
             detectConfigTab(buffer, w, h, rowStride, pixelStride)
@@ -1096,6 +1179,7 @@ object ControlMappingTrainer {
         // #153: a reset clears the manual session and the last tab
         // reading (a stale tab must not arm a training after reset).
         manualTrainTab = ConfigTab.UNKNOWN
+        manualTrainOverride = false
         manualTrainDone = null
         currentConfigTab = ConfigTab.UNKNOWN
         // #155: a reset clears the vote window too, so a stale

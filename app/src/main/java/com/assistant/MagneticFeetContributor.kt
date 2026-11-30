@@ -682,9 +682,11 @@ object MagneticFeetContributor : GameplayContributor {
             return null
         }
         // (iv) STICK WINDOW — same conditions the RDL gates check.
-        // Phase 1 piece 3: backend-aware authorization — the shell
-        // backend's own authorization satisfies the touch requirement
-        // when the live signal is starved. The chase MOVE is
+        // Phase 1 piece 3, as amended by G3 (v341): backend-aware
+        // authorization — live authorisation only (exempt source,
+        // touch-authorizing, or the 200..2000 ms post-lift window).
+        // The old shell leg is DELETED; shell availability authorises
+        // nothing. The chase MOVE is
         // SMART_ASSIST-sourced at the RDL output stage.
         if (!PerSourceTouchPolicy.isAuthorizationSatisfied(ExecutionSource.SMART_ASSIST)) {
             prevChaseActive = false

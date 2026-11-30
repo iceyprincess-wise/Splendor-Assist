@@ -94,6 +94,13 @@ class OverlayService : Service(), ComponentCallbacks2 {
         fun projectionFailed(): Boolean =
             instance?.isProjectionFailed ?: false
 
+        // G5: Mod Menu open state for the GestureExecutionAuthority
+        // injection lock. Null instance reads false — the menu is created
+        // by this service, so null means "no menu", not "unknown".
+        @JvmStatic
+        fun isModMenuOpen(): Boolean =
+            instance?.modMenuController?.isMenuShown() ?: false
+
         @JvmStatic
         fun captureState(): CaptureState =
             instance?.readCaptureState() ?: CaptureState.IDLE
@@ -769,6 +776,13 @@ class OverlayService : Service(), ComponentCallbacks2 {
                     try { com.assistant.diagnostic.registry.PerformanceTelemetryRegistry.publishCaptureHeartbeat() } catch (_: Throwable) {}
                     try { com.assistant.SplendorCaptureRecovery.markFrame() } catch (_: Throwable) {}
                     com.assistant.FrameAssembler.current()?.let { com.assistant.ActionOutcomeVerifier.verify(it) }
+                    // #159 (narrow dedup fix): the Trainer must see duplicate
+                    // frames too — a static config page dedups every frame,
+                    // so observe() below starved and uiMode/tab froze. Only
+                    // the dedup path calls it here; changed frames still go
+                    // through the single observe() call below, so the
+                    // in-match branch is never double-run on one frame.
+                    com.assistant.ControlMappingTrainer.observe(visionBuffer, width, height, rowStride, pixelStride)
                     return@launch
                 }
                 stage("dedup", t0); t0 = System.nanoTime()

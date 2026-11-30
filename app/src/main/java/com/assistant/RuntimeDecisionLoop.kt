@@ -296,12 +296,13 @@ object RuntimeDecisionLoop {
         // the touch flag sticks true without a fresh START, so a hold
         // extends briefly after release instead of cutting dead. Checked
         // BEFORE recordDispatch so a held request leaves no pending entry.
-        // Phase 1 piece 3: the touch check is now
+        // Phase 1 piece 3, as amended by G3 (v341): the touch check is
         // PerSourceTouchPolicy.isAuthorizationSatisfied(terminalRequest.source)
-        // — the shell backend's own authorization (executor READY +
-        // service bound) satisfies the touch requirement when the live
-        // signal is starved. NOT the bypass: the bypass switch still
-        // plays no role here.
+        // — live authorisation only (exempt source, touch-authorizing,
+        // or the 200..2000 ms post-lift window from the real finger
+        // signal). The old shell leg (a bound shell satisfies the touch
+        // requirement) is DELETED; shell availability authorises nothing.
+        // NOT the bypass: the bypass switch still plays no role here.
         if (HybridExecutionTerminal.isMovementHold(terminalRequest) && !PerSourceTouchPolicy.isAuthorizationSatisfied(terminalRequest.source)) {
             moveHeldNoTouch.incrementAndGet()
             lastAction = "idle-no-touch-move"
@@ -568,9 +569,11 @@ object RuntimeDecisionLoop {
     // DIRECT_DISPATCH line is its record — a MOVE to the aim direction
     // immediately before each SHOT dispatch is the falsifier.
     private fun routeShotAimSteer(best: EngineContribution, shotRequest: ExecutionRequest, frame: RuntimeFrame) {
-        // Phase 1 piece 3: backend-aware authorization — the shell
-        // backend's own authorization satisfies the touch requirement
-        // when the live signal is starved. The pre-steer MOVE is
+        // Phase 1 piece 3, as amended by G3 (v341): backend-aware
+        // authorization — live authorisation only (exempt source,
+        // touch-authorizing, or the 200..2000 ms post-lift window).
+        // The old shell leg is DELETED; shell availability authorises
+        // nothing. The pre-steer MOVE is
         // SMART_ASSIST-sourced (see the ExecutionRequest below).
         if (!PerSourceTouchPolicy.isAuthorizationSatisfied(ExecutionSource.SMART_ASSIST)) return
         if (frame.userIntentMask and UserIntentVision.slotBit(0) != 0) return

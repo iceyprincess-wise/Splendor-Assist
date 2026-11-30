@@ -108,6 +108,7 @@ object ShizukuShellExecutor {
         binderAlive = false
         shellServiceBound = false
         shellService = null
+        PhysicalTouchGeteventPoller.stop()
         log("SHIZUKU_BINDER_DEAD")
     }
 
@@ -125,6 +126,8 @@ object ShizukuShellExecutor {
                 shellService = if (service != null) IShellService.Stub.asInterface(service) else null
                 shellServiceBound = shellService != null
                 log("SHIZUKU_SHELL_SERVICE_CONNECTED bound=$shellServiceBound")
+                // G1: shell bound is what makes the getevent reader possible.
+                if (shellServiceBound) PhysicalTouchGeteventPoller.ensureRunning()
             } catch (e: Throwable) {
                 shellService = null
                 shellServiceBound = false
@@ -135,6 +138,7 @@ object ShizukuShellExecutor {
         override fun onServiceDisconnected(name: ComponentName?) {
             shellService = null
             shellServiceBound = false
+            PhysicalTouchGeteventPoller.stop()
             log("SHIZUKU_SHELL_SERVICE_DISCONNECTED")
         }
     }
@@ -233,8 +237,12 @@ object ShizukuShellExecutor {
         val alive = isBinderAlive()
         binderAlive = alive
         if (!alive) {
+            // G1: this was a SILENT clear (fx0x) — log it, so the next
+            // session can tell a real binder death from a flapping ping.
+            if (shellServiceBound) log("SHIZUKU_BOUND_CLEARED reason=binder-dead-in-ensureReady")
             shellServiceBound = false
             shellService = null
+            PhysicalTouchGeteventPoller.stop()
         } else if (!shellServiceBound) {
             // The server is up but the service was never bound (v300 root
             // cause, 2026-11-29) — bind now instead of reporting READY
@@ -342,7 +350,7 @@ object ShizukuShellExecutor {
         if (bindInFlight.compareAndSet(false, true)) {
             try {
                 lastBindAttemptMs = System.currentTimeMillis()
-                log("SHIZUKU_BIND_ATTEMPT alive=" + isBinderAlive() + " permitted=" + isPermissionGranted() + " bound=" + shellServiceBound)
+                log("SHIZUKU_BIND_ATTEMPT pid=" + android.os.Process.myPid() + " alive=" + isBinderAlive() + " permitted=" + isPermissionGranted() + " bound=" + shellServiceBound)
                 if (!isBinderAlive() || !isPermissionGranted()) return false
                 attempted = true
                 bindShellServiceInternal()
@@ -456,6 +464,7 @@ object ShizukuShellExecutor {
                 error = if (exit == -1) (err[0] ?: "service failure") else null
             )
         } catch (e: Throwable) {
+            if (shellServiceBound) log("SHIZUKU_BOUND_CLEARED reason=runCommand-throw " + e.toString())
             shellServiceBound = false
             shellService = null
             ShellResult(-1, "", "", false, e.toString())

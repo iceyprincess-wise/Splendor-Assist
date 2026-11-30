@@ -747,6 +747,7 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
                 // authorization is the correct direction.
                 if (!TouchSourceDiscriminator.isAppGestureActive(System.currentTimeMillis())) {
                     UserTouchState.setTouching(true)
+                    PhysicalTouchState.onAccessibilityTouch(true)
                     RuntimeDecisionLoop.invalidateGestureEnvelopeOnManualTouch()
                 }
                 RuntimeLogger.log("TOUCH_MASK_DIAG type=TOUCH_INTERACTION_START appGestureActive=${TouchSourceDiscriminator.isAppGestureActive(System.currentTimeMillis())} isTouching=${UserTouchState.isTouching()}", "SMART_ASSIST")
@@ -758,6 +759,7 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
                 // false/old, so skipping is a no-op.
                 if (!TouchSourceDiscriminator.isAppGestureActive(System.currentTimeMillis())) {
                     UserTouchState.setTouching(false)
+                    PhysicalTouchState.onAccessibilityTouch(false)
                 }
                 RuntimeLogger.log("TOUCH_MASK_DIAG type=TOUCH_INTERACTION_END appGestureActive=${TouchSourceDiscriminator.isAppGestureActive(System.currentTimeMillis())} isTouching=${UserTouchState.isTouching()}", "SMART_ASSIST")
             }

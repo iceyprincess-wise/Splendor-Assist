@@ -45,7 +45,14 @@ object MatchStateEngine {
 
     @Volatile private var state = MatchState()
 
+    // G4: wall time of the last ACCEPTED parse. FrameAssembler copies the
+    // last parsed state into every frame, so matchStateKnown on a frame
+    // cannot prove live play — only recency of a parse can. 0 = never parsed.
+    @Volatile private var lastUpdatedMs = 0L
+
     fun current(): MatchState = state
+
+    fun lastUpdateMs(): Long = lastUpdatedMs
 
     /** Parse already-OCR'd text. Pure regex over the given string; no I/O. */
     fun observe(text: String): MatchState {
@@ -60,6 +67,7 @@ object MatchStateEngine {
             if (fulltime && state.known) {
                 val done = state.copy(phase = MatchPhase.FULLTIME)
                 state = done
+                lastUpdatedMs = System.currentTimeMillis()
                 return done
             }
             return state
@@ -89,10 +97,12 @@ object MatchStateEngine {
             known = true
         )
         state = next
+        lastUpdatedMs = System.currentTimeMillis()
         return next
     }
 
     fun reset() {
         state = MatchState()
+        lastUpdatedMs = 0L
     }
 }

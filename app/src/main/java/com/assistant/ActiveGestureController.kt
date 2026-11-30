@@ -159,9 +159,11 @@ class ActiveGestureController(
         // while Ed is holding a control (autopilot dribble/skill is
         // defined as while holding dash+pressure). Deliberately NOT the
         // bypass: bypass ON must not re-open autonomous movement.
-        // Phase 1 piece 3: backend-aware authorization — the shell
-        // backend's own authorization satisfies the touch requirement
-        // when the live signal is starved. The legacy vector is
+        // Phase 1 piece 3, as amended by G3 (v341): backend-aware
+        // authorization — live authorisation only (exempt source,
+        // touch-authorizing, or the 200..2000 ms post-lift window).
+        // The old shell leg is DELETED; shell availability authorises
+        // nothing. The legacy vector is
         // SMART_ASSIST-sourced (see the ExecutionRequest below).
         if (!PerSourceTouchPolicy.isAuthorizationSatisfied(ExecutionSource.SMART_ASSIST)) {
             ActiveGestureControllerDiagnostics.blocked(

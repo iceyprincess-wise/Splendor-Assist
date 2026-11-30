@@ -1,6 +1,5 @@
 package com.assistant.overlay.interceptor
 
-import com.assistant.ShizukuShellExecutor
 import com.assistant.UserTouchState
 import com.assistant.execution.ExecutionSource
 
@@ -60,7 +59,7 @@ object PerSourceTouchPolicy {
                 // Autonomous by policy, revocable by the user via the ModMenu
                 // "bypass_touch_gate" switch. Switch ON (default) = autonomous;
                 // switch OFF = even keeper/interception require touch.
-                !InterceptionRuntimeRegistry.bypassTouchGate
+                !InterceptionRuntimeRegistry.keeperAutonomyEnabled
             }
             ExecutionSource.SMART_ASSIST, ExecutionSource.STUTTER -> true
         }
@@ -70,43 +69,65 @@ object PerSourceTouchPolicy {
      * Backend-aware authorization (Phase 1 piece 3): whether an action
      * from [source] may proceed without a live authorizing touch.
      *
-     * Three legs, in order. The first two are the behaviour as it
-     * stood; the third is the piece-3 addition:
+     * Legs, in order (G3, v341 — leg 3 DELETED, see
+     * isAuthorizationSatisfied below):
      * 1. The policy exempts the source ([requiresTouch] false) —
-     *    GOALKEEPER / INTERCEPTION with the ModMenu bypass switch ON.
+     *    GOALKEEPER / INTERCEPTION with the ModMenu keeper-autonomy
+     *    switch ON.
      * 2. The user is authorizing a touch right now
      *    ([UserTouchState.isUserTouchAuthorizing]) — the 500 ms
      *    post-lift retention and 5 s stuck-true cap apply.
-     * 3. The shell backend is available ([isShellBackendAvailable]).
-     *    The touch signal is starved at the event level (A11Y_FLOW
-     *    all -1 in batch 9) even with the mask re-asserted, so a
-     *    missing touch proves nothing about whether the user is
-     *    holding a control. The shell path carries its own
-     *    authorization instead: the user deliberately set Shizuku up
-     *    (installed, server running, permission granted), the service
-     *    is bound, and the app's own gates (package deny, game
-     *    foreground, UiExecutionGate) still run in front of BOTH
-     *    backends in GestureExecutionAuthority.execute().
+     * 3. (DELETED v341) The shell backend was available. A bound shell
+     *    is a setup-time fact, not a live "user is touching" signal —
+     *    its own KDoc admitted it cannot distinguish holding from
+     *    let-go. Whether it explained the fx0x 10:27 dispatches is
+     *    UNVERIFIED (the poll log shows bound=false only at ~15 s poll
+     *    instants, and fx0x has no BOUND_CLEARED lines, so a stale-true
+     *    flag between polls remains possible).
+     *    Replacement leg 3: the post-lift window from the REAL finger
+     *    signal ([PhysicalTouchState.lastLiftMs], 200..2000 ms after
+     *    lift). DOWN is not authorising: G2 drops every dispatch
+     *    while a finger is down, so it would be dead code.
      *
-     * When the shell backend is NOT available this reduces exactly to
-     * the old condition: requiresTouch(source) &&
-     * !isUserTouchAuthorizing(). Behaviour with the Accessibility
-     * backend is unchanged.
-     *
-     * HONEST LIMIT: shell availability is a setup-time authorization,
-     * not a live "user is touching" signal. It cannot distinguish a
-     * user holding the stick from a user who has let go. The
-     * mitigations that remain are the app's own gates above, the
-     * upstream never-fight gates (UserIntentVision slot holds — the
-     * assist never steers against the user's own drag), and backend 1
-     * still being attempted first in execute(). Ghost movement on
-     * the shell path is an on-device proof item for Ed's test of the
-     * shipped build, not something this piece can prove in the sandbox.
+     * HONEST LIMIT: with the getevent source unhealthy (shell
+     * unbound / poller dead), SMART_ASSIST/STUTTER cannot authorise
+     * at all — the fail-closed price of deleting leg 3. That is an
+     * on-device proof item for Ed's test of the shipped build, not
+     * something this piece can prove in the sandbox.
      */
+    /**
+     * Which leg authorises [source], or "none". Evaluated once per
+     * gate check by GestureExecutionAuthority and logged on the
+     * dispatch-boundary line, so an accepted dispatch can be
+     * correlated with the leg that authorised it. Legs, in order:
+     * "exempt" (source needs no touch), "touch-authorizing" (live
+     * isUserTouchAuthorizing()), "post-lift" (200..2000 ms after a
+     * lift, from the real finger signal). "none" authorises nothing.
+     */
+    fun authorizationLeg(source: ExecutionSource): String {
+        if (!requiresTouch(source)) return "exempt"
+        if (UserTouchState.isUserTouchAuthorizing()) return "touch-authorizing"
+        // G3 (v341): leg 3 (shell bound authorises) DELETED. A bound shell
+        // is a setup-time fact, not a live touch signal. Replacement leg:
+        // the post-lift window from the REAL finger signal. DOWN is
+        // deliberately NOT authorising here: G2 drops every dispatch
+        // while a finger is down, so listing DOWN would be dead code.
+        // The dispatch window is liftAge 200..2000 ms: after the G2
+        // 200 ms hold-off, before the signal goes stale.
+        val liftMs = com.assistant.PhysicalTouchState.lastLiftMs()
+        if (liftMs != 0L) {
+            val ageMs = System.currentTimeMillis() - liftMs
+            if (ageMs in 200L..2000L) return "post-lift"
+        }
+        return "none"
+    }
+
     fun isAuthorizationSatisfied(source: ExecutionSource): Boolean {
-        if (!requiresTouch(source)) return true
-        if (UserTouchState.isUserTouchAuthorizing()) return true
-        return isShellBackendAvailable()
+        // Consequence (stated, not hidden): with getevent unhealthy
+        // (shell unbound / poller dead) SMART_ASSIST/STUTTER cannot
+        // authorise at all — that is the fail-closed price of deleting
+        // leg 3, and the on-device test must measure it.
+        return authorizationLeg(source) != "none"
     }
 
     /**
@@ -122,5 +143,8 @@ object PerSourceTouchPolicy {
      * in runCommand, so a stale-true flag can only authorize an
      * attempt, never an injection.
      */
-    fun isShellBackendAvailable(): Boolean = ShizukuShellExecutor.isShellServiceBound()
+    // G3: isShellBackendAvailable() DELETED with leg 3. Verified: its
+    // only caller in the repo was isAuthorizationSatisfied() above.
+    // The shell backend is still ATTEMPTED (backends 2/3 in
+    // GestureExecutionAuthority) — it just no longer AUTHORISES.
 }

@@ -43,7 +43,7 @@ class ModMenuController(private val context: Context) {
         // read first: its state/bridge sync exactly 4 fields and carry no
         // bypass field, so the in-file SharedPreferences pattern already
         // used here for target_fps is the fitting store.)
-        InterceptionRuntimeRegistry.bypassTouchGate = fpsPreferences.getBoolean("bypass_touch_gate", true)
+        InterceptionRuntimeRegistry.keeperAutonomyEnabled = fpsPreferences.getBoolean("bypass_touch_gate", true)
     }
 
     /* Colour tokens: accent #7C4DFF, background #070B14, muted text #9FB3D1 (same values
@@ -119,6 +119,9 @@ class ModMenuController(private val context: Context) {
             }
         } catch (_: Throwable) {}
     }
+
+    /** G5: true while the Mod Menu panel is on screen. Read by OverlayService.isModMenuOpen(). */
+    fun isMenuShown(): Boolean = isShown
 
     fun show() {
         if (isShown) return
@@ -302,7 +305,7 @@ class ModMenuController(private val context: Context) {
         statusLine.append("DEC=").append(decisions)
         statusLine.append(" ROUTED=").append(routed)
         statusLine.append(" EXEC=").append(accepted).append("/").append(rejected)
-        statusLine.append(" BYP=").append(onOff(InterceptionRuntimeRegistry.bypassTouchGate))
+        statusLine.append(" KPR=").append(onOff(InterceptionRuntimeRegistry.keeperAutonomyEnabled))
         statusLine.append("\n")
         statusLine.append("BUS=").append(busAccepted).append("/").append(busConsumed)
         statusLine.append(" RESV_DROP=").append(resvDrops)
@@ -436,6 +439,34 @@ class ModMenuController(private val context: Context) {
         }
         contentContainer.addView(btnTrainTab)
 
+        // #159: manual override — Ed asserts the tab when the classifier
+        // cannot (fx0x: tab stayed UNKNOWN because the SETTINGS gate never
+        // fired). Same Toast + log path as btnTrainTab above.
+        fun addOverrideButton(label: String, tab: ControlMappingTrainer.ConfigTab) {
+            val btn = Button(context).apply {
+                text = label
+                setTextColor(Color.WHITE)
+                setBackgroundColor(ACCENT.toColorInt())
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                setPadding(24, 16, 24, 16)
+                setOnClickListener {
+                    val result = ControlMappingTrainer.requestManualTrainOverride(tab)
+                    val tabName = if (tab == ControlMappingTrainer.ConfigTab.ATTACKING) "Attacking" else "Defending"
+                    val msg = when (result) {
+                        ControlMappingTrainer.ManualTrainRequest.OK -> "Training $tabName (override) — watch for confirmation"
+                        ControlMappingTrainer.ManualTrainRequest.ALREADY_TRAINED -> "Already trained — all 4 buttons learned."
+                        else -> "Could not start $tabName training ($result)."
+                    }
+                    try { android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show() } catch (_: Throwable) {}
+                    try { RuntimeLogger.log("MODMENU Train override tapped tab=$tab result=$result", "TRAINER") } catch (_: Throwable) {}
+                }
+            }
+            contentContainer.addView(btn)
+        }
+        addOverrideButton("Train Attacking (override)", ControlMappingTrainer.ConfigTab.ATTACKING)
+        addOverrideButton("Train Defending (override)", ControlMappingTrainer.ConfigTab.DEFENDING)
+
         val swSmart = Switch(context).apply {
             text = "Smart Assist Engine"
             setTextColor(Color.WHITE)
@@ -499,11 +530,11 @@ class ModMenuController(private val context: Context) {
         val swTouchGateBypass = Switch(context).apply {
             text = "Keeper/INT dispatch without touch"
             setTextColor(Color.WHITE)
-            isChecked = InterceptionRuntimeRegistry.bypassTouchGate
+            isChecked = InterceptionRuntimeRegistry.keeperAutonomyEnabled
             setOnCheckedChangeListener { _, isChecked ->
-                InterceptionRuntimeRegistry.bypassTouchGate = isChecked
+                InterceptionRuntimeRegistry.keeperAutonomyEnabled = isChecked
                 fpsPreferences.edit { putBoolean("bypass_touch_gate", isChecked) }
-                RuntimeLogger.log("ModMenu bypassTouchGate toggled source=ModMenu switch value=$isChecked (now governs autonomous KEEPER/INTERCEPTION only; SMART_ASSIST/STUTTER always require touch)", "SMART_ASSIST")
+                RuntimeLogger.log("ModMenu keeperAutonomyEnabled toggled source=ModMenu switch value=$isChecked (now governs autonomous KEEPER/INTERCEPTION only; SMART_ASSIST/STUTTER always require touch; never authorises injection over a live finger)", "SMART_ASSIST")
             }
         }
         contentContainer.addView(swTouchGateBypass)
