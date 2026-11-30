@@ -61,6 +61,27 @@ object MatchStateEngine {
     // cannot prove live play — only recency of a parse can. 0 = never parsed.
     @Volatile private var lastUpdatedMs = 0L
 
+    // EXEC FIX (v342: score+clock fired 2x in a 90-min match, all 1312
+    // known-state gate rejects stale >10 s, median 173 s): the score and
+    // the clock almost never share one OCR tick — the HUD clock DOES reach
+    // OCR ("0:12") but without a score beside it, so the old per-tick
+    // conjunction starved the gate. Latch a valid dash-score across ticks
+    // (60 s) so a clock-only tick can move the minute. The latch is
+    // score-only (dash-separated, <=15, never overlapping a clock span —
+    // the same scoreOk discipline); the clock is never latched, so a bare
+    // wall clock can never acquire a match on its own. Initial acquisition
+    // is unchanged: same-tick score+clock, or an apostrophe minute alone.
+    @Volatile private var lastScoreFor = 0
+    @Volatile private var lastScoreAgainst = 0
+    @Volatile private var lastScoreMs = 0L
+    private const val SCORE_LATCH_MAX_AGE_MS = 60_000L
+    // Latched-clock minute may only creep: clock ticks arrive ~1.5 s
+    // apart, so a genuine advance is +1. +2 admits one OCR misread.
+    // A wall clock (22:08) can only slip in when the stored minute is
+    // 20-22; it then freezes the minute for <=2 min and never changes
+    // the phase — documented residual, gate stays open either way.
+    private const val LATCHED_CLOCK_MAX_JUMP_MIN = 2
+
     fun current(): MatchState = state
 
     fun lastUpdateMs(): Long = lastUpdatedMs
@@ -68,6 +89,7 @@ object MatchStateEngine {
     /** Parse already-OCR'd text. Pure regex over the given string; no I/O. */
     fun observe(text: String): MatchState {
         if (text.isBlank()) return state
+        val nowMs = System.currentTimeMillis()
         val fulltime = FULLTIME_REGEX.containsMatchIn(text)
         val minuteMatch = MINUTE_REGEX.find(text)
         val clockMatches = CLOCK_REGEX.findAll(text).toList()
@@ -79,6 +101,12 @@ object MatchStateEngine {
         val scoreMatch = SCORE_DASH_REGEX.findAll(text).firstOrNull { m ->
             scoreOk(m, clockMatches)
         } ?: SCORE_REGEX.findAll(text).firstOrNull { m -> scoreOk(m, clockMatches) }
+        // Latch a valid score for the clock-only ticks that follow it.
+        if (scoreMatch != null) {
+            lastScoreFor = scoreMatch.groupValues[1].toIntOrNull() ?: lastScoreFor
+            lastScoreAgainst = scoreMatch.groupValues[2].toIntOrNull() ?: lastScoreAgainst
+            lastScoreMs = nowMs
+        }
         // Clock: the scoreboard clock sits next to the score; the
         // status-bar wall clock sits far from it — pick the clock span
         // closest to the score span, not the first MM:SS in the text.
@@ -101,6 +129,14 @@ object MatchStateEngine {
         val minute = minuteMatch?.groupValues?.get(1)?.toIntOrNull()
             ?: if (clockMatch != null && scoreMatch != null) {
                 clockMatch.groupValues[1].toIntOrNull()
+            } else if (state.known && clockMatch != null && lastScoreMs > 0L &&
+                nowMs - lastScoreMs <= SCORE_LATCH_MAX_AGE_MS
+            ) {
+                // Latched-score clock tick (see latch comment above):
+                // the minute may only creep forward from the stored one.
+                clockMatch.groupValues[1].toIntOrNull()?.takeIf {
+                    it in state.minute..state.minute + LATCHED_CLOCK_MAX_JUMP_MIN
+                }
             } else null
         if (minute == null) {
             if (fulltime && state.known) {
@@ -113,9 +149,13 @@ object MatchStateEngine {
         }
         if (minute < 0 || minute > 120) return state
         // No score in this tick: keep the previous scoreline (an
-        // apostrophe minute alone still proves live play).
-        val forGoals = scoreMatch?.groupValues?.get(1)?.toIntOrNull() ?: state.scoreFor
-        val againstGoals = scoreMatch?.groupValues?.get(2)?.toIntOrNull() ?: state.scoreAgainst
+        // apostrophe minute alone still proves live play) — or the
+        // latched score when it is fresh (a goal seen in a score-only
+        // tick is recorded when the next clock tick moves the minute).
+        val forGoals = scoreMatch?.groupValues?.get(1)?.toIntOrNull()
+            ?: if (lastScoreMs > 0L && nowMs - lastScoreMs <= SCORE_LATCH_MAX_AGE_MS) lastScoreFor else state.scoreFor
+        val againstGoals = scoreMatch?.groupValues?.get(2)?.toIntOrNull()
+            ?: if (lastScoreMs > 0L && nowMs - lastScoreMs <= SCORE_LATCH_MAX_AGE_MS) lastScoreAgainst else state.scoreAgainst
         val prev = state
         // Minute must not run backwards within the same scoreline —
         // OCR misreads a digit far more often than the clock rewinds.
@@ -155,5 +195,8 @@ object MatchStateEngine {
     fun reset() {
         state = MatchState()
         lastUpdatedMs = 0L
+        lastScoreFor = 0
+        lastScoreAgainst = 0
+        lastScoreMs = 0L
     }
 }

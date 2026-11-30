@@ -8,7 +8,6 @@ import com.assistant.storage.SplendorStorageRoot
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
-import java.io.RandomAccessFile
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -29,17 +28,23 @@ import java.util.concurrent.atomic.AtomicBoolean
  *     InputDispatcher), only the shell (uid 2000) can.
  *     Periodic `logcat -d -t 5000` / `-T` polls through the Shizuku
  *     shell (uid 2000), the DiagnosticsAuthority pattern.
- *  2. APP lines — tailed from Splendor_Field_Logs.txt (the same file
- *     TruthLogcatEngine tails). PROVEN NECESSARY: the app's
- *     BUS_DISPATCH / keeper / SHIZUKU_BIND lines never reach the
- *     system logcat (0 app lines in 5,607 LADB-captured lines), so
- *     the system stream alone can never show what the app decided.
- *  3. GATE transitions — UiExecutionGate.blocked()/reason polled every
+ *  2. GATE transitions — UiExecutionGate.blocked()/reason polled every
  *     250 ms. The gate blocks with a log line but UNBLOCKS SILENTLY
  *     (in production it only ever unblocks by timeout expiry; reset()
  *     has no production callers), so without this poller Ed's
  *     hypothesis — ghost swipes happen when the gate unblocks — could
  *     never be tested.
+ *
+ * P2-DEDUP (2026-11-30, Ed's rule: Ghost logs SYSTEM side only, never
+ * app side): the old stream 2 — APP lines tailed from
+ * Splendor_Field_Logs.txt + stroke_log.txt — is DELETED. The v342
+ * session proved it was a copy, not evidence: 3,726 APP lines vs
+ * 1,214 SYS in ghost.log, every APP line already in the field log or
+ * the stroke mirror. The app side lives in Splendor_Field_Logs.txt;
+ * ghost.log keeps the system stream + gate/toggle transitions only.
+ * The LINK enrichment (BUS_DISPATCH backend + nearest decision) died
+ * with the tail — it can only be built from app lines, which ghost no
+ * longer reads; the same link is derivable from the field log itself.
  *
  * Runs on daemon MIN_PRIORITY background threads, never on the frame
  * path. Every line written is a real event from one of the streams or
@@ -98,11 +103,8 @@ object GhostLogger {
         }
     }
 
-    /** Per-file tail state for thread 3 (one per tailed file). */
-    private class TailState(val name: String) {
-        var file: File? = null
-        var pointer: Long = 0L
-    }
+    // P2-DEDUP: TailState belonged to the deleted AppTail thread (see
+    // start()); no tailer remains, so no per-file tail state remains.
 
     /**
      * Transition-only source-state note: offered to the merger as a
@@ -275,9 +277,9 @@ object GhostLogger {
                 try {
                     if (ShizukuShellExecutor.isShellServiceBound()) {
                         val cmd = if (lastSeenMs == null) {
-                            "logcat -d -b all -t 5000 -v threadtime | grep -e InputDispatcher -e InputReader -e MIUIInput -e WindowManager -e ActivityManager -e AndroidRuntime -e system_server -e com.assistant.overlay"
+                            "logcat -d -b all -t 5000 -v threadtime | grep -e InputDispatcher -e InputReader -e MIUIInput -e WindowManager -e ActivityManager -e AndroidRuntime -e system_server"
                         } else {
-                            "logcat -d -b all -T \"${GhostLogCore.formatLogcatTime(lastSeenMs!!)}\" -v threadtime | grep -e InputDispatcher -e InputReader -e MIUIInput -e WindowManager -e ActivityManager -e AndroidRuntime -e system_server -e com.assistant.overlay"
+                            "logcat -d -b all -T \"${GhostLogCore.formatLogcatTime(lastSeenMs!!)}\" -v threadtime | grep -e InputDispatcher -e InputReader -e MIUIInput -e WindowManager -e ActivityManager -e AndroidRuntime -e system_server"
                         }
                         val r = ShizukuShellExecutor.runShellLine(cmd, 10_000L)
                         if (r.ok) {
@@ -309,76 +311,15 @@ object GhostLogger {
             }
         }, "GhostLogger-ShellFallback").apply { isDaemon = true; priority = Thread.MIN_PRIORITY })
 
-        // Thread 3 — app-line tailer. #152 defect 2: the #151 tailer
-        // read only Splendor_Field_Logs.txt, which has ZERO BUS_DISPATCH
-        // lines (they live in stroke_log.txt: 1,243 in v336) — so the
-        // LINK enrichment never fired. Now it tails BOTH files with the
-        // same RandomAccessFile poll pattern (500 ms, re-resolve on
-        // rotation, fail-open). Both files feed the merger and the
-        // registry, so a BUS_DISPATCH from either file carries its
-        // backend + nearest decision.
-        ts.add(Thread({
-            val states = listOf(TailState("Splendor_Field_Logs.txt"), TailState("stroke_log.txt"))
-            while (running.get()) {
-                var stopped = false
-                for (st in states) {
-                    if (!running.get()) {
-                        stopped = true
-                        break
-                    }
-                    try {
-                        if (st.file == null || !st.file!!.exists()) {
-                            st.file = SplendorStorageRoot.file(st.name)
-                            if (!st.file!!.exists()) st.file!!.createNewFile()
-                            st.pointer = st.file!!.length()
-                        }
-                        val src: File = st.file ?: continue
-                        val raf = RandomAccessFile(src, "r")
-                        try {
-                            val fileLength = raf.length()
-                            if (fileLength < st.pointer) st.pointer = 0L
-                            raf.seek(st.pointer)
-                            var line = raf.readLine()?.let {
-                                String(it.toByteArray(Charsets.ISO_8859_1), Charsets.UTF_8)
-                            }
-                            while (true) {
-                                // Elvis + break: the null check and the
-                                // non-null local are one step, so no smart
-                                // cast on the reassigned var is needed.
-                                val current: String = line ?: break
-                                if (GhostLogCore.isGhostAppLine(current)) {
-                                    val tsMs = GhostLogCore.parseLogcatTimestamp(current)
-                                        ?: System.currentTimeMillis()
-                                    merger.offer(tsMs, "APP", current)
-                                    feedRegistry(current, tsMs)
-                                }
-                                line = raf.readLine()?.let {
-                                    String(it.toByteArray(Charsets.ISO_8859_1), Charsets.UTF_8)
-                                }
-                            }
-                            st.pointer = raf.filePointer
-                        } finally {
-                            try {
-                                raf.close()
-                            } catch (_: Throwable) {
-                            }
-                        }
-                    } catch (t: Throwable) {
-                        if (!running.get()) {
-                            stopped = true
-                            break
-                        }
-                        st.file = null
-                    }
-                }
-                if (stopped) break
-                try {
-                    Thread.sleep(500)
-                } catch (_: Throwable) {
-                    break
-                }
-            }
-        }, "GhostLogger-AppTail").apply { isDaemon = true; priority = Thread.MIN_PRIORITY })
+        // P2-DEDUP (2026-11-30): Thread 3 (GhostLogger-AppTail) DELETED.
+        // It tailed Splendor_Field_Logs.txt + stroke_log.txt every
+        // 500 ms and re-offered app lines into ghost.log as APP
+        // entries — 3,726 of them in the v342 file, every one already
+        // in the field log or the stroke mirror. Ghost is system-only
+        // now (Ed's rule); the app side stays in the field log. The
+        // thread numbering below keeps its old labels (Thread 4 =
+        // gate/toggle, Thread 5 = writer) so the surviving comments
+        // still match the code.
 
         // Thread 4 — gate + keeper/INT toggle poller: timestamp
         // UiExecutionGate block/unblock transitions (the unblock is
@@ -506,74 +447,14 @@ object GhostLogger {
     /**
      * Print one merged entry: "[HH:MM:SS.mmm] SOURCE <original line>".
      * The original line keeps its own timestamp; the normalised prefix
-     * makes every line uniformly readable and matchable. BUS_DISPATCH
-     * lines carry their LINK enrichment (backend + nearest decision)
-     * so a dispatch is traceable to what produced it.
+     * makes every line uniformly readable and matchable.
+     * P2-DEDUP: the old BUS_DISPATCH LINK enrichment (registry
+     * .enrichBusDispatch) is gone with the AppTail thread that fed the
+     * registry — no APP entries exist any more, so there is nothing to
+     * enrich. The registry object itself stays: the writer thread
+     * still consults it for STORM windows (it now answers empty).
      */
     private fun formatEntry(entry: GhostLogCore.Entry): String {
-        val line = if (entry.source == "APP" && entry.line.contains("BUS_DISPATCH")) {
-            registry.enrichBusDispatch(entry.line, entry.timestampMs)
-        } else {
-            entry.line
-        }
-        return "[${GhostLogCore.formatTime(entry.timestampMs)}] ${entry.source} $line"
-    }
-
-    /**
-     * Feed the linkage registry from one merged app line. All patterns
-     * are exact field matches on lines already in the file — nothing
-     * is inferred:
-     *  - BUS_DISPATCH -> recordDispatch (actionId, source, phase,
-     *    start/end, dispatched, reason).
-     *  - "dispatchGesture result=true actionId=..." -> backend
-     *    1-accessibility for that actionId.
-     *  - "BACKEND_FALLBACK backend=SHELL_BINDER|SHELL_INPUT
-     *    actionId=..." -> backend 3-binder / 2-shell.
-     *  - GK_SAVE / GK_DECISION / GK_DIVE / INTERCEPT decision lines
-     *    (action=...) -> most-recent decision (they carry no
-     *    actionId, so the link is nearest-preceding by time).
-     */
-    private fun feedRegistry(line: String, timestampMs: Long) {
-        try {
-            if (line.contains("BUS_DISPATCH")) {
-                val id = Regex("actionId=(\\S+)").find(line)?.groupValues?.get(1) ?: return
-                val source = Regex("source=(\\S+)").find(line)?.groupValues?.get(1) ?: "?"
-                val phase = Regex("phase=(\\S+)").find(line)?.groupValues?.get(1) ?: "?"
-                val start = Regex("start=\\(([^)]+)\\)").find(line)?.groupValues?.get(1) ?: "?"
-                val end = Regex("end=\\(([^)]+)\\)").find(line)?.groupValues?.get(1) ?: "?"
-                val dispatched = line.contains("dispatched=true")
-                val reason = Regex("reason=(\\S+)").find(line)?.groupValues?.get(1) ?: "?"
-                registry.recordDispatch(id, source, phase, start, end, dispatched, reason, timestampMs)
-                return
-            }
-            if (line.contains("dispatchGesture result=true")) {
-                val id = Regex("actionId=(\\S+)").find(line)?.groupValues?.get(1) ?: return
-                registry.recordBackend(id, "1-accessibility")
-                return
-            }
-            if (line.contains("BACKEND_FALLBACK")) {
-                val id = Regex("actionId=(\\S+)").find(line)?.groupValues?.get(1) ?: return
-                val backend = Regex("backend=(\\S+)").find(line)?.groupValues?.get(1) ?: return
-                registry.recordBackend(
-                    id,
-                    when (backend) {
-                        "SHELL_BINDER" -> "3-binder"
-                        "SHELL_INPUT" -> "2-shell"
-                        else -> backend
-                    }
-                )
-                return
-            }
-            val decisionType = when {
-                line.contains("GK_DECISION") -> "GK_DECISION"
-                line.contains("GK_SAVE") -> "GK_SAVE"
-                line.contains("GK_DIVE") -> "GK_DIVE"
-                line.contains("INTERCEPT") -> "INTERCEPT"
-                else -> return
-            }
-            val action = Regex("action=(\\S+)").find(line)?.groupValues?.get(1) ?: return
-            registry.recordDecision(decisionType, action, timestampMs)
-        } catch (_: Throwable) {
-        }
+        return "[${GhostLogCore.formatTime(entry.timestampMs)}] ${entry.source} ${entry.line}"
     }
 }

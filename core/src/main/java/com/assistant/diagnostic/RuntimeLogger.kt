@@ -40,8 +40,18 @@ object RuntimeLogger {
     @Volatile
     private var fieldTestLog: File? = null
 
+    // P2-DEDUP (2026-11-30, v342 session proof): was `true`. With it on,
+    // log() mirrored EVERY line into Forensics/fieldtest.log via
+    // forensic() — the v342 session wrote 39,477 fieldtest lines
+    // against 39,478 field lines, 35,039 verbatim-identical. The
+    // field log is the one authentic app-truth source; the mirror
+    // only bought a second copy of it on every log() call (a second
+    // Grouper format + a second batched append on the RuntimeLogIO
+    // thread). Default OFF: fieldtest.log now holds only explicit
+    // forensic() calls (session header etc.). Flip to true only for
+    // a field-test session that explicitly needs the mirror.
     @Volatile
-    var FIELD_TEST_MODE = true
+    var FIELD_TEST_MODE = false
 
     // F40-D8: the session header (SESSION_START + forensic marker + BOOT
     // line) used to be re-emitted on every initialize() call, so a
@@ -470,14 +480,15 @@ object RuntimeLogger {
         // no59 ITEM 2: grouped short-location format. The header
         // "<timestamp>: <location>:" is printed only when the location
         // changed since the last main-log line; a repeat prints just
-        // "[$tag] $message". The same grouped entry goes to LogMirror,
-        // whose enqueue escapes the "\n" to a literal "\n" (one mirror
-        // line per entry, header included when present).
+        // "[$tag] $message". P2 stroke-mirror removal: log() lines no
+        // longer go to LogMirror — stroke_log keeps crash + direct-sampler lines
+        // (FPS/NET/MEM/THRM + NativeBridge failures) only; the field log is the one
+        // authentic app-truth source
+        // and execution_chain.log already carries every BUS_DISPATCH.
         val logEntry = mainGrouper.format(timestamp, callerLocation(), "[$tag] $message\n")
 
         // P2: urgent lines flush to disk immediately, never batched.
         writeToAll(logEntry, isUrgentLog(tag, message))
-        LogMirror.mirror(tag, android.util.Log.INFO, logEntry)
 
         if (FIELD_TEST_MODE) {
             forensic(
@@ -505,7 +516,9 @@ object RuntimeLogger {
         stage:String,
         details:String
     ){
-        LogMirror.mirror(stage, android.util.Log.INFO, details)
+        // P2 stroke-mirror removal: execution() lines no longer go to
+        // LogMirror — execution_chain.log is the chain record and
+        // already carries every BUS_DISPATCH actionId.
         // no59 ITEM 2: grouped short-location format (own Grouper: the
         // chain log is its own stream — see the Grouper comment above).
         synchronized(executionLock) {

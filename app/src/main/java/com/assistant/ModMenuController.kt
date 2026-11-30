@@ -20,6 +20,7 @@ import android.widget.TextView
 import androidx.core.content.edit
 import androidx.core.graphics.toColorInt
 
+import com.assistant.overlay.interceptor.DispatcherDesyncGuard
 import com.assistant.overlay.interceptor.InterceptionRuntimeRegistry
 import com.assistant.overlay.repository.GoalkeeperRepository
 import com.assistant.overlay.repository.GoalkeeperRuntimeState
@@ -467,35 +468,124 @@ class ModMenuController(private val context: Context) {
         addOverrideButton("Train Attacking (override)", ControlMappingTrainer.ConfigTab.ATTACKING)
         addOverrideButton("Train Defending (override)", ControlMappingTrainer.ConfigTab.DEFENDING)
 
-        // #161 (User-Guided Room, Ed 2026-11-30): one button at the TOP of
-        // the Mod Menu opens the room that holds the manually-triggered
-        // buttons (Boost Performance, Re-sync Touch, Freeze Snapshot,
-        // Restart Capture). The engines in that room are blind to their
-        // own trigger — the user's tap is the WHEN, the engine keeps the
-        // HOW. FLAG_ACTIVITY_NEW_TASK: the menu runs in the overlay
-        // service context, not an Activity. The Trainer stays where it
-        // is; this button only opens the room.
+        // #161b (User-Guided PANEL, Ed's correction 2026-11-30 23:01 WAT):
+        // #161 opened UserGuidedRoomActivity with FLAG_ACTIVITY_NEW_TASK +
+        // startActivity — a separate foreground Activity. Tapping it took
+        // Ed OUT of the game app, and going back restarted the game.
+        // That is NOT what he asked for. The four buttons now live in a
+        // collapsible inner panel INSIDE this same Mod Menu overlay
+        // window: the top button toggles the panel open/closed in place,
+        // the Mod Menu stays alive, no Activity is ever launched, no
+        // Intent leaves the overlay, the game is never backgrounded.
+        // Same 4 wirings as the old room (same calls, same Toast + log
+        // confirmation per tap): Boost -> ManualBoost.requestManualBoost(),
+        // Re-sync -> PhysicalTouchGeteventPoller.ensureRunning() +
+        // DispatcherDesyncGuard.reset(), Freeze ->
+        // DiagnosticsAuthority.requestCollection("manual-freeze"),
+        // Restart -> OverlayService.requestAutoHealSilent().
+        // UserGuidedRoomActivity.kt + its Manifest entry are left in
+        // place, DEPRECATED and unlaunched: a full-repo caller grep was
+        // BLOCKED (GitHub code-search API needs auth, 401), so deletion
+        // could not be proven safe. Nothing in this file references it.
+        val userGuidedPanel = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(PANEL_BG.toColorInt())
+            setPadding(16, 16, 16, 16)
+            visibility = View.GONE
+        }
+        // One manual-action button inside the panel. Runs [action] on
+        // tap, shows its returned message as a Toast, logs the same
+        // message — the Train-button / old-room standard: visible
+        // confirmation on every tap, never silent.
+        fun addUserGuidedButton(label: String, action: () -> String) {
+            val btn = Button(context).apply {
+                text = label
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                setBackgroundColor(ThemeTokens.BUTTON)
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setPadding(24, 16, 24, 16)
+                val lp = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT)
+                lp.setMargins(0, 0, 0, 12)
+                layoutParams = lp
+                setOnClickListener {
+                    val msg = try { action() } catch (t: Throwable) { "$label failed (${t.javaClass.simpleName})" }
+                    try { android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show() } catch (_: Throwable) {}
+                    try { RuntimeLogger.log("USER_GUIDED $msg", "USER_GUIDED") } catch (_: Throwable) {}
+                }
+            }
+            userGuidedPanel.addView(btn)
+        }
+        addUserGuidedButton("⚡  Boost Performance") {
+            try {
+                ManualBoost.requestManualBoost()
+                "Performance boost requested — engines syncing in"
+            } catch (t: Throwable) {
+                "Boost failed (${t.javaClass.simpleName})"
+            }
+        }
+        addUserGuidedButton("👆  Re-sync Touch") {
+            val pollerRunning = try {
+                PhysicalTouchGeteventPoller.ensureRunning()
+                PhysicalTouchGeteventPoller.isRunning()
+            } catch (_: Throwable) { false }
+            try { DispatcherDesyncGuard.reset() } catch (_: Throwable) {}
+            "Touch re-sync requested — getevent poller running=$pollerRunning, desync guard reset"
+        }
+        addUserGuidedButton("❄  Freeze Snapshot") {
+            try { DiagnosticsAuthority.requestCollection("manual-freeze") } catch (_: Throwable) {}
+            "Freeze snapshot requested — check deathwatch/systemview.txt (max once per 60s)"
+        }
+        addUserGuidedButton("↻  Restart Capture") {
+            val result = try { OverlayService.requestAutoHealSilent() } catch (t: Throwable) { "EXCEPTION:${t.javaClass.simpleName}" }
+            "Capture restart requested — auto-heal result=$result"
+        }
+        // MANUAL MATCH SWITCH (v343, Ed 2026-11-30 ~23:13 WAT): OCR
+        // is heavy work and often cannot see the score/clock at the
+        // top of the screen, so the EXEC gate starved (5 of 2096 in
+        // v342). This switch is the user's own assertion instead:
+        // ON when a match starts, OFF when the 90 minutes are done.
+        // It is WIRED, not decorative — it toggles the single
+        // ManualMatchState flag that GestureExecutionAuthority reads,
+        // and its state is visible in the label (ON/OFF). Same
+        // panel, same Mod Menu window: no Activity, no Intent.
+        // NOTE: the switch is set while the menu is open, and the
+        // injection lock still blocks dispatches while the menu is
+        // open — it takes effect once the menu is closed and play
+        // resumes. Default OFF; in-memory only, never persisted.
+        val swMatchLive = Switch(context).apply {
+            text = if (ManualMatchState.isMatchLive()) "Match Live: ON" else "Match Live: OFF"
+            setTextColor(Color.WHITE)
+            isChecked = ManualMatchState.isMatchLive()
+            setOnCheckedChangeListener { _, isChecked ->
+                ManualMatchState.setMatchLive(isChecked)
+                text = if (isChecked) "Match Live: ON" else "Match Live: OFF"
+                val msg = if (isChecked) "Match switch ON — app treats play as a live match (turn OFF after the match)"
+                    else "Match switch OFF — match over, OCR match-state gate applies again"
+                try { android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show() } catch (_: Throwable) {}
+                try { RuntimeLogger.log("USER_GUIDED $msg", "USER_GUIDED") } catch (_: Throwable) {}
+            }
+        }
+        userGuidedPanel.addView(swMatchLive)
         val btnUserGuidedRoom = Button(context).apply {
-            text = "User-Guided Room"
+            text = "User-Guided Room ▸"
             setTextColor(Color.WHITE)
             setBackgroundColor(ACCENT.toColorInt())
             textSize = 14f
             setTypeface(null, Typeface.BOLD)
             setPadding(24, 16, 24, 16)
             setOnClickListener {
-                try {
-                    val intent = android.content.Intent(context, com.assistant.controlroom.ui.UserGuidedRoomActivity::class.java).apply {
-                        addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    context.startActivity(intent)
-                    try { RuntimeLogger.log("MODMENU User-Guided Room button tapped", "USER_GUIDED") } catch (_: Throwable) {}
-                } catch (t: Throwable) {
-                    try { android.widget.Toast.makeText(context, "Could not open User-Guided Room (${t.javaClass.simpleName})", android.widget.Toast.LENGTH_LONG).show() } catch (_: Throwable) {}
-                    try { RuntimeLogger.log("MODMENU User-Guided Room open failed ${t.javaClass.simpleName}", "USER_GUIDED") } catch (_: Throwable) {}
-                }
+                val opening = userGuidedPanel.visibility != View.VISIBLE
+                userGuidedPanel.visibility = if (opening) View.VISIBLE else View.GONE
+                text = if (opening) "User-Guided Room ▾" else "User-Guided Room ▸"
+                try { RuntimeLogger.log("MODMENU User-Guided panel ${if (opening) "opened" else "closed"} (in place, no Activity)", "USER_GUIDED") } catch (_: Throwable) {}
             }
         }
         contentContainer.addView(btnUserGuidedRoom)
+        contentContainer.addView(userGuidedPanel)
 
         val swSmart = Switch(context).apply {
             text = "Smart Assist Engine"

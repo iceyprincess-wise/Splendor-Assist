@@ -192,25 +192,48 @@ object GestureExecutionAuthority {
 
     fun createCorrelationId(): String = "ACT-${System.currentTimeMillis()}-${correlationCounter.incrementAndGet()}"
 
-    // G4: match-state allowlist, deny-by-default. Single MatchState with
-    // hysteresis = the state persists across OCR gaps only inside
-    // MATCH_STATE_MAX_AGE_MS (OCR ticks ~1.5 s; 10 s ~= 6 missed ticks,
-    // same 10 s staleness convention as OverlayService keepalive).
-    // FULLTIME is denied: the engine maps minute >= 90 to FULLTIME, so
-    // this also denies live stoppage-time play (known v1 cost; a split
-    // explicit-FT flag is the follow-up). Replays are NOT denied here —
-    // the score bug stays visible through a replay — UiExecutionGate's
-    // "replay" phrase block remains the replay deny.
+    // G4: match-state allowlist, deny-by-default. A KNOWN state with a
+    // live phase (EARLY/MID/LATE) plus a fresh TRUSTED frame is live play.
+    // Parse recency is DELIBERATELY NOT required (EXEC FIX, v342): the
+    // OCR score+clock conjunction fired twice in a whole 90-min match,
+    // and all 1312 known-state gate rejects were stale >10 s (median
+    // 173 s, max 415 s) while the frame stayed fresh (2-229 ms,
+    // median 25 ms — corrected per verifier Jennifer; the 15-70 ms
+    // range in the first report was wrong) and trusted — so the 10 s
+    // parse-recency rule closed the gate for the
+    // entire match except a ~10 s window, admitting 5 of 2096
+    // dispatches. Frame freshness is the live signal; the minute/score
+    // changes slowly (minute: 1/min) and MatchStateEngine latches the
+    // score so clock-only ticks move it. FULLTIME is still denied on the OFF path (the
+    // engine maps minute >= 90 to FULLTIME, so live stoppage-time play
+    // is denied too — known v1 cost). Known residual: a stale known
+    // state still passes G4 for a while after leaving a match, until
+    // FULLTIME/reset; package, foreground, UiExecutionGate replay/FT
+    // phrases, touch and injection-lock gates stay in front of it.
+    // MATCH_STATE_MAX_AGE_MS now bounds FRAME freshness only.
     private const val MATCH_STATE_MAX_AGE_MS = 10_000L
 
     private fun isLiveMatchPlay(nowMs: Long): Boolean {
+        // MANUAL MATCH SWITCH (v343, Ed 2026-11-30 ~23:13 WAT): the user
+        // asserted a live match from the Mod Menu inner panel switch.
+        // This bypasses ONLY the OCR match-state proof (known/phase) —
+        // the frame must still be trusted and fresh, and every other
+        // gate in execute() (package, foreground, injection lock,
+        // UiExecutionGate, touch/desync) runs unchanged. The switch is
+        // set while the menu is open; G5 still blocks while the menu
+        // is open, so it takes effect once the menu is closed and play
+        // resumes. OFF path below is the verified latch fix, untouched.
+        // Residual: a forgotten ON admits dispatches until the user
+        // turns it OFF or the process restarts (flag is in-memory
+        // only); FULLTIME does not veto a manual ON — the switch alone
+        // is the assertion, per Ed's direction.
+        val frame = try { FrameAssembler.current() } catch (_: Throwable) { null }
+        if (frame != null && ManualMatchState.acceptsLivePlay(frame.trusted, nowMs - frame.timestampMs)) return true
         val state = try { MatchStateEngine.current() } catch (_: Throwable) { return false }
         if (!state.known) return false
         if (state.phase != MatchPhase.EARLY && state.phase != MatchPhase.MID &&
             state.phase != MatchPhase.LATE) return false
-        val updated = try { MatchStateEngine.lastUpdateMs() } catch (_: Throwable) { 0L }
-        if (updated <= 0L || nowMs - updated > MATCH_STATE_MAX_AGE_MS) return false
-        val frame = try { FrameAssembler.current() } catch (_: Throwable) { null } ?: return false
+        if (frame == null) return false
         if (!frame.trusted) return false
         if (nowMs - frame.timestampMs > MATCH_STATE_MAX_AGE_MS) return false
         return true
@@ -220,12 +243,16 @@ object GestureExecutionAuthority {
     // armed. Null OverlayService instance reads "menu closed": the menu
     // can only exist while the service instance exists. This is the ONE
     // lock — the Trainer agent's separate "trainer-armed" reject was a
-    // duplicate of this and is NOT added separately.
-    private fun isInjectionLocked(): Boolean {
-        try { if (OverlayService.isModMenuOpen()) return true } catch (_: Throwable) { }
-        try { if (ControlMappingTrainer.isManualTrainArmed()) return true } catch (_: Throwable) { }
-        return false
+    // duplicate of this and is NOT added separately. injectionLockLeg()
+    // names the leg for the reject line: the v342 log's 151 locks carry
+    // no leg, so the next session can tell menu from trainer.
+    private fun injectionLockLeg(): String {
+        try { if (OverlayService.isModMenuOpen()) return "mod-menu" } catch (_: Throwable) { }
+        try { if (ControlMappingTrainer.isManualTrainArmed()) return "trainer-armed" } catch (_: Throwable) { }
+        return "none"
     }
+
+    private fun isInjectionLocked(): Boolean = injectionLockLeg() != "none"
 
     // EXEC-0 FIX (piece #159): the G4 gate was a black box — its computed
     // state was never logged anywhere (MatchStateEngine named 0 times in
@@ -239,6 +266,7 @@ object GestureExecutionAuthority {
             val f = try { FrameAssembler.current() } catch (_: Throwable) { null }
             "matchKnown=${s.known} matchPhase=${s.phase} matchMinute=${s.minute} " +
                 "matchScore=${s.scoreFor}-${s.scoreAgainst} matchAgeMs=${if (upd > 0L) nowMs - upd else -1} " +
+                "manualMatch=${try { ManualMatchState.isMatchLive() } catch (_: Throwable) { false }} " +
                 "frameTrusted=${f?.trusted ?: false} frameAgeMs=${if (f != null) nowMs - f.timestampMs else -1}"
         } catch (_: Throwable) { "matchState=unavailable" }
     }
@@ -305,7 +333,7 @@ object GestureExecutionAuthority {
         if (isInjectionLocked()) {
             rejected.incrementAndGet()
             lastRejectReason = "injection-locked"
-            RuntimeLogger.log("GestureExecutionAuthority rejected: injection locked (Mod Menu open or Trainer armed)", "SMART_ASSIST")
+            RuntimeLogger.log("GestureExecutionAuthority rejected: injection locked (leg=${injectionLockLeg()}; Mod Menu open or Trainer armed)", "SMART_ASSIST")
             emitTouchTrace(actionId = "none", seq = -1L, state = "rejected", reason = "injection-locked", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
             return false
         }
@@ -501,6 +529,7 @@ object GestureExecutionAuthority {
                     + "shellBound=${ShizukuShellExecutor.isShellServiceBound()} "
                     + "isTouching=${UserTouchState.isTouching()} "
                     + PhysicalTouchState.snapshot() + " "
+                    + matchStateSnapshot(System.currentTimeMillis()) + " "
                     + "GestureExecutionAuthority.kt dispatchGesture boundary",
                 "SMART_ASSIST"
             )

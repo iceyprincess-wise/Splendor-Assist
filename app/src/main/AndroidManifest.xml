@@ -50,9 +50,6 @@
         <!-- UI-2: Diagnosis Room (live engine/file status, no logs) and
              Notification Room (app issues, tap one to see the diagnosis). -->
         <activity android:name="com.assistant.controlroom.ui.DiagnosisRoomActivity" android:exported="false" />
-        <!-- #161: User-Guided Room (manually-triggered buttons: Boost
-             Performance, Re-sync Touch, Freeze Snapshot, Restart Capture). -->
-        <activity android:name="com.assistant.controlroom.ui.UserGuidedRoomActivity" android:exported="false" />
         <activity android:name="com.assistant.controlroom.ui.NotificationRoomActivity" android:exported="false" />
         <!-- F-PERMS3: in-app Permissions overview (every permission the
              app needs, granted/missing from the real APIs, tap to fix).

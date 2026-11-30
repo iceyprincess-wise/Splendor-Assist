@@ -15,7 +15,14 @@ import java.util.PriorityQueue
  * app's BUS_DISPATCH / keeper / SHIZUKU_BIND lines never reach the
  * system logcat. The v335 field log has the app side (688 dispatches,
  * 66% no effect) and no system side. No single file had both.
- * GhostLogger merges both streams into one timestamp-ordered file.
+ * GhostLogger merged both streams into one timestamp-ordered file.
+ * P2-DEDUP (2026-11-30): that merge is ENDED by Ed's rule — Ghost
+ * logs SYSTEM side only. The v342 session proved the app tail was a
+ * duplicate, not a second source (3,726 APP lines vs 1,214 SYS in
+ * ghost.log, every APP line already in Splendor_Field_Logs.txt or
+ * stroke_log.txt). The app side stays in the field log, where it
+ * belongs; ghost.log keeps the system stream + gate/toggle
+ * transitions only.
  *
  * Every line written is a real event from one of the two streams or a
  * real gate transition — nothing is synthesised, nothing is guessed.
@@ -62,8 +69,13 @@ object GhostLogCore {
     )
     private val SYSTEM_SUBSTRINGS = arrayOf(
         "Inconsistent event", "dropping inconsistent",
-        "com.assistant.overlay", "Gesture Monitor", "PointerEventDispatcher"
+        "Gesture Monitor", "PointerEventDispatcher"
     )
+    // P2-DEDUP (2026-11-30): "com.assistant.overlay" was in this list,
+    // so the app's OWN logcat lines passed the system filter and landed
+    // in ghost.log as SYS lines — app side smuggled into the system
+    // stream. Ghost is system-only now (Ed's rule); the app side lives
+    // in Splendor_Field_Logs.txt and nowhere else.
 
     fun isGhostSystemLine(line: String): Boolean {
         if (line.isBlank()) return false
@@ -72,23 +84,11 @@ object GhostLogCore {
         return false
     }
 
-    /** App-log lines worth keeping: the dispatch/decision/gate lines
-     * that explain a ghost episode. The field log is chatty (the v335
-     * session wrote ~20k lines); only these tags/substrings merge. */
-    private val APP_SUBSTRINGS = arrayOf(
-        "BUS_DISPATCH", "FRAME_EFFECT", "SHIZUKU_BIND", "SHELL_SERVICE_CONNECTED",
-        "UiExecutionGate", "GK_SAVE", "GK_DIVE", "GK_ZONE_SCAN", "GK_DECISION", "RUSH_OUT",
-        "INTERCEPT", "dispatchGesture", "BACKEND_FALLBACK", "GestureExecutionAuthority",
-        "Gesture blocked", "gesture completed", "gesture cancelled",
-        "TouchSourceDiscriminator", "ActionOutcomeVerifier", "PRESSURE_CALL",
-        "TACKLE-CLOSED", "BEAST-CLOSED", "SLOT-DROP"
-    )
-
-    fun isGhostAppLine(line: String): Boolean {
-        if (line.isBlank()) return false
-        for (s in APP_SUBSTRINGS) if (line.contains(s)) return true
-        return false
-    }
+    // P2-DEDUP (2026-11-30): the app-line filter (APP_SUBSTRINGS /
+    // isGhostAppLine) is DELETED with GhostLogger's AppTail thread.
+    // Ghost logs system side ONLY (Ed's rule). The app side lives in
+    // Splendor_Field_Logs.txt; the v342 ghost.log proved the tail was
+    // a copy, not evidence: 3,726 APP lines vs 1,214 SYS in one file.
 
     /**
      * Parse a logcat threadtime timestamp ("MM-DD HH:MM:SS.mmm") to

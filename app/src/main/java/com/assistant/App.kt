@@ -160,6 +160,7 @@ class App : Application() {
             DeathWatch.install(this)
             com.assistant.diagnostic.TruthLogcatEngine.start()
             com.assistant.diagnostic.GhostLogger.start()
+            com.assistant.diagnostic.EngineLogger.start()
             com.assistant.controlroom.ControlRoomBootstrap.initialize()
             com.assistant.controlroom.AdapterControlRoomSync.start(this)
 
