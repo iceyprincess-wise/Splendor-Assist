@@ -227,6 +227,22 @@ object GestureExecutionAuthority {
         return false
     }
 
+    // EXEC-0 FIX (piece #159): the G4 gate was a black box — its computed
+    // state was never logged anywhere (MatchStateEngine named 0 times in
+    // the v341 logs). Every TOUCH_TRACE now carries the gate inputs, and
+    // the G4 rejection line carries them too. Fail-safe: any read failure
+    // yields "matchState=unavailable", never a throw on the dispatch path.
+    private fun matchStateSnapshot(nowMs: Long): String {
+        return try {
+            val s = MatchStateEngine.current()
+            val upd = try { MatchStateEngine.lastUpdateMs() } catch (_: Throwable) { 0L }
+            val f = try { FrameAssembler.current() } catch (_: Throwable) { null }
+            "matchKnown=${s.known} matchPhase=${s.phase} matchMinute=${s.minute} " +
+                "matchScore=${s.scoreFor}-${s.scoreAgainst} matchAgeMs=${if (upd > 0L) nowMs - upd else -1} " +
+                "frameTrusted=${f?.trusted ?: false} frameAgeMs=${if (f != null) nowMs - f.timestampMs else -1}"
+        } catch (_: Throwable) { "matchState=unavailable" }
+    }
+
     // Logger trace: one TOUCH_TRACE record per gesture, on the existing
     // RuntimeLogger SMART_ASSIST sink (no new logger). Emitted exactly
     // once per gesture: a refusal return, the wrapped-callback outcome,
@@ -245,6 +261,7 @@ object GestureExecutionAuthority {
                 "touchOverlap=${PhysicalTouchState.state(now)} touchAuthorizing=${UserTouchState.isUserTouchAuthorizing()} " +
                 "appGestureActive=${TouchSourceDiscriminator.isAppGestureActive(now)} " +
                 "backend=$backend evidence=$evidence " +
+                matchStateSnapshot(now) + " " +
                 "tsMs=$now uptimeMs=${SystemClock.uptimeMillis()}",
                 "SMART_ASSIST"
             )
@@ -298,7 +315,7 @@ object GestureExecutionAuthority {
         if (!isLiveMatchPlay(System.currentTimeMillis())) {
             rejected.incrementAndGet()
             lastRejectReason = "match-state"
-            RuntimeLogger.log("GestureExecutionAuthority rejected: not live match play (no fresh known match state)", "SMART_ASSIST")
+            RuntimeLogger.log("GestureExecutionAuthority rejected: not live match play (no fresh known match state) " + matchStateSnapshot(System.currentTimeMillis()), "SMART_ASSIST")
             emitTouchTrace(actionId = "none", seq = -1L, state = "rejected", reason = "match-state", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
             return false
         }

@@ -1,5 +1,6 @@
 package com.assistant
 
+import com.assistant.diagnostic.RuntimeLogger
 import com.assistant.diagnostic.registry.PerformanceTelemetryRegistry
 import com.assistant.overlay.interceptor.InterceptionRuntimeRegistry
 import java.util.Locale
@@ -863,12 +864,36 @@ return state
      * engages within one frame of the brake. Brake >= 1 covers LIGHT
      * (1) and HEAVY (2); governor HEAVY always implies brake 2, so no
      * separate HEAVY check is needed.
+     *
+     * #160 (manual boost): also true while the user-armed boost is
+     * active (ManualBoost.isBoostActive()). The boost is a manual brake
+     * — the user said the game is choking — so it drives the same #115
+     * degrade instead of building a second skip: the PostPairReader
+     * pixel scan (the proven 859 ms/frame cost driver) is skipped and
+     * the blob fallback runs. No second degrade exists anywhere; the
+     * transition is logged once, naming the driver.
      */
+    @Volatile private var boostDegradeLogged = false
+
     private fun isVisionDegraded(): Boolean {
-        return try {
+        val brakeDegraded = try {
             val s = PerformanceTelemetryRegistry.currentDeviceState()
             s.executionBrake >= 1 && System.currentTimeMillis() - s.updatedMs < 15_000L
         } catch (_: Throwable) { false }
+        val boostDegraded = try { ManualBoost.isBoostActive() } catch (_: Throwable) { false }
+        if (boostDegraded != boostDegradeLogged) {
+            boostDegradeLogged = boostDegraded
+            try {
+                RuntimeLogger.log(
+                    "MANUAL_BOOST goal-reader degrade " +
+                        (if (boostDegraded) "ON — PostPairReader pixel scan skipped, blob fallback live"
+                        else "OFF — full PostPairReader scan restored") +
+                        " (brakeDegraded=$brakeDegraded)",
+                    "MANUAL_BOOST"
+                )
+            } catch (_: Throwable) { }
+        }
+        return brakeDegraded || boostDegraded
     }
 
     private fun processBallOnly(

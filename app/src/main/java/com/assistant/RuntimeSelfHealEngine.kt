@@ -665,6 +665,27 @@ object RuntimeSelfHealEngine {
 
     private fun checkLoadShed() {
         try {
+            // #160 (manual boost): the trim the purge never delivered.
+            // The old HEAVY>20 s purge killed OTHER processes — an empty
+            // set on this phone, so it freed 0 MB three times in v300
+            // (and #115 removed the call). The pressure is the overlay's
+            // OWN PSS, so the trim frees the overlay's own retained
+            // caches via NonEssentialCacheEvictor (pooled OCR snapshots
+            // + queued routine log lines — no gameplay reader touches
+            // either; the evictor's own allow-list proves it). One trim
+            // per tap, applied on this heal cycle (<= ~5 s after the
+            // tap — the safe window, never on the UI thread); the
+            // evictor's own 60 s floor throttles repeat taps. The freed
+            // total is small by design and the log line says the number.
+            if (ManualBoost.takeTrimRequest()) {
+                val report = try { NonEssentialCacheEvictor.evictIfDue() } catch (_: Throwable) { null }
+                if (report != null) {
+                    try { RuntimeLogger.log("MANUAL_BOOST trim applied at next heal cycle: ${NonEssentialCacheEvictor.logLine(report)}", "MANUAL_BOOST") } catch (_: Throwable) {}
+                    try { System.gc() } catch (_: Throwable) {}
+                } else {
+                    try { RuntimeLogger.log("MANUAL_BOOST trim skipped: evictor 60 s floor (a trim ran <60 s ago)", "MANUAL_BOOST") } catch (_: Throwable) {}
+                }
+            }
             val shed = PerformanceTelemetryRegistry.currentLoadShed()
             if (shed == "HEAVY") {
                 if (heavySinceMs == 0L) heavySinceMs = System.currentTimeMillis()

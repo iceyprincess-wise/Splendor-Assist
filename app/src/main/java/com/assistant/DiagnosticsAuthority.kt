@@ -26,10 +26,12 @@ import java.util.concurrent.atomic.AtomicLong
  * fires it when any degraded reason is present.
  *
  * WHAT SYSTEM VIEW ADDS (plan §5, source 3): (1) whether our pid was
- * frozen — best-effort: the word "frozen" in our
- * `dumpsys activity processes` lines (the freezer state was never
- * verified from the shell, so this is a mention flag + raw lines, not
- * a claimed-precise freezer verdict); (2) whether the input dispatcher
+ * frozen — best-effort: the word "frozen" on OUR package's
+ * `dumpsys activity processes` lines (#162: scoped to our lines — the
+ * old flag fired on any process's frozen line; the actual line is
+ * reported, not just a boolean; the freezer state was never verified
+ * from the shell, so this is a mention flag + raw lines, not a
+ * claimed-precise freezer verdict); (2) whether the input dispatcher
  * was stalled — raw `dumpsys input` lines, no verdict beyond what the
  * lines say; (3) the standby bucket/whitelist as the system computed
  * them — raw `dumpsys deviceidle` lines for our package; (4) the
@@ -52,14 +54,13 @@ import java.util.concurrent.atomic.AtomicLong
  * TruthLogcatEngine (direct file write — NEVER through RuntimeLogger's
  * 256-deep queue, which the tail must not widen or flood).
  *
- * THE :survival LIVE WATCHER is a NAMED FOLLOW-UP, not this piece:
- * the :survival process has never bound the shell service (zero
- * executor callers outside the main process today), and whether
- * bindUserService works from a non-main process with the provider
- * declared multiprocess=false is UNVERIFIED on-device. The named home
- * is WatchdogAdapterService (:survival, already scanning every 15s);
- * the file contract it will write is the same systemview.txt defined
- * here, so DeathWatch needs no change when the watcher lands.
+ * THE :survival LIVE WATCHER (#162): multi-process support is now
+ * enabled in WatchdogAdapterService.onCreate()
+ * (ShizukuProvider.enableMultiProcessSupport(true)), so the :survival
+ * process can bind the shell; on-device proof (a survival-watch
+ * collection in Ed's logs) still waits on Ed's next match. The file
+ * contract it writes is the same systemview.txt defined here, so
+ * DeathWatch needs no change.
  */
 object DiagnosticsAuthority {
 
@@ -77,6 +78,8 @@ object DiagnosticsAuthority {
         val focusLines: List<String>,
         val procLines: List<String>,
         val frozenMentioned: Boolean,
+        /** The actual OUR-package proc line carrying the frozen token, or null. Scoped to our package: the old flag fired on ANY process's frozen line (a frozen third-party app would have made our report say MENTIONED). The raw proc lines are still preserved in the report for manual inspection. */
+        val frozenLine: String?,
         val dispatcherLines: List<String>,
         val standbyLines: List<String>,
         val gamePssKb: Long,
@@ -94,7 +97,7 @@ object DiagnosticsAuthority {
             sb.appendLine("Collected at : " + java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date(collectedMs)))
             sb.appendLine("Trigger      : " + trigger)
             sb.appendLine("Focus        : " + (focusLines.ifEmpty { listOf("?") }.joinToString(" | ")))
-            sb.appendLine("Frozen?      : " + if (frozenMentioned) "MENTIONED in dumpsys activity processes lines" else "not mentioned (freezer state unverified from shell)")
+            sb.appendLine("Frozen?      : " + if (frozenLine != null) "FROZEN token on our process line: $frozenLine" else "not mentioned on our process lines (freezer state unverified from shell)")
             if (procLines.isNotEmpty()) sb.appendLine("Proc lines   : " + procLines.joinToString(" | "))
             sb.appendLine("Dispatcher   : " + (dispatcherLines.ifEmpty { listOf("?") }.joinToString(" | ")))
             sb.appendLine("Standby      : " + (standbyLines.ifEmpty { listOf("?") }.joinToString(" | ")))
@@ -200,7 +203,16 @@ object DiagnosticsAuthority {
             trigger = trigger,
             focusLines = focus,
             procLines = procs,
-            frozenMentioned = procs.any { it.contains("frozen", ignoreCase = true) },
+            // #162 freezer precision: attribute the frozen token ONLY to
+            // our own package's lines. The old any-line check fired on a
+            // frozen third-party app's line (false positive for our pid).
+            // On Ed's phone the token has never appeared on our lines
+            // (all 18 v341 collections: frozen=false), so the verdict
+            // stays "not mentioned" until a real freeze puts the token
+            // on our ProcessRecord line — then the line itself is
+            // reported, not just a boolean.
+            frozenMentioned = procs.any { it.contains("frozen", ignoreCase = true) && it.contains("com.assistant.overlay") },
+            frozenLine = procs.firstOrNull { it.contains("frozen", ignoreCase = true) && it.contains("com.assistant.overlay") },
             dispatcherLines = dispatcher,
             standbyLines = standby,
             gamePssKb = parseTotalPssKb(meminfo),

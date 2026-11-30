@@ -320,6 +320,10 @@ class OverlayService : Service(), ComponentCallbacks2 {
     // N7: throttle for the CAPTURE GATE OVERRIDE witness log (below).
     @Volatile private var lastGateOverrideLogMs = 0L
 
+    // #160 (manual boost): last boost-interval state, so the engage /
+    // release log fires once per transition, never per frame.
+    @Volatile private var lastBoostIntervalState = false
+
     private val captureFrameIntervalMs: Long
         get() {
             val memory = com.assistant.MemoryCaptureGateEngine.recommendedIntervalMs()
@@ -349,6 +353,25 @@ class OverlayService : Service(), ComponentCallbacks2 {
                 if (fresh) when (s.executionBrake) { 2 -> 100L; 1 -> 66L; else -> 0L } else 0L
             } catch (_: Throwable) { 0L }
             val combined = if (brake > 0L) maxOf(memory, brake) else memory
+            // #160 (manual boost): the user-armed boost is a manual brake.
+            // While it is active the in-game interval is max(combined,
+            // 100 ms) — the HEAVY-equivalent rate — so the vision pipeline
+            // admits ~10 fps instead of ~60 fps for the window. D1 note:
+            // the AUTOMATIC memory gate still cannot slow in-game capture
+            // (it caps at 16 ms in-game); only a live :survival brake or
+            // this user-authorized boost can raise it. Evaluated per
+            // frame, so it applies on the next frame gate (the safe
+            // window), never mid-frame. Transition logged once below.
+            val boostActive = try { ManualBoost.isBoostActive() } catch (_: Throwable) { false }
+            val combinedWithBoost = if (boostActive) maxOf(combined, 100L) else combined
+            if (boostActive != lastBoostIntervalState) {
+                lastBoostIntervalState = boostActive
+                try { com.assistant.diagnostic.RuntimeLogger.log(
+                    if (boostActive) "MANUAL_BOOST capture interval 100 ms (boost armed; HEAVY-equivalent, user-authorized)"
+                    else "MANUAL_BOOST capture interval released (boost ended; back to memory/brake interval)",
+                    "MANUAL_BOOST"
+                ) } catch (_: Throwable) {}
+            }
             // P3: off-match rate adapter — lowers the processed-frame
             // interval to 200 ms ONLY while the game is not foreground,
             // and restores the full in-game interval otherwise. Ball
@@ -367,7 +390,7 @@ class OverlayService : Service(), ComponentCallbacks2 {
                 val wasLowered = com.assistant.OffMatchRateAdapter.isLowered()
                 val i = com.assistant.OffMatchRateAdapter.intervalMs(
                     com.assistant.VisionTrust.isGameForeground(),
-                    combined
+                    combinedWithBoost
                 )
                 if (com.assistant.OffMatchRateAdapter.isLowered() != wasLowered) {
                     try { com.assistant.diagnostic.RuntimeLogger.log(
@@ -376,7 +399,7 @@ class OverlayService : Service(), ComponentCallbacks2 {
                     ) } catch (_: Throwable) {}
                 }
                 i
-            } catch (_: Throwable) { combined }
+            } catch (_: Throwable) { combinedWithBoost }
             // N7: in-game the memory brake is capped to 16 ms (at target
             // 60 fps), so a CRITICAL tier changes nothing here — log the
             // ACTUAL effective interval (not a capped guess) so the next

@@ -467,6 +467,36 @@ class ModMenuController(private val context: Context) {
         addOverrideButton("Train Attacking (override)", ControlMappingTrainer.ConfigTab.ATTACKING)
         addOverrideButton("Train Defending (override)", ControlMappingTrainer.ConfigTab.DEFENDING)
 
+        // #161 (User-Guided Room, Ed 2026-11-30): one button at the TOP of
+        // the Mod Menu opens the room that holds the manually-triggered
+        // buttons (Boost Performance, Re-sync Touch, Freeze Snapshot,
+        // Restart Capture). The engines in that room are blind to their
+        // own trigger — the user's tap is the WHEN, the engine keeps the
+        // HOW. FLAG_ACTIVITY_NEW_TASK: the menu runs in the overlay
+        // service context, not an Activity. The Trainer stays where it
+        // is; this button only opens the room.
+        val btnUserGuidedRoom = Button(context).apply {
+            text = "User-Guided Room"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(ACCENT.toColorInt())
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(24, 16, 24, 16)
+            setOnClickListener {
+                try {
+                    val intent = android.content.Intent(context, com.assistant.controlroom.ui.UserGuidedRoomActivity::class.java).apply {
+                        addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                    try { RuntimeLogger.log("MODMENU User-Guided Room button tapped", "USER_GUIDED") } catch (_: Throwable) {}
+                } catch (t: Throwable) {
+                    try { android.widget.Toast.makeText(context, "Could not open User-Guided Room (${t.javaClass.simpleName})", android.widget.Toast.LENGTH_LONG).show() } catch (_: Throwable) {}
+                    try { RuntimeLogger.log("MODMENU User-Guided Room open failed ${t.javaClass.simpleName}", "USER_GUIDED") } catch (_: Throwable) {}
+                }
+            }
+        }
+        contentContainer.addView(btnUserGuidedRoom)
+
         val swSmart = Switch(context).apply {
             text = "Smart Assist Engine"
             setTextColor(Color.WHITE)

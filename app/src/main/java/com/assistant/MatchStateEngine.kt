@@ -19,15 +19,22 @@ import com.assistant.runtime.MatchPhase
  * in FrameAssembler + the contributors reading frame fields they
  * already read. That is the D12 condition, met by construction.
  *
- * Parsing discipline (false positives are worse than no state): an
- * update is accepted ONLY when the same OCR text carries BOTH a
- * score-like "N - N" AND a minute like "67'". A lone number is never
- * a score. A lone minute never moves the score. "FT" / "full time"
- * marks FULLTIME. State only ever moves forward in minute (a parsed
- * minute below the stored one is ignored unless the score also
- * changed — a new half can re-show an early minute after a goal).
- * MatchPhase lives in com.assistant.runtime (RuntimeFrame.kt) — the
- * frame carries it, so the engine uses the same enum, not a copy.
+ * Parsing discipline (false positives are worse than no state): the
+ * minute is the match-only evidence. An apostrophe minute ("67'") is
+ * self-authenticating and is accepted alone (a score in the same tick
+ * is recorded when present, otherwise the previous scoreline is kept).
+ * A colon clock ("67:23" — eFootball's scoreboard format, and the
+ * reason the old score+apostrophe conjunction never fired in two whole
+ * v341 matches) shares its shape with the status-bar wall clock, so it
+ * counts only with a score in the same text. The clock
+ * span is never read as a score, and among several MM:SS spans the one
+ * closest to the score span wins (the scoreboard clock sits next to the
+ * score; the status-bar wall clock sits far from it). A lone score never marks a match.
+ * "FT" / "full time" marks FULLTIME. State only ever moves forward in
+ * minute (a parsed minute below the stored one is ignored unless the
+ * score also changed — a new half can re-show an early minute after a
+ * goal). MatchPhase lives in com.assistant.runtime (RuntimeFrame.kt) —
+ * the frame carries it, so the engine uses the same enum, not a copy.
  */
 data class MatchState(
     val minute: Int = 0,
@@ -40,7 +47,11 @@ data class MatchState(
 object MatchStateEngine {
 
     private val SCORE_REGEX = Regex("(\\d{1,2})\\s*[-:]\\s*(\\d{1,2})")
+    private val SCORE_DASH_REGEX = Regex("(\\d{1,2})\\s*-\\s*(\\d{1,2})")
     private val MINUTE_REGEX = Regex("(\\d{1,3})\\s*['’]")
+    // EXEC-0 FIX (piece #159): eFootball's scoreboard clock is MM:SS
+    // ("67:23"), never "67'" — the old conjunction could never fire.
+    private val CLOCK_REGEX = Regex("(\\d{1,3}):([0-5]\\d)")
     private val FULLTIME_REGEX = Regex("(?i)\\bft\\b|full[- ]?time")
 
     @Volatile private var state = MatchState()
@@ -59,11 +70,39 @@ object MatchStateEngine {
         if (text.isBlank()) return state
         val fulltime = FULLTIME_REGEX.containsMatchIn(text)
         val minuteMatch = MINUTE_REGEX.find(text)
-        val scoreMatch = SCORE_REGEX.find(text)
-        // Both halves of the evidence are required. A score without a
-        // minute is a stray number (odds, stats); a minute without a
-        // score is a stray clock.
-        if (scoreMatch == null || minuteMatch == null) {
+        val clockMatches = CLOCK_REGEX.findAll(text).toList()
+        // Score: prefer a dash-separated score ("0 - 0"). The general
+        // pattern also matches a clock ("67:23" reads as 67-23), so any
+        // candidate overlapping a clock span is skipped, and the >15
+        // guard still applies. A bare wall clock ("17:19") can therefore
+        // never pose as a score.
+        val scoreMatch = SCORE_DASH_REGEX.findAll(text).firstOrNull { m ->
+            scoreOk(m, clockMatches)
+        } ?: SCORE_REGEX.findAll(text).firstOrNull { m -> scoreOk(m, clockMatches) }
+        // Clock: the scoreboard clock sits next to the score; the
+        // status-bar wall clock sits far from it — pick the clock span
+        // closest to the score span, not the first MM:SS in the text.
+        val clockMatch = scoreMatch?.let { s ->
+            clockMatches.minByOrNull { c ->
+                // Distance to the score span, doubled so the tie-break
+                // below cannot reorder it; on a tie prefer the clock
+                // AFTER the score — the scoreboard clock follows the score
+                // in OCR text order, the status-bar wall clock precedes it.
+                val d = if (c.range.last < s.range.first) s.range.first - c.range.last
+                else if (s.range.last < c.range.first) c.range.first - s.range.last
+                else 0
+                d * 2 + if (c.range.last < s.range.first) 1 else 0
+            }
+        } ?: clockMatches.firstOrNull()
+        // Minute: an apostrophe minute ("67'") is self-authenticating and
+        // is accepted alone. A colon clock ("67:23") shares its shape with
+        // the status-bar wall clock, so it counts only with a score in the
+        // same text (second factor).
+        val minute = minuteMatch?.groupValues?.get(1)?.toIntOrNull()
+            ?: if (clockMatch != null && scoreMatch != null) {
+                clockMatch.groupValues[1].toIntOrNull()
+            } else null
+        if (minute == null) {
             if (fulltime && state.known) {
                 val done = state.copy(phase = MatchPhase.FULLTIME)
                 state = done
@@ -72,11 +111,11 @@ object MatchStateEngine {
             }
             return state
         }
-        val minute = minuteMatch.groupValues[1].toIntOrNull() ?: return state
         if (minute < 0 || minute > 120) return state
-        val forGoals = scoreMatch.groupValues[1].toIntOrNull() ?: return state
-        val againstGoals = scoreMatch.groupValues[2].toIntOrNull() ?: return state
-        if (forGoals > 15 || againstGoals > 15) return state
+        // No score in this tick: keep the previous scoreline (an
+        // apostrophe minute alone still proves live play).
+        val forGoals = scoreMatch?.groupValues?.get(1)?.toIntOrNull() ?: state.scoreFor
+        val againstGoals = scoreMatch?.groupValues?.get(2)?.toIntOrNull() ?: state.scoreAgainst
         val prev = state
         // Minute must not run backwards within the same scoreline —
         // OCR misreads a digit far more often than the clock rewinds.
@@ -99,6 +138,18 @@ object MatchStateEngine {
         state = next
         lastUpdatedMs = System.currentTimeMillis()
         return next
+    }
+
+    /** A score candidate is usable when it does not overlap any clock span
+     * and both goal counts pass the >15 guard. */
+    private fun scoreOk(m: MatchResult, clocks: List<MatchResult>): Boolean {
+        if (clocks.any { c ->
+                m.range.first <= c.range.last && c.range.first <= m.range.last
+            }
+        ) return false
+        val f = m.groupValues[1].toIntOrNull() ?: return false
+        val a = m.groupValues[2].toIntOrNull() ?: return false
+        return f <= 15 && a <= 15
     }
 
     fun reset() {

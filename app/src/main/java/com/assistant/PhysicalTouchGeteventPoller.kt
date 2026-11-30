@@ -48,24 +48,72 @@ object PhysicalTouchGeteventPoller {
 
     fun isRunning(): Boolean = running.get()
 
+    private val TOUCH_NAME_TOKENS = arrayOf(
+        "touch", "fts", "focaltech", "synaptics", "goodix", "atmel",
+        "elan", "ilitek", "novatek", "chipone", "touchscreen"
+    )
+
     private fun discoverDevice(): String? {
-        return try {
-            val r = ShizukuShellExecutor.runCommand(arrayOf("getevent", "-p"), 5_000L)
-            if (!r.ok) return null
-            // `getevent -p` prints one block per device: a line "add device N:
-            // /dev/input/eventX" followed by capability lines. Pick the first
-            // device whose block mentions the touchscreen absolute axes.
-            var current: String? = null
-            for (line in r.stdout.lines()) {
-                val t = line.trim()
-                if (t.startsWith("add device")) {
-                    current = t.substringAfter(":").trim().split(" ").lastOrNull()
-                } else if (current != null && t.contains("ABS_MT_POSITION_X")) {
-                    return current
+        // EXEC-0 FIX (piece #159): discovery ran once, found nothing on the
+        // Redmi 15C, and never retried — the poller was dead for the whole
+        // session and physical touch stayed UNKNOWN on all 1,892 traces.
+        // Retry boundedly (3 attempts, 2 s apart) and log the discovered
+        // device list on failure, so the next failure is diagnosable.
+        var lastStdout = ""
+        for (attempt in 0 until 3) {
+            try {
+                val r = ShizukuShellExecutor.runCommand(arrayOf("getevent", "-p"), 5_000L)
+                if (r.ok) {
+                    lastStdout = r.stdout
+                    val found = parseTouchDevice(r.stdout)
+                    if (found != null) return found
+                }
+            } catch (_: Throwable) { }
+            if (attempt < 2) {
+                try { Thread.sleep(2_000L) } catch (_: InterruptedException) { return null }
+            }
+        }
+        try {
+            val summary = lastStdout.lines()
+                .filter { it.trim().startsWith("add device") || it.trim().startsWith("name:") }
+                .joinToString(" | ") { it.trim() }.take(500)
+            com.assistant.diagnostic.RuntimeLogger.log("GETEVENT discovery failed after 3 attempts; devices=[$summary]; physical touch UNKNOWN", "SMART_ASSIST")
+        } catch (_: Throwable) { }
+        return null
+    }
+
+    // Parse one `getevent -p` dump. First device whose block lists a
+    // touchscreen absolute axis (POSITION_X, TRACKING_ID or SLOT — some
+    // dumps omit POSITION_X); fallback: first device whose name matches
+    // a known touch-controller token. Pure string parsing — no I/O.
+    // Public-method names are unchanged (ensureRunning/stop/isRunning);
+    // the room piece (#161) calls them by their current names.
+    private fun parseTouchDevice(stdout: String): String? {
+        val order = mutableListOf<String>()
+        val names = mutableMapOf<String, String>()
+        val axes = mutableSetOf<String>()
+        var current: String? = null
+        for (line in stdout.lines()) {
+            val t = line.trim()
+            if (t.startsWith("add device")) {
+                current = t.substringAfter(":").trim().split(" ").lastOrNull()
+                if (current != null && !order.contains(current)) order.add(current)
+            } else if (current != null) {
+                if (t.startsWith("name:")) {
+                    names[current] = t.substringAfter(":").trim().trim('"')
+                } else if (t.contains("ABS_MT_POSITION_X") || t.contains("ABS_MT_TRACKING_ID") ||
+                    t.contains("ABS_MT_SLOT")
+                ) {
+                    axes.add(current)
                 }
             }
-            null
-        } catch (_: Throwable) { null }
+        }
+        order.firstOrNull { axes.contains(it) }?.let { return it }
+        order.firstOrNull { p ->
+            val n = names[p]?.lowercase(java.util.Locale.ROOT) ?: ""
+            TOUCH_NAME_TOKENS.any { n.contains(it) }
+        }?.let { return it }
+        return null
     }
 
     private fun runLoop() {

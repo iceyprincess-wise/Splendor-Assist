@@ -8,6 +8,7 @@ import com.assistant.diagnostic.registry.AdapterHealthRegistry
 import com.assistant.diagnostic.registry.AdapterHealthSnapshot
 import com.assistant.diagnostic.AdapterSignalBus
 import com.assistant.survival.AdapterStatusRegistry
+import rikka.shizuku.ShizukuProvider
 
 import android.app.Service
 import android.content.Context
@@ -198,9 +199,11 @@ class WatchdogAdapterService : Service() {
     // existing ensureShellBound() (#114 path, never throws, ≤250 ms wait,
     // 5 s cooldown) because nothing in :survival ever binds otherwise.
     // Fail-open: an unbound shell skips the poll (collect() logs the
-    // skip); a failed bind is UNVERIFIED on-device (bindUserService
-    // from :survival with ShizukuProvider multiprocess=false) until Ed's
-    // next match + logs prove it. Runs on markerCheckExecutor (daemon,
+    // skip). #162: multi-process support is now enabled in onCreate()
+    // (ShizukuProvider.enableMultiProcessSupport(true)) — the v341
+    // failure (bind never succeeding in :survival) is fixed in code;
+    // on-device proof (a survival-watch collection in Ed's logs) waits
+    // on Ed's next match. Runs on markerCheckExecutor (daemon,
     // off the looper) — never on the frame path, never a popup, never a
     // re-authorization.
     private fun pollSystemViewFromSurvival() {
@@ -275,6 +278,25 @@ class WatchdogAdapterService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // #162: :survival shell bind — the ShizukuProvider exists only in
+        // the main process (manifest multiprocess=false, verbatim from the
+        // Shizuku-API README). A non-main process must call
+        // ShizukuProvider.enableMultiProcessSupport(true) before any
+        // Shizuku API use (README: "For multi-process applications, you
+        // need to call ShizukuProvider.enableMultiProcessSupport() in
+        // every process which needs to use Shizuku API"; the pinned
+        // provider 13.1.5 signature takes the boolean). Without it
+        // Shizuku.pingBinder() is dead here, ensureShellBound() never
+        // binds, and every survival-watch poll skips — proven by the
+        // v341 logs ("DIAG_SYSTEM_VIEW skipped: shell service not bound
+        // (trigger=survival-watch)" every ~60 s). Guarded, never throws;
+        // the bind attempt itself stays bounded by ensureShellBound().
+        // On-device proof (a survival-watch collection in Ed's logs)
+        // still waits on Ed's next match.
+        try {
+            ShizukuProvider.enableMultiProcessSupport(true)
+            RuntimeLogger.log("SHIZUKU_MULTIPROCESS_SUPPORT enabled in :survival (pid=" + android.os.Process.myPid() + ")", "WATCHDOG")
+        } catch (_: Throwable) { }
         RuntimeLogger.log("WatchdogAdapterService started - ACTIVE GUARDIAN", "ADAPTER")
         AdapterHealthRegistry.initialize(this)
         NodeNotificationHub.attach(this, "adapter_watchdog")

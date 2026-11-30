@@ -67,6 +67,12 @@ object CaptureAuthority {
     private const val SCREENCAP_POLL_MS = 900L
     private const val STARTUP_GRACE_MS = 30_000L
     private const val HEAL_RETRY_MS = 30_000L
+    // #162 token-absent observability: the never-started check is
+    // silent unless it fires, so an on-device test cannot prove the
+    // check ran at all. Log the check's inputs at most every 30 s
+    // while no frame has arrived (the monitor ticks every 2 s — an
+    // unthrottled line would spam the log 30x/min).
+    private const val TOKEN_CHECK_LOG_MS = 30_000L
     private const val SCREENCAP_TIMEOUT_MS = 8_000L
     private const val SCREENCAP_PATH = "/sdcard/Splendor-Assist/screencap.png"
     // Switch-back discriminator: backend 1 flows at ~20 fps (~40 frames per
@@ -87,6 +93,7 @@ object CaptureAuthority {
     @Volatile private var screencapSinceMs = 0L
     @Volatile private var lastHealRetryMs = 0L
     @Volatile private var lastScreencapLogMs = 0L
+    @Volatile private var lastTokenCheckLogMs = 0L
     @Volatile private var screencapFailures = 0L
     private var monitorThread: Thread? = null
     private var pollThread: Thread? = null
@@ -209,10 +216,22 @@ object CaptureAuthority {
                     // The batch-8 hole: never started, no token, game may
                     // already be foreground. The 30 s grace mirrors the
                     // self-heal agent's startup grace (slowest start 23 s).
-                    if (now - startedMs > STARTUP_GRACE_MS &&
-                        OverlayService.captureState() == OverlayService.CaptureState.IDLE &&
-                        OverlayService.savedProjectionCode == 0
-                    ) {
+                    // #162: log the check's inputs (throttled 30 s) so an
+                    // on-device test can prove the check ran and say why
+                    // it did or did not fire — capture state, saved code,
+                    // grace elapsed. The escalation itself is logged by
+                    // setBackend() when it fires.
+                    val graceElapsedMs = now - startedMs
+                    val capState = try { OverlayService.captureState() } catch (_: Throwable) { null }
+                    val savedCode = try { OverlayService.savedProjectionCode } catch (_: Throwable) { -1 }
+                    val graceOk = graceElapsedMs > STARTUP_GRACE_MS
+                    val idleOk = capState == OverlayService.CaptureState.IDLE
+                    val noTokenOk = savedCode == 0
+                    if (now - lastTokenCheckLogMs > TOKEN_CHECK_LOG_MS) {
+                        lastTokenCheckLogMs = now
+                        log("CAPTURE_TOKEN_CHECK frame=null graceElapsedMs=$graceElapsedMs/30000 captureState=$capState savedCode=$savedCode escalate=${graceOk && idleOk && noTokenOk}")
+                    }
+                    if (graceOk && idleOk && noTokenOk) {
                         tryEscalateToScreencap("never-started, no token")
                     }
                 } else if (now - frame.timestampMs > MEDIA_PROJECTION_STALE_MS) {
