@@ -390,6 +390,52 @@ class ModMenuController(private val context: Context) {
             orientation = LinearLayout.VERTICAL
         }
 
+        // #153 (Train button, Ed 2026-11-30): on-demand slot training for
+        // the button-config tab on screen, at the TOP of the Mod Menu. The
+        // automatic "train complete" popup never appeared in v336 (the
+        // trainer never saw the config page that session), and Ed will not
+        // rely on something he cannot see — so the button is the trigger
+        // and it reports what happened on EVERY tap (Toast + log). It
+        // trains the CURRENT tab only; when the tab cannot be determined
+        // it trains nothing and says so. Manual-only: it never trains on
+        // menu open, and the automatic learning path is untouched.
+        val btnTrainTab = Button(context).apply {
+            text = "Train This Tab"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(ACCENT.toColorInt())
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(24, 16, 24, 16)
+            setOnClickListener {
+                val tabBefore = ControlMappingTrainer.currentConfigTab
+                val result = ControlMappingTrainer.requestManualTrain()
+                val tabName = when (tabBefore) {
+                    ControlMappingTrainer.ConfigTab.ATTACKING -> "Attacking"
+                    ControlMappingTrainer.ConfigTab.DEFENDING -> "Defending"
+                    else -> null
+                }
+                val msg = when (result) {
+                    ControlMappingTrainer.ManualTrainRequest.OK ->
+                        "Training $tabName — watch for confirmation"
+                    ControlMappingTrainer.ManualTrainRequest.NOT_ON_CONFIG_PAGE ->
+                        "Open the button-config page first (Settings → Play Settings → button configuration)"
+                    ControlMappingTrainer.ManualTrainRequest.TAB_UNKNOWN ->
+                        "Could not tell which tab is showing — training nothing. Move the menu off the tabs and try again."
+                    ControlMappingTrainer.ManualTrainRequest.TAB_STALE ->
+                        "Tab reading is stale — wait a moment on the config page and try again."
+                    ControlMappingTrainer.ManualTrainRequest.ALREADY_TRAINED ->
+                        "Already trained — all 4 buttons learned."
+                }
+                try {
+                    android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+                } catch (_: Throwable) {}
+                try {
+                    RuntimeLogger.log("MODMENU Train button tapped result=$result tab=$tabBefore", "TRAINER")
+                } catch (_: Throwable) {}
+            }
+        }
+        contentContainer.addView(btnTrainTab)
+
         val swSmart = Switch(context).apply {
             text = "Smart Assist Engine"
             setTextColor(Color.WHITE)

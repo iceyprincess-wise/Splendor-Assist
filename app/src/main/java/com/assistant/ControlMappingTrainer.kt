@@ -514,6 +514,94 @@ object ControlMappingTrainer {
     @Volatile private var trainingSignalled = false
     @Volatile private var lastTrainingPageLogMs = 0L
 
+    // #153 (Train button, Ed 2026-11-30): which button-config tab is on
+    // screen. The four slot discs sit in the SAME positions on both tabs
+    // (that is why the per-frame probe cannot tell them apart), but the
+    // tab pills do not: the active pill is light gray (lum ~175) and the
+    // inactive pill is dark gray (lum ~110) on the 1600x720 reference
+    // screenshots (~/workspace/defence-training-screens/). The gap is
+    // ~65, so a 30-point gap is decisive with 2x margin. Both pills
+    // must also read grayish and inside [70, 230] — a Mod Menu panel
+    // dragged over a pill reads dark background (~10-20) and must yield
+    // UNKNOWN, never a wrong tab. The tab is re-detected on every
+    // SETTINGS frame; the Train button reads the last detection.
+    enum class ConfigTab { UNKNOWN, ATTACKING, DEFENDING }
+
+    private const val TAB_ATTACK_NX = 0.372f
+    private const val TAB_ATTACK_NY = 0.139f
+    private const val TAB_DEFEND_NX = 0.647f
+    private const val TAB_DEFEND_NY = 0.139f
+    private const val TAB_BRIGHTNESS_GAP = 30
+    private const val TAB_PILL_LUM_MIN = 70
+    private const val TAB_PILL_LUM_MAX = 230
+    private const val TAB_STALE_MS = 2000L
+    private const val MANUAL_TRAIN_TIMEOUT_MS = 10_000L
+
+    @Volatile var currentConfigTab: ConfigTab = ConfigTab.UNKNOWN; private set
+    @Volatile private var lastTabProbeMs = 0L
+    private var lastTabLogged = ConfigTab.UNKNOWN
+
+    // #153: manual training session (Mod Menu Train button). The button
+    // ARMS the session for the tab on screen; the per-frame SETTINGS
+    // probe does the work over the next frames (same green-disc hit
+    // signal as the automatic path — a pressed/occluded button is not
+    // green, so it cannot count a hit; that IS the no-touch gate, and a
+    // separate isTouching() refusal at tap time would make the button
+    // unusable because the tap itself is a touch). Completion raises a
+    // take-once event naming the tab (consumed by OverlayService, which
+    // shows the tab-naming Toast). The automatic done event is
+    // suppressed while a manual session is active so Ed never gets two
+    // Toasts for one training.
+    enum class ManualTrainRequest { OK, NOT_ON_CONFIG_PAGE, TAB_UNKNOWN, TAB_STALE, ALREADY_TRAINED }
+
+    data class ManualTrainResult(val tab: ConfigTab, val trained: Int, val missing: List<Int>, val cancelled: Boolean)
+
+    @Volatile private var manualTrainTab: ConfigTab = ConfigTab.UNKNOWN
+    @Volatile private var manualTrainStartedMs = 0L
+    private val manualTrainHits = IntArray(5)
+    @Volatile private var manualTrainDone: ManualTrainResult? = null
+
+    /** The Train button's entry point: arm a manual session for the tab on screen, or refuse visibly. */
+    fun requestManualTrain(): ManualTrainRequest {
+        if (uiMode != UiMode.SETTINGS) return ManualTrainRequest.NOT_ON_CONFIG_PAGE
+        val tab = currentConfigTab
+        if (tab == ConfigTab.UNKNOWN) return ManualTrainRequest.TAB_UNKNOWN
+        if (System.currentTimeMillis() - lastTabProbeMs > TAB_STALE_MS) return ManualTrainRequest.TAB_STALE
+        if (trainedSlots() >= 4) return ManualTrainRequest.ALREADY_TRAINED
+        manualTrainTab = tab
+        manualTrainStartedMs = System.currentTimeMillis()
+        for (s in SLOTS) manualTrainHits[s.id] = 0
+        try {
+            com.assistant.diagnostic.RuntimeLogger.log(
+                "TRAINING-MANUAL requested tab=$tab trainedSlots=${trainedSlots()}",
+                "TRAINER"
+            )
+        } catch (_: Throwable) { }
+        return ManualTrainRequest.OK
+    }
+
+    /** Take-once manual-training completion (tab + count + missing). Consumed by OverlayService. */
+    fun takeManualTrainDoneEvent(): ManualTrainResult? {
+        val r = manualTrainDone
+        manualTrainDone = null
+        return r
+    }
+
+    private fun finishManualTrain(cancelled: Boolean) {
+        val tab = manualTrainTab
+        manualTrainTab = ConfigTab.UNKNOWN
+        val missing = SLOTS.filter { slotHits[it.id] < 3 }.map { it.id }
+        val trained = 4 - missing.size
+        if (!cancelled) trainingSignalled = true
+        manualTrainDone = ManualTrainResult(tab, trained, missing, cancelled)
+        try {
+            com.assistant.diagnostic.RuntimeLogger.log(
+                "TRAINING-DONE tab=$tab manual=true trained=$trained/4 missing=${missing.joinToString(",")} cancelled=$cancelled hits=${SLOTS.joinToString(",") { "${it.id}:${manualTrainHits[it.id]}" }}",
+                "TRAINER"
+            )
+        } catch (_: Throwable) { }
+    }
+
     /** Take-once event: true once when training completes on the button-config page. Consumed by OverlayService. */
     fun takeTrainingDoneEvent(): Boolean {
         if (!trainingDonePending) return false
@@ -580,6 +668,59 @@ object ControlMappingTrainer {
     private fun isGreen() = probeBuffer[1] > probeBuffer[0] + 8 && probeBuffer[1] > probeBuffer[2] + 8
     private fun isGray() = kotlin.math.abs(probeBuffer[0] - probeBuffer[1]) <= 14 && kotlin.math.abs(probeBuffer[1] - probeBuffer[2]) <= 14 && probeBuffer[0] in 110..215
     private fun isBlue() = probeBuffer[2] > probeBuffer[0] + 50 && probeBuffer[2] > 140
+
+    // #153: patch luminance for the tab pills. A single pixel can sit on
+    // a text glyph or a JPEG artifact, so average 5 points (centre +
+    // 4 at +/-0.015) and return the average RGB. Null when no point
+    // probes (out of bounds / short buffer).
+    private fun probePatchRgb(b: ByteBuffer, w: Int, h: Int, stride: Int, nx: Float, ny: Float, pixelStride: Int): IntArray? {
+        var r = 0; var g = 0; var bl = 0; var n = 0
+        val offsets = arrayOf(Pair(0f, 0f), Pair(0.015f, 0f), Pair(-0.015f, 0f), Pair(0f, 0.015f), Pair(0f, -0.015f))
+        for ((dx, dy) in offsets) {
+            if (probe(b, w, h, stride, nx + dx, ny + dy, pixelStride)) {
+                r += probeBuffer[0]; g += probeBuffer[1]; bl += probeBuffer[2]; n++
+            }
+        }
+        if (n == 0) return null
+        return intArrayOf(r / n, g / n, bl / n)
+    }
+
+    // #153: which tab pill is highlighted. Both pills must read grayish
+    // and inside [TAB_PILL_LUM_MIN, TAB_PILL_LUM_MAX] (a menu panel over
+    // a pill reads dark background and yields UNKNOWN); then the
+    // brighter pill by more than TAB_BRIGHTNESS_GAP wins. Called on
+    // SETTINGS frames only; logs only when the tab changes.
+    private fun detectConfigTab(b: ByteBuffer, w: Int, h: Int, stride: Int, pixelStride: Int) {
+        val now = System.currentTimeMillis()
+        val attack = probePatchRgb(b, w, h, stride, TAB_ATTACK_NX, TAB_ATTACK_NY, pixelStride)
+        val defend = probePatchRgb(b, w, h, stride, TAB_DEFEND_NX, TAB_DEFEND_NY, pixelStride)
+        val next: ConfigTab = if (attack == null || defend == null) {
+            ConfigTab.UNKNOWN
+        } else {
+            val aLum = (attack[0] + attack[1] + attack[2]) / 3
+            val dLum = (defend[0] + defend[1] + defend[2]) / 3
+            val aGray = kotlin.math.abs(attack[0] - attack[1]) <= 20 && kotlin.math.abs(attack[1] - attack[2]) <= 20
+            val dGray = kotlin.math.abs(defend[0] - defend[1]) <= 20 && kotlin.math.abs(defend[1] - defend[2]) <= 20
+            when {
+                !aGray || !dGray -> ConfigTab.UNKNOWN
+                aLum !in TAB_PILL_LUM_MIN..TAB_PILL_LUM_MAX || dLum !in TAB_PILL_LUM_MIN..TAB_PILL_LUM_MAX -> ConfigTab.UNKNOWN
+                aLum - dLum > TAB_BRIGHTNESS_GAP -> ConfigTab.ATTACKING
+                dLum - aLum > TAB_BRIGHTNESS_GAP -> ConfigTab.DEFENDING
+                else -> ConfigTab.UNKNOWN
+            }
+        }
+        currentConfigTab = next
+        lastTabProbeMs = now
+        if (next != lastTabLogged) {
+            lastTabLogged = next
+            try {
+                com.assistant.diagnostic.RuntimeLogger.log(
+                    "TRAINING-TAB tab=$next attackLum=${if (attack == null) "?" else (attack[0] + attack[1] + attack[2]) / 3} defendLum=${if (defend == null) "?" else (defend[0] + defend[1] + defend[2]) / 3}",
+                    "TRAINER"
+                )
+            } catch (_: Throwable) { }
+        }
+    }
 
     /**
      * UserIntentVision pixel read: the RGB at normalized coords, or
@@ -670,8 +811,13 @@ object ControlMappingTrainer {
         // button-config page session (a missed frame inside settings
         // does NOT — the page is still up, only a non-config frame).
         if (next != UiMode.SETTINGS) configPageActive = false
+        // #153: leaving the settings page cancels an armed manual
+        // session (visible cancel, not a silent drop).
+        if (next != UiMode.SETTINGS && manualTrainTab != ConfigTab.UNKNOWN) finishManualTrain(cancelled = true)
         if (next == UiMode.SETTINGS) {
             settingsFrames.incrementAndGet()
+            // #153: re-detect the tab pill highlight on every settings frame.
+            detectConfigTab(buffer, w, h, rowStride, pixelStride)
             val hitThisFrame = BooleanArray(5)
             for (s in SLOTS) {
                 // D7: search around the RESOLVED centre, not the stale
@@ -724,7 +870,11 @@ object ControlMappingTrainer {
                         )
                     } catch (_: Throwable) { }
                 }
-                if (!trainingSignalled && SLOTS.all { configPageHits[it.id] >= 3 }) {
+                // #153: the automatic done event is suppressed while a
+                // manual session is active — the manual event (which
+                // names the tab) is the confirmation for that session,
+                // so Ed never gets two Toasts for one training.
+                if (!trainingSignalled && manualTrainTab == ConfigTab.UNKNOWN && SLOTS.all { configPageHits[it.id] >= 3 }) {
                     trainingSignalled = true
                     trainingDonePending = true
                     try {
@@ -733,6 +883,20 @@ object ControlMappingTrainer {
                             "TRAINER"
                         )
                     } catch (_: Throwable) { }
+                }
+            }
+            // #153: manual Train-button session. Reuses this frame's
+            // hitThisFrame (same green-disc signal as the automatic
+            // path — a pressed/occluded button is not green and cannot
+            // count). Completes when all 4 slots are trained; times out
+            // after MANUAL_TRAIN_TIMEOUT_MS with a visible partial result.
+            if (manualTrainTab != ConfigTab.UNKNOWN) {
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - manualTrainStartedMs > MANUAL_TRAIN_TIMEOUT_MS) {
+                    finishManualTrain(cancelled = true)
+                } else {
+                    for (s in SLOTS) if (hitThisFrame[s.id]) manualTrainHits[s.id]++
+                    if (SLOTS.all { slotHits[it.id] >= 3 }) finishManualTrain(cancelled = false)
                 }
             }
             lastMove = "settings-training"
@@ -885,6 +1049,13 @@ object ControlMappingTrainer {
 
     fun reset() {
         uiMode = UiMode.UNKNOWN
+        // #153: a reset clears the manual session and the last tab
+        // reading (a stale tab must not arm a training after reset).
+        manualTrainTab = ConfigTab.UNKNOWN
+        manualTrainDone = null
+        currentConfigTab = ConfigTab.UNKNOWN
+        lastTabProbeMs = 0L
+        lastTabLogged = ConfigTab.UNKNOWN
         // NEXT-FIX (2026-11-29): training is a learned device fact
         // (persisted) and survives reset() — like engine credit. The
         // old line zeroed slotHits / slotX / slotY here, which wiped

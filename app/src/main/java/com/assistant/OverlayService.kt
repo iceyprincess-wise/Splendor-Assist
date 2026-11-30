@@ -819,6 +819,31 @@ class OverlayService : Service(), ComponentCallbacks2 {
                         }
                     } catch (_: Throwable) { }
                 }
+                // #153 (Train button): the manual completion carries the
+                // tab name — the confirmation Ed asked to SEE. Consumed
+                // per frame like the automatic event above, in the same
+                // frame the trainer raises it (observe() runs just above).
+                val manualDone = com.assistant.ControlMappingTrainer.takeManualTrainDoneEvent()
+                if (manualDone != null) {
+                    val tabName = when (manualDone.tab) {
+                        com.assistant.ControlMappingTrainer.ConfigTab.ATTACKING -> "Attacking"
+                        com.assistant.ControlMappingTrainer.ConfigTab.DEFENDING -> "Defending"
+                        else -> "?"
+                    }
+                    val msg = if (!manualDone.cancelled && manualDone.missing.isEmpty()) {
+                        "$tabName trained — all 4 slots learned."
+                    } else {
+                        "$tabName training stopped — ${manualDone.trained}/4 slots (missing: ${manualDone.missing.joinToString(",")}). Tap Train to retry."
+                    }
+                    try {
+                        com.assistant.diagnostic.RuntimeLogger.log("TRAINING-DONE tab=${manualDone.tab} manual=true trained=${manualDone.trained}/4 missing=${manualDone.missing} cancelled=${manualDone.cancelled}", "TRAINER")
+                    } catch (_: Throwable) { }
+                    try {
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            android.widget.Toast.makeText(applicationContext, msg, android.widget.Toast.LENGTH_LONG).show()
+                        }
+                    } catch (_: Throwable) { }
+                }
                 stage("observe", t0); t0 = System.nanoTime()
                 com.assistant.VisionCore.process(normalized)
                 stage("visionCore", t0); t0 = System.nanoTime()
