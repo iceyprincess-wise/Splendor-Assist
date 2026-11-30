@@ -159,6 +159,7 @@ class App : Application() {
         if (isMainProcess) {
             DeathWatch.install(this)
             com.assistant.diagnostic.TruthLogcatEngine.start()
+            com.assistant.diagnostic.GhostLogger.start()
             com.assistant.controlroom.ControlRoomBootstrap.initialize()
             com.assistant.controlroom.AdapterControlRoomSync.start(this)
 
