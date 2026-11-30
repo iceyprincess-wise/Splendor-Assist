@@ -531,7 +531,25 @@ object ControlMappingTrainer {
     private const val TAB_ATTACK_NY = 0.139f
     private const val TAB_DEFEND_NX = 0.647f
     private const val TAB_DEFEND_NY = 0.139f
-    private const val TAB_BRIGHTNESS_GAP = 30
+    // #155: gap 30 -> 15. The reference stills measure ~65, but Ed's
+    // LIVE screen reads 32 then 18 across two frames 66 ms apart
+    // (v337 stroke 02:53:57.698/.764: attackLum 181/172, defendLum
+    // 149/154) — the live inactive pill reads far brighter than the
+    // stills, so a 30-point gap sits inside the noise and one frame
+    // flips the tab to UNKNOWN while it is visibly on screen. 15
+    // clears both live readings (32 and 18); the vote below is what
+    // stops a single noisy frame from deciding anything.
+    private const val TAB_BRIGHTNESS_GAP = 15
+    // #155: stabilise the tab over frames. A single frame's reading
+    // flickers (see above); the STABLE tab is the majority of the
+    // last TAB_VOTE_WINDOW per-frame readings (>= TAB_VOTE_MAJORITY).
+    // A real tab switch flips after 3 frames of the new tab; covered
+    // pills flip to UNKNOWN after 3 UNKNOWN frames; a split vote
+    // keeps the previous stable tab (hysteresis — never flip on a
+    // tie). First confirmation needs 3 frames (~200 ms at the
+    // observed ~15 Hz SETTINGS rate).
+    private const val TAB_VOTE_WINDOW = 5
+    private const val TAB_VOTE_MAJORITY = 3
     private const val TAB_PILL_LUM_MIN = 70
     private const val TAB_PILL_LUM_MAX = 230
     private const val TAB_STALE_MS = 2000L
@@ -540,6 +558,10 @@ object ControlMappingTrainer {
     @Volatile var currentConfigTab: ConfigTab = ConfigTab.UNKNOWN; private set
     @Volatile private var lastTabProbeMs = 0L
     private var lastTabLogged = ConfigTab.UNKNOWN
+    // #155: rolling window of the last per-frame tab readings (see
+    // detectConfigTab). Only the stable majority reaches
+    // currentConfigTab; a single flicker frame never flips it.
+    private val tabVotes = ArrayDeque<ConfigTab>()
 
     // #153: manual training session (Mod Menu Train button). The button
     // ARMS the session for the tab on screen; the per-frame SETTINGS
@@ -709,13 +731,35 @@ object ControlMappingTrainer {
                 else -> ConfigTab.UNKNOWN
             }
         }
-        currentConfigTab = next
+        // #155: the per-frame reading is a VOTE, not the tab. It is
+        // appended to the rolling window and the STABLE tab is the
+        // majority (>= TAB_VOTE_MAJORITY of the last TAB_VOTE_WINDOW
+        // readings); a split vote keeps the previous stable tab. So
+        // the v337 flicker (ATTACKING gap 32, then UNKNOWN gap 18,
+        // 66 ms apart) can no longer flip a visible tab to UNKNOWN
+        // — with gap 15 both frames vote ATTACKING, and even a frame
+        // that votes UNKNOWN is outvoted. A genuinely covered pill
+        // votes UNKNOWN every frame and flips the stable tab after
+        // 3 frames, so the TAB_UNKNOWN refusal still works — it just
+        // needs a real absence, not one noisy frame.
+        tabVotes.addLast(next)
+        while (tabVotes.size > TAB_VOTE_WINDOW) tabVotes.removeFirst()
+        val aVotes = tabVotes.count { it == ConfigTab.ATTACKING }
+        val dVotes = tabVotes.count { it == ConfigTab.DEFENDING }
+        val uVotes = tabVotes.count { it == ConfigTab.UNKNOWN }
+        val stable: ConfigTab = when {
+            aVotes >= TAB_VOTE_MAJORITY -> ConfigTab.ATTACKING
+            dVotes >= TAB_VOTE_MAJORITY -> ConfigTab.DEFENDING
+            uVotes >= TAB_VOTE_MAJORITY -> ConfigTab.UNKNOWN
+            else -> currentConfigTab
+        }
+        currentConfigTab = stable
         lastTabProbeMs = now
-        if (next != lastTabLogged) {
-            lastTabLogged = next
+        if (stable != lastTabLogged) {
+            lastTabLogged = stable
             try {
                 com.assistant.diagnostic.RuntimeLogger.log(
-                    "TRAINING-TAB tab=$next attackLum=${if (attack == null) "?" else (attack[0] + attack[1] + attack[2]) / 3} defendLum=${if (defend == null) "?" else (defend[0] + defend[1] + defend[2]) / 3}",
+                    "TRAINING-TAB tab=$stable attackLum=${if (attack == null) "?" else (attack[0] + attack[1] + attack[2]) / 3} defendLum=${if (defend == null) "?" else (defend[0] + defend[1] + defend[2]) / 3}",
                     "TRAINER"
                 )
             } catch (_: Throwable) { }
@@ -1054,6 +1098,9 @@ object ControlMappingTrainer {
         manualTrainTab = ConfigTab.UNKNOWN
         manualTrainDone = null
         currentConfigTab = ConfigTab.UNKNOWN
+        // #155: a reset clears the vote window too, so a stale
+        // majority cannot arm a training after reset.
+        tabVotes.clear()
         lastTabProbeMs = 0L
         lastTabLogged = ConfigTab.UNKNOWN
         // NEXT-FIX (2026-11-29): training is a learned device fact
