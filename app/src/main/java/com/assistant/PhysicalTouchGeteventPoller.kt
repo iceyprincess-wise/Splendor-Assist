@@ -6,19 +6,57 @@ import java.util.concurrent.atomic.AtomicBoolean
  * G1 — getevent reader for PhysicalTouchState. Works through the EXISTING
  * one-shot ShizukuShellExecutor.runCommand() contract (no new AIDL, no
  * streaming): each iteration runs ONE blocking poll that returns on the
- * next touch event or after 5 s idle, so one binder call per event.
- *   timeout 5 getevent -lt -c 1 <device>
+ * next touch events or after 5 s idle, so one binder call per burst.
+ *   timeout 5 getevent -lt -c 200 <device>
  * Device discovery (no hardcoded /dev/input/eventN — the node differs
  * per device): `getevent -p` once at start; first device whose block
- * lists ABS_MT_POSITION_X (touchscreen) wins. If discovery fails, the
+ * lists a touchscreen absolute axis wins. If discovery fails, the
  * poller never starts and the state stays UNKNOWN (fail-closed).
- * `timeout` is toybox on Android — UNVERIFIED on Ed's phone; if the
- * command errors, the poller backs off, logs, and reports UNKNOWN.
- * Cost: one fork + one binder call per touch event (the `input` backend
+ * `timeout` is toybox on Android — PROVEN present on Ed's phone by
+ * the 2026-12-01 log: the poller ran all session with zero
+ * "GETEVENT poll failed x3" lines, so `timeout 5 getevent` executes
+ * and returns 124 on idle expiry as designed.
+ * Cost: one fork + one binder call per burst (the `input` backend
  * already costs 114–281 ms/call on this phone, so this is the same
  * order — but it runs on a daemon thread, never on the dispatch path).
  * Started from ShizukuShellExecutor.onServiceConnected (shell bound),
  * stopped on disconnect / binder-dead (see G1d). Never on the main thread.
+ *
+ * ROOT CAUSE (diagnosis from the 2026-12-01 log + code trace — on-device
+ * proof of the discovered node and first raw getevent line is UNVERIFIED
+ * until the next log, which this file now prints once), v345, 00:34–00:48,
+ * 894 physical=UNKNOWN traces, downSrc=none upSrc=none, geteventAlive=true,
+ * 0 DOWN / 0 UP ever, ghost storm 00:37:47–49 with 10 real MIUIInput DOWN
+ * events the poller never saw) — the poller was blind by construction, two halves:
+ *  (1) `-c 1` reads exactly ONE input_event per invocation and the
+ *      process then exits. A finger DOWN is a BURST (ABS_MT_SLOT,
+ *      ABS_MT_TRACKING_ID, ABS_MT_POSITION_X/Y, BTN_TOUCH, SYN_REPORT),
+ *      and BTN_TOUCH is near the END of that burst, not the first
+ *      event. The one event `-c 1` grabs is the burst's first event
+ *      (SLOT/TRACKING_ID), which the old parser ignored; the rest of
+ *      the burst — including BTN_TOUCH — is dropped in the respawn gap,
+ *      because evdev only buffers events for a process that has the
+ *      device OPEN at the moment the event fires. No reader open =
+ *      event lost forever. So BTN_TOUCH DOWN/UP could never match.
+ *  (2) DOWN detection depended ENTIRELY on BTN_TOUCH. Many MT
+ *      touchscreens never emit BTN_TOUCH at all — only ABS_MT_* — so
+ *      even a perfect reader would see no DOWN. The old parser also
+ *      ignored ABS_MT_TRACKING_ID with a live id (finger down) and
+ *      ABS_MT_POSITION_X (a position report only exists while a
+ *      finger is down).
+ * FIX (this file only): `-c 200` so one invocation captures whole
+ * bursts; [parsePollLine] accepts BTN_TOUCH DOWN/UP (labelled and
+ * numeric forms), TRACKING_ID live-id = DOWN / ffffffff = UP, and
+ * POSITION_X = DOWN (a later MOVE re-asserts DOWN even if the DOWN
+ * burst itself fell in a respawn gap). Discovery now also matches the
+ * toybox hex ABS codes (0035 POSITION_X, 0036 POSITION_Y, 0039
+ * TRACKING_ID, 002f SLOT), which `getevent -p` prints instead of the
+ * symbolic names the old parser looked for — the old parser could
+ * only find a touchscreen by name fallback, and could pick a
+ * wrong "touch"-named non-touch device (e.g. touchkeys) listed first.
+ * The discovered device and the first raw poll line are now logged
+ * once, so the next on-device log names the node and the exact
+ * getevent format instead of leaving both to guesswork.
  */
 object PhysicalTouchGeteventPoller {
 
@@ -26,6 +64,7 @@ object PhysicalTouchGeteventPoller {
     private val threadStarted = AtomicBoolean(false)
     @Volatile private var device: String? = null
     @Volatile private var consecutiveFailures = 0
+    @Volatile private var firstRawLogged = false
 
     fun ensureRunning() {
         if (!ShizukuShellExecutor.isShellServiceBound()) return
@@ -52,6 +91,9 @@ object PhysicalTouchGeteventPoller {
         "touch", "fts", "focaltech", "synaptics", "goodix", "atmel",
         "elan", "ilitek", "novatek", "chipone", "touchscreen"
     )
+
+    /** Toybox `getevent -p` ABS hex codes for a touchscreen (0003 = EV_ABS). */
+    private val TOUCH_AXIS_HEX_CODES = setOf("002f", "0035", "0036", "0039")
 
     private fun discoverDevice(): String? {
         // EXEC-0 FIX (piece #159): discovery ran once, found nothing on the
@@ -83,21 +125,31 @@ object PhysicalTouchGeteventPoller {
     }
 
     // Parse one `getevent -p` dump. First device whose block lists a
-    // touchscreen absolute axis (POSITION_X, TRACKING_ID or SLOT — some
-    // dumps omit POSITION_X); fallback: first device whose name matches
-    // a known touch-controller token. Pure string parsing — no I/O.
+    // touchscreen absolute axis wins; fallback: first device whose name
+    // matches a known touch-controller token. Pure string parsing — no I/O.
+    // Axes are matched BOTH ways because the dump format differs by
+    // getevent build: toybox prints hex codes under `ABS (0003):`
+    // (002f SLOT, 0035 POSITION_X, 0036 POSITION_Y, 0039 TRACKING_ID)
+    // while older toolbox builds print the symbolic names — the old
+    // parser only knew the symbolic names, so on toybox it could never
+    // match on axes and fell through to the name guess, which can pick
+    // a wrong "touch"-named non-touch device (e.g. touchkeys) listed
+    // before the real touchscreen. Public (not private) so the harness
+    // can call it directly; behaviour for callers is unchanged.
     // Public-method names are unchanged (ensureRunning/stop/isRunning);
     // the room piece (#161) calls them by their current names.
-    private fun parseTouchDevice(stdout: String): String? {
+    fun parseTouchDevice(stdout: String): String? {
         val order = mutableListOf<String>()
         val names = mutableMapOf<String, String>()
         val axes = mutableSetOf<String>()
         var current: String? = null
+        var inAbsSection = false
         for (line in stdout.lines()) {
             val t = line.trim()
             if (t.startsWith("add device")) {
                 current = t.substringAfter(":").trim().split(" ").lastOrNull()
                 if (current != null && !order.contains(current)) order.add(current)
+                inAbsSection = false
             } else if (current != null) {
                 if (t.startsWith("name:")) {
                     names[current] = t.substringAfter(":").trim().trim('"')
@@ -105,6 +157,17 @@ object PhysicalTouchGeteventPoller {
                     t.contains("ABS_MT_SLOT")
                 ) {
                     axes.add(current)
+                } else {
+                    // Section header lines look like "ABS (0003): ..." /
+                    // "KEY (0001): ...". Continuation lines under ABS are
+                    // bare hex codes ("0035  : value 0, ...").
+                    val section = Regex("^([A-Z]+) \\([0-9a-fA-F]{4}\\):").find(t)
+                    if (section != null) {
+                        inAbsSection = section.groupValues[1] == "ABS"
+                        if (inAbsSection && hasTouchAxisHexCode(t)) axes.add(current)
+                    } else if (inAbsSection && hasTouchAxisHexCode(t)) {
+                        axes.add(current)
+                    }
                 }
             }
         }
@@ -116,19 +179,68 @@ object PhysicalTouchGeteventPoller {
         return null
     }
 
+    /** True when a `getevent -p` line carries a touchscreen ABS hex code. */
+    private fun hasTouchAxisHexCode(line: String): Boolean {
+        val tokens = line.split(Regex("[^0-9a-fA-F]+")).filter { it.isNotEmpty() }
+        return tokens.any { it.lowercase(java.util.Locale.ROOT) in TOUCH_AXIS_HEX_CODES }
+    }
+
+    /** One parsed touch transition from a single `getevent -lt` line. */
+    enum class PollTouch { DOWN, UP }
+
+    // Parse one `getevent -lt` output line. Public so the harness can
+    // call it directly; the poll loop below is its only production caller.
+    // Accepted DOWN signals (any one asserts DOWN — onGeteventDown is
+    // idempotent, it only refreshes the DOWN timestamp):
+    //  - BTN_TOUCH DOWN (labelled form) or BTN_TOUCH 00000001 (numeric);
+    //  - ABS_MT_TRACKING_ID with a live id (any hex other than ffffffff):
+    //    the first event of a DOWN burst on BTN_TOUCH-less touchscreens;
+    //  - ABS_MT_POSITION_X: a position report only exists while a finger
+    //    is down, so a later MOVE re-asserts DOWN even if the DOWN burst
+    //    itself fell in a respawn gap between poll invocations.
+    // Accepted UP signals: BTN_TOUCH UP / 00000000, or TRACKING_ID
+    // ffffffff (last finger lifted). SLOT alone proves nothing (it
+    // precedes both DOWN and UP bursts) and SYN_REPORT is ignored.
+    fun parsePollLine(line: String): PollTouch? {
+        if (line.contains("BTN_TOUCH")) {
+            if (line.contains(" DOWN") || line.contains(" 00000001")) return PollTouch.DOWN
+            if (line.contains(" UP") || line.contains(" 00000000")) return PollTouch.UP
+            return null
+        }
+        if (line.contains("ABS_MT_TRACKING_ID")) {
+            val value = line.trim().split(Regex("\\s+")).lastOrNull()
+                ?.lowercase(java.util.Locale.ROOT) ?: return null
+            if (value == "ffffffff" || value == "-1") return PollTouch.UP
+            if (value.matches(Regex("[0-9a-f]+"))) return PollTouch.DOWN
+            return null
+        }
+        if (line.contains("ABS_MT_POSITION_X")) return PollTouch.DOWN
+        return null
+    }
+
     private fun runLoop() {
         device = discoverDevice()
         if (device == null) {
             try { com.assistant.diagnostic.RuntimeLogger.log("GETEVENT no touchscreen device found via getevent -p; physical touch UNKNOWN", "SMART_ASSIST") } catch (_: Throwable) {}
             return
         }
+        try { com.assistant.diagnostic.RuntimeLogger.log("GETEVENT device=$device poller started", "SMART_ASSIST") } catch (_: Throwable) {}
         PhysicalTouchState.setGeteventAlive(true)
         while (running.get() && ShizukuShellExecutor.isShellServiceBound()) {
             try {
-                // Blocks until one touch event or 5 s idle. -c 1 makes the
-                // process exit after the first event, so runCommand returns.
+                // Blocks until events arrive or 5 s idle. -c 200 (was -c 1,
+                // old HEAD line 131) captures WHOLE bursts per invocation: a finger DOWN is
+                // ~6-12 input_events and BTN_TOUCH sits near the end of
+                // the burst, so -c 1 could only ever see the burst's first
+                // event (SLOT/TRACKING_ID, ignored by the old parser) and
+                // the rest — BTN_TOUCH included — was dropped in the
+                // respawn gap, because evdev only buffers events for a
+                // process that has the device open when the event fires.
+                // 200 lines is ~14 KB, well within a single runCommand
+                // result, so no truncation is expected; the 5 s `timeout`
+                // still bounds idle.
                 val r = ShizukuShellExecutor.runCommand(
-                    arrayOf("timeout", "5", "getevent", "-lt", "-c", "1", device!!), 6_000L
+                    arrayOf("timeout", "5", "getevent", "-lt", "-c", "200", device!!), 6_000L
                 )
                 if (!r.ok) {
                     // timeout(124) on idle expiry is EXPECTED, not failure:
@@ -145,14 +257,22 @@ object PhysicalTouchGeteventPoller {
                 }
                 consecutiveFailures = 0
                 PhysicalTouchState.setGeteventAlive(true)
+                // First-raw-line log (once per run): the next on-device log
+                // then shows the exact getevent line format on this phone,
+                // settling device-vs-format without guessing. Only the
+                // first non-empty line, so there is no per-event log spam.
+                if (!firstRawLogged) {
+                    firstRawLogged = true
+                    try {
+                        val first = r.stdout.lines().firstOrNull { it.isNotBlank() } ?: ""
+                        com.assistant.diagnostic.RuntimeLogger.log("GETEVENT first-raw device=$device line=[$first]", "SMART_ASSIST")
+                    } catch (_: Throwable) { }
+                }
                 for (line in r.stdout.lines()) {
-                    if (line.contains("BTN_TOUCH")) {
-                        if (line.contains(" DOWN")) PhysicalTouchState.onGeteventDown()
-                        else if (line.contains(" UP")) PhysicalTouchState.onGeteventUp()
-                    } else if (line.contains("ABS_MT_TRACKING_ID") && line.contains("ffffffff")) {
-                        // Last finger lifted (tracking id released) — UP even
-                        // if the BTN_TOUCH line was missed.
-                        PhysicalTouchState.onGeteventUp()
+                    when (parsePollLine(line)) {
+                        PollTouch.DOWN -> PhysicalTouchState.onGeteventDown()
+                        PollTouch.UP -> PhysicalTouchState.onGeteventUp()
+                        null -> { }
                     }
                 }
             } catch (_: InterruptedException) { return }

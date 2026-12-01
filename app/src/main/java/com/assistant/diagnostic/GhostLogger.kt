@@ -337,7 +337,9 @@ object GhostLogger {
                     toggleDetector.poll(
                         GoalkeeperRuntimeState.enabled,
                         InterceptionRuntimeRegistry.enabled,
-                        now
+                        now,
+                        InterceptionRuntimeRegistry.keeperAutonomyEnabled,
+                        InterceptionRuntimeRegistry.interceptionAutonomyEnabled
                     )?.let { merger.offer(now, "TOGGLE", it) }
                 } catch (_: Throwable) {
                 }

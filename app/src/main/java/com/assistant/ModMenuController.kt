@@ -45,6 +45,12 @@ class ModMenuController(private val context: Context) {
         // bypass field, so the in-file SharedPreferences pattern already
         // used here for target_fps is the fitting store.)
         InterceptionRuntimeRegistry.keeperAutonomyEnabled = fpsPreferences.getBoolean("bypass_touch_gate", true)
+        // SPLIT (2026-12-01): INT no-touch autonomy is a separate flag
+        // with its own pref ("interception_autonomy", default true), so a
+        // user who never touches the new switch sees exactly the old
+        // behaviour (both ON) and an existing keeper preference migrates
+        // untouched under its old key.
+        InterceptionRuntimeRegistry.interceptionAutonomyEnabled = fpsPreferences.getBoolean("interception_autonomy", true)
     }
 
     /* Colour tokens: accent #7C4DFF, background #070B14, muted text #9FB3D1 (same values
@@ -307,6 +313,7 @@ class ModMenuController(private val context: Context) {
         statusLine.append(" ROUTED=").append(routed)
         statusLine.append(" EXEC=").append(accepted).append("/").append(rejected)
         statusLine.append(" KPR=").append(onOff(InterceptionRuntimeRegistry.keeperAutonomyEnabled))
+        statusLine.append(" IPR=").append(onOff(InterceptionRuntimeRegistry.interceptionAutonomyEnabled))
         statusLine.append("\n")
         statusLine.append("BUS=").append(busAccepted).append("/").append(busConsumed)
         statusLine.append(" RESV_DROP=").append(resvDrops)
@@ -641,23 +648,44 @@ class ModMenuController(private val context: Context) {
 
         // Phase 0 #3 (PerSourceTouchPolicy): this switch is re-scoped. It used
         // to bypass the touch gate GLOBALLY (every source dispatched without
-        // touch). It now controls ONLY whether the autonomous sources
-        // (KEEPER/INTERCEPTION) may dispatch without touch. SMART_ASSIST
-        // (incl. the OCR pipe) and STUTTER always require touch, and the
-        // switch can no longer bypass them. The SharedPreferences key is
-        // unchanged ("bypass_touch_gate", default true) so an existing user
-        // preference is preserved.
+        // touch). It now controls ONLY whether the GOALKEEPER may dispatch
+        // without touch. SMART_ASSIST (incl. the OCR pipe) and STUTTER
+        // always require touch, and the switch can no longer bypass them.
+        // The SharedPreferences key is unchanged ("bypass_touch_gate",
+        // default true) so an existing user preference is preserved.
+        // SPLIT (2026-12-01): INTERCEPTION has its own switch below
+        // ("INT dispatch without touch", pref "interception_autonomy").
+        // Before the split one switch governed both autonomous sources, so
+        // the log could not tell which source's autonomy caused a ghost
+        // touch. Turning this keeper switch OFF revokes only the keeper's
+        // no-touch right; it does not disable the keeper engine.
         val swTouchGateBypass = Switch(context).apply {
-            text = "Keeper/INT dispatch without touch"
+            text = "Keeper dispatch without touch"
             setTextColor(Color.WHITE)
             isChecked = InterceptionRuntimeRegistry.keeperAutonomyEnabled
             setOnCheckedChangeListener { _, isChecked ->
                 InterceptionRuntimeRegistry.keeperAutonomyEnabled = isChecked
                 fpsPreferences.edit { putBoolean("bypass_touch_gate", isChecked) }
-                RuntimeLogger.log("ModMenu keeperAutonomyEnabled toggled source=ModMenu switch value=$isChecked (now governs autonomous KEEPER/INTERCEPTION only; SMART_ASSIST/STUTTER always require touch; never authorises injection over a live finger)", "SMART_ASSIST")
+                RuntimeLogger.log("ModMenu keeperAutonomyEnabled toggled source=ModMenu switch value=$isChecked (now governs autonomous GOALKEEPER only; SMART_ASSIST/STUTTER always require touch; never authorises injection over a live finger)", "SMART_ASSIST")
             }
         }
         contentContainer.addView(swTouchGateBypass)
+
+        // SPLIT (2026-12-01): the INT half of the old shared
+        // "Keeper/INT dispatch without touch" switch. Same pattern as the
+        // keeper switch above, own flag + own pref, default true so the
+        // split is behaviour-preserving for a user who never touches it.
+        val swIntAutonomy = Switch(context).apply {
+            text = "INT dispatch without touch"
+            setTextColor(Color.WHITE)
+            isChecked = InterceptionRuntimeRegistry.interceptionAutonomyEnabled
+            setOnCheckedChangeListener { _, isChecked ->
+                InterceptionRuntimeRegistry.interceptionAutonomyEnabled = isChecked
+                fpsPreferences.edit { putBoolean("interception_autonomy", isChecked) }
+                RuntimeLogger.log("ModMenu interceptionAutonomyEnabled toggled source=ModMenu switch value=$isChecked (now governs autonomous INTERCEPTION only; SMART_ASSIST/STUTTER always require touch; never authorises injection over a live finger)", "SMART_ASSIST")
+            }
+        }
+        contentContainer.addView(swIntAutonomy)
 
         // RC1 anchor fix (2026-11-24): A/B the joystick origin live.
         // ON = measured centre (Ed's 13 screenshots); OFF = the trained

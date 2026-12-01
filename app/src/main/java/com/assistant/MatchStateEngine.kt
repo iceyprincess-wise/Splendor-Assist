@@ -46,7 +46,13 @@ data class MatchState(
 
 object MatchStateEngine {
 
-    private val SCORE_REGEX = Regex("(\\d{1,2})\\s*[-:]\\s*(\\d{1,2})")
+    // GRACE STALE-SCORE FIX (log 2026-12-01 00:34-00:48, v345): there is NO
+    // colon-score pattern any more. The old SCORE_REGEX ("[-:]") matched
+    // the menu date "Phase 4: 05/11/2026 03:00" as score 4-5 ("4: 05")
+    // with clock 03:00 in the same tick, so a Game Plan / Match History
+    // screen acquired a bogus 4-5 at minute 3. A real eFootball scoreboard
+    // score is dash-separated ("4 - 5"); a colon is always a clock.
+    // Dash-only scores: the colon fallback is deleted, not deprecated.
     private val SCORE_DASH_REGEX = Regex("(\\d{1,2})\\s*-\\s*(\\d{1,2})")
     private val MINUTE_REGEX = Regex("(\\d{1,3})\\s*['’]")
     // EXEC-0 FIX (piece #159): eFootball's scoreboard clock is MM:SS
@@ -99,8 +105,8 @@ object MatchStateEngine {
         // guard still applies. A bare wall clock ("17:19") can therefore
         // never pose as a score.
         val scoreMatch = SCORE_DASH_REGEX.findAll(text).firstOrNull { m ->
-            scoreOk(m, clockMatches)
-        } ?: SCORE_REGEX.findAll(text).firstOrNull { m -> scoreOk(m, clockMatches) }
+            scoreOk(text, m, clockMatches)
+        }
         // Latch a valid score for the clock-only ticks that follow it.
         if (scoreMatch != null) {
             lastScoreFor = scoreMatch.groupValues[1].toIntOrNull() ?: lastScoreFor
@@ -180,9 +186,16 @@ object MatchStateEngine {
         return next
     }
 
-    /** A score candidate is usable when it does not overlap any clock span
-     * and both goal counts pass the >15 guard. */
-    private fun scoreOk(m: MatchResult, clocks: List<MatchResult>): Boolean {
+    /** A score candidate is usable when it does not overlap any clock span,
+     * is not a formation fragment, and both goal counts pass the >15 guard.
+     * GRACE STALE-SCORE FIX: "5-2-3" (formation, log line 7423 "Player to
+     * Watch 104 5-2-3") used to latch as score 5-2, and the next clock-only
+     * tick ("3:43") then applied the latched 5-2 at minute 3. A dash-score
+     * immediately followed by "-<digit>" is a formation chain, never a
+     * scoreline, so it is rejected here — before it can reach the latch. */
+    private fun scoreOk(text: String, m: MatchResult, clocks: List<MatchResult>): Boolean {
+        val after = m.range.last + 1
+        if (after + 1 < text.length && text[after] == '-' && text[after + 1].isDigit()) return false
         if (clocks.any { c ->
                 m.range.first <= c.range.last && c.range.first <= m.range.last
             }
@@ -192,6 +205,12 @@ object MatchStateEngine {
         return f <= 15 && a <= 15
     }
 
+    // GRACE STALE-SCORE FIX: reset() previously had ZERO callers in the
+    // whole tree, so a latched score/minute lived in this process singleton
+    // until the next acquisition overwrote it. App.onCreate now calls it
+    // before RuntimeLogger.initialize() writes SESSION START: a new session
+    // starts unknown / 0-0 until OCR proves otherwise. The 60 s in-session
+    // latch itself is unchanged.
     fun reset() {
         state = MatchState()
         lastUpdatedMs = 0L

@@ -522,9 +522,20 @@ object RuntimeLogger {
         // no59 ITEM 2: grouped short-location format (own Grouper: the
         // chain log is its own stream — see the Grouper comment above).
         synchronized(executionLock) {
+            // GRACE CHAIN-TIMESTAMP FIX (log 2026-12-01): the Grouper prints
+            // its "<timestamp>: <location>:" header only when the location
+            // changes, so all 1,444 BUS rows from one caller carried a
+            // single header timestamp (00:34:34.808) and no per-row time —
+            // the comment above claiming "each line is timestamped" was
+            // false. Every chain row now carries its own wall timestamp
+            // (same clock as Field/engine.log, yyyy-MM-dd HH:mm:ss.SSS)
+            // prepended to the row; all other row fields are byte-identical.
+            // The Grouper header is kept (first row of a location run still
+            // gets it), so the file header survives.
+            val ts = now()
             appendSync(
                 executionChainLog,
-                executionGrouper.format(now(), callerLocation(), "[$stage] $details\n")
+                executionGrouper.format(ts, callerLocation(), "$ts: [$stage] $details\n")
             )
         }
     }

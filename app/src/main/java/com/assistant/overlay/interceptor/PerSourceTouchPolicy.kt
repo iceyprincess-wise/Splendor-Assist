@@ -19,8 +19,11 @@ import com.assistant.execution.ExecutionSource
  *   save/intercept while the user isn't touching. This is the same definition
  *   as SmartAssistAccessibilityEngine.isEmergencySource() and
  *   ContributionRegistry.isEmergencySource(). The user can revoke autonomy
- *   via the ModMenu "bypass_touch_gate" switch: when the switch is OFF, even
- *   these sources require touch. The switch no longer affects any other source.
+ *   per source via the ModMenu switches: GOALKEEPER via the
+ *   "bypass_touch_gate" switch (keeperAutonomyEnabled), INTERCEPTION via
+ *   the "interception_autonomy" switch (interceptionAutonomyEnabled).
+ *   When a source's own switch is OFF, that source requires touch; the
+ *   other source is unaffected. The switches no longer affect any other source.
  * - SMART_ASSIST: REQUIRES touch. This is the main assist lane AND the OCR
  *   pipe (SmartAssistPipeline.createExecutionRequest uses SMART_ASSIST), so an
  *   OCR-triggered swipe with no user touch is now rejected (closes GHOST-6).
@@ -50,16 +53,27 @@ object PerSourceTouchPolicy {
 
     /**
      * Whether a dispatch from [source] requires an authorizing user touch.
-     * Returns false only for the autonomous sources (GOALKEEPER, INTERCEPTION)
-     * while the user has left the ModMenu bypass switch ON.
+     * Returns false only for an autonomous source (GOALKEEPER, INTERCEPTION)
+     * while the user has left that source's own ModMenu autonomy switch ON.
+     * SPLIT (2026-12-01): the two sources no longer share one flag —
+     * GOALKEEPER reads keeperAutonomyEnabled, INTERCEPTION reads
+     * interceptionAutonomyEnabled, so one can be revoked without the other.
      */
     fun requiresTouch(source: ExecutionSource): Boolean {
         return when (source) {
-            ExecutionSource.GOALKEEPER, ExecutionSource.INTERCEPTION -> {
+            ExecutionSource.GOALKEEPER -> {
                 // Autonomous by policy, revocable by the user via the ModMenu
-                // "bypass_touch_gate" switch. Switch ON (default) = autonomous;
-                // switch OFF = even keeper/interception require touch.
+                // "Keeper dispatch without touch" switch (pref
+                // "bypass_touch_gate"). Switch ON (default) = autonomous;
+                // switch OFF = even the keeper requires touch.
                 !InterceptionRuntimeRegistry.keeperAutonomyEnabled
+            }
+            ExecutionSource.INTERCEPTION -> {
+                // Autonomous by policy, revocable by the user via the ModMenu
+                // "INT dispatch without touch" switch (pref
+                // "interception_autonomy"). Switch ON (default) = autonomous;
+                // switch OFF = even interception requires touch.
+                !InterceptionRuntimeRegistry.interceptionAutonomyEnabled
             }
             ExecutionSource.SMART_ASSIST, ExecutionSource.STUTTER -> true
         }
@@ -72,8 +86,8 @@ object PerSourceTouchPolicy {
      * Legs, in order (G3, v341 — leg 3 DELETED, see
      * isAuthorizationSatisfied below):
      * 1. The policy exempts the source ([requiresTouch] false) —
-     *    GOALKEEPER / INTERCEPTION with the ModMenu keeper-autonomy
-     *    switch ON.
+     *    GOALKEEPER / INTERCEPTION with that source's own ModMenu
+     *    autonomy switch ON (keeper / INT split 2026-12-01).
      * 2. The user is authorizing a touch right now
      *    ([UserTouchState.isUserTouchAuthorizing]) — the 500 ms
      *    post-lift retention and 5 s stuck-true cap apply.

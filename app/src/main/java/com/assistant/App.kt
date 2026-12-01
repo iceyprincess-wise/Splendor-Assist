@@ -99,6 +99,14 @@ class App : Application() {
             faultSafe("SplendorStorageRoot", "External storage unavailable. Degraded bootstrap state.")
         }
 
+        // GRACE STALE-SCORE FIX: a new session starts with no match state
+        // known. MatchStateEngine.reset() had zero callers, so the previous
+        // match's latched score/minute survived in this process singleton
+        // until OCR overwrote it. Reset BEFORE initialize() writes the
+        // SESSION START line, so the session marker and the clean state
+        // agree. In-session 60 s latch, Manual Match bypass, FULLTIME and
+        // forgotten-ON behaviour are all unchanged.
+        try { MatchStateEngine.reset() } catch (_: Throwable) { }
         RuntimeLogger.initialize(this)
 
         // L15 (batch 1): restore the persisted VisionConfiguration

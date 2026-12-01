@@ -278,6 +278,12 @@ object GhostLogCore {
      * by time, so every toggle is its own timestamped event line.
      * GK = GoalkeeperRuntimeState.enabled, INT =
      * InterceptionRuntimeRegistry.enabled (the two ModMenu switches).
+     * SPLIT (2026-12-01): KPR = keeper no-touch autonomy
+     * (InterceptionRuntimeRegistry.keeperAutonomyEnabled), IPR = INT
+     * no-touch autonomy (interceptionAutonomyEnabled) — the two halves
+     * of the old shared "Keeper/INT dispatch without touch" switch.
+     * A session now splits by autonomy state too, so the log can tell
+     * which source's autonomy was ON when a ghost touch happened.
      * The first poll emits the baseline state so the session's
      * starting state is on record; every later change emits one line
      * naming what changed. Repeated polls while nothing changes emit
@@ -286,6 +292,8 @@ object GhostLogCore {
     class ToggleTransitionDetector {
         private var lastGk: Boolean? = null
         private var lastInt: Boolean? = null
+        private var lastKpr: Boolean? = null
+        private var lastIpr: Boolean? = null
         private var baselineSuppressed = false
 
         /** #152 defect 3: the v336 session has TWO baselines 6 s apart
@@ -300,22 +308,30 @@ object GhostLogCore {
         }
 
         @Synchronized
-        fun poll(gkEnabled: Boolean, intEnabled: Boolean, nowMs: Long): String? {
+        fun poll(gkEnabled: Boolean, intEnabled: Boolean, nowMs: Long, keeperAutonomy: Boolean, interceptionAutonomy: Boolean): String? {
             val prevGk = lastGk
             val prevInt = lastInt
-            if (prevGk == null || prevInt == null) {
+            val prevKpr = lastKpr
+            val prevIpr = lastIpr
+            if (prevGk == null || prevInt == null || prevKpr == null || prevIpr == null) {
                 lastGk = gkEnabled
                 lastInt = intEnabled
+                lastKpr = keeperAutonomy
+                lastIpr = interceptionAutonomy
                 return if (baselineSuppressed) null
-                else "GHOST_KEEPER_INT GK=${onOff(gkEnabled)} INT=${onOff(intEnabled)} (baseline)"
+                else "GHOST_KEEPER_INT GK=${onOff(gkEnabled)} INT=${onOff(intEnabled)} KPR=${onOff(keeperAutonomy)} IPR=${onOff(interceptionAutonomy)} (baseline)"
             }
-            if (gkEnabled == prevGk && intEnabled == prevInt) return null
+            if (gkEnabled == prevGk && intEnabled == prevInt && keeperAutonomy == prevKpr && interceptionAutonomy == prevIpr) return null
             val changed = ArrayList<String>()
             if (gkEnabled != prevGk) changed.add("GK")
             if (intEnabled != prevInt) changed.add("INT")
+            if (keeperAutonomy != prevKpr) changed.add("KPR")
+            if (interceptionAutonomy != prevIpr) changed.add("IPR")
             lastGk = gkEnabled
             lastInt = intEnabled
-            return "GHOST_KEEPER_INT GK=${onOff(gkEnabled)} INT=${onOff(intEnabled)} (changed: ${changed.joinToString(",")})"
+            lastKpr = keeperAutonomy
+            lastIpr = interceptionAutonomy
+            return "GHOST_KEEPER_INT GK=${onOff(gkEnabled)} INT=${onOff(intEnabled)} KPR=${onOff(keeperAutonomy)} IPR=${onOff(interceptionAutonomy)} (changed: ${changed.joinToString(",")})"
         }
 
         private fun onOff(v: Boolean): String = if (v) "ON" else "OFF"

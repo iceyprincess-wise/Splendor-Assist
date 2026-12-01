@@ -22,6 +22,20 @@ object InterceptionRuntimeRegistry {
     // GestureExecutionAuthority drops every source while a finger is down.
     @Volatile var keeperAutonomyEnabled: Boolean = true
 
+    // SPLIT (2026-12-01, keeper/INT autonomy split): the keeper and
+    // interception no-touch rights are now SEPARATE flags. Before this
+    // split one flag governed both autonomous sources, so the log could
+    // not tell which source's autonomy caused a ghost touch and Ed
+    // could not turn one off while keeping the other. keeperAutonomyEnabled
+    // (above, pref "bypass_touch_gate") governs GOALKEEPER only;
+    // interceptionAutonomyEnabled (here, pref "interception_autonomy",
+    // default true) governs INTERCEPTION only. Both default true, so a
+    // user who never touches the new switch sees exactly the old
+    // behaviour. Turning keeper autonomy OFF disables only the keeper's
+    // no-touch right — it does NOT disable the keeper engine
+    // (GoalkeeperRuntimeState.enabled is a separate switch).
+    @Volatile var interceptionAutonomyEnabled: Boolean = true
+
     @Volatile
     var awareness: Int = 100
 
