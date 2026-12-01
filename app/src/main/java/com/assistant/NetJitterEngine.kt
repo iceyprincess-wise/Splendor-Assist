@@ -15,8 +15,11 @@ package com.assistant
  * so a high-RTT / low-jitter link reads DEGRADED while its jitter is
  * fine; the verdict here answers only "is the link jittery", against
  * the detected carrier's own tolerance (CarrierProfileEngine.jitterTolMs:
- * 8 ms MTN / 10 ms Airtel / 12 ms GENERIC / 15 ms Wi-Fi) — no invented
- * threshold. Two consecutive samples flip the verdict either way, so a
+ * 25 ms MTN / 30 ms Airtel / 40 ms GENERIC / 15 ms Wi-Fi) — no invented
+ * threshold. (Phase 3: the old 8/10/12/15 were the keepAliveSeconds
+ * column, not jitter tolerances — CarrierProfile(name, expectedRttMs,
+ * keepAliveSeconds, jitterToleranceMs).) Two consecutive samples flip
+ * the verdict either way, so a
  * single spike cannot flap it. Log lines fire only on a flip (proof of
  * life, per Ed's doctrine: the verdict is the product, the log is the
  * proof). Live state (jitterMs / verdict / sustainedJittery) is readable
