@@ -97,6 +97,15 @@ class MainActivity : AppCompatActivity() {
     // Permissions room stays reachable from Settings for a later fix.
     private var allFilesPromptShown = false
 
+    // READLOGS-GRANT (2026-12-06, Ed): the READ_LOGS grant is
+    // one-time access, granted EVERY fresh app start — it is not
+    // permanent, and the crash reports prove it was missing ("no
+    // system_server lines — READ_LOGS grant may be missing") because
+    // nothing ever asked for it: ShizukuShellExecutor.grantReadLogs()
+    // had zero callers. Same once-per-instance guard shape as
+    // F-PERMS3 above.
+    private var readLogsPromptShown = false
+
 
     private lateinit var projectionManager: MediaProjectionManager
 
@@ -250,6 +259,7 @@ class MainActivity : AppCompatActivity() {
         // maybePromptAllFilesAccess). Runs only when the pipeline is NOT
         // active — while it runs, its own ALL_FILES stage owns this.
         maybePromptAllFilesAccess()
+        maybePromptReadLogsGrant()
 
         synchronizeApplicationRuntime()
         refreshRoomBulbs()
@@ -622,6 +632,77 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("Later", null)
             .show()
+    }
+
+    // READLOGS-GRANT (2026-12-06, Ed): surface a missing READ_LOGS
+    // grant when the app opens fresh. READ_LOGS is signature|privileged
+    // so only the shell can grant it — ShizukuShellExecutor.grantReadLogs()
+    // runs `pm grant` via Shizuku. The grant is one-time: it must be
+    // asked for on every fresh start, never assumed to persist (a
+    // reinstall wipes it, and the 2026-12-06 crash drop proves it was
+    // missing). Guarded out while the permission pipeline is active
+    // (its stages own the screen then) and while the All files prompt
+    // is still unresolved (never stack two dialogs). Fires at most
+    // once per MainActivity instance — "Not now" never re-prompts in
+    // the same instance; the next fresh start asks again because the
+    // grant is still missing.
+    private fun maybePromptReadLogsGrant() {
+        if (readLogsPromptShown) return
+        if (permissionPipelineActive) return
+        if (com.assistant.ShizukuShellExecutor.isReadLogsGranted(this)) return
+        // Never stack on the All files prompt: if it fired this
+        // instance and storage is still ungranted, its dialog owns
+        // the screen; this prompt gets its turn on the next resume.
+        if (allFilesPromptShown && !android.os.Environment.isExternalStorageManager()) return
+        readLogsPromptShown = true
+        // setCancelable(false): the popup PERSISTS until Ed taps a
+        // button — never flashes away, never dismissed by back press
+        // or a stray touch. That was the reported failure.
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("READ_LOGS Grant")
+            .setMessage("Grant one-time access to read system logs. This is not permanent — it must be granted every time the app starts, so crash reports can include system_server lines. Tap Grant to allow it.")
+            .setCancelable(false)
+            .setPositiveButton("Grant one-time access") { _, _ ->
+                // pm grant can block up to 10s on the Shizuku shell —
+                // never on the main thread. The tap always ends in a
+                // confirmation dialogue, success or failure.
+                Thread {
+                    runCatching { com.assistant.ShizukuShellExecutor.grantReadLogs() }
+                    val granted = com.assistant.ShizukuShellExecutor.isReadLogsGranted(this)
+                    runOnUiThread { showReadLogsGrantResult(granted) }
+                }.start()
+            }
+            .setNegativeButton("Not now", null)
+            .show()
+    }
+
+    // READLOGS-GRANT: the confirmation dialogue after the Grant tap.
+    // Success: "logs have been read". Failure: Shizuku was not
+    // running/authorized, so `pm grant` could not run — Retry
+    // re-attempts the grant, Close leaves it for the next start.
+    private fun showReadLogsGrantResult(granted: Boolean) {
+        if (granted) {
+            androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle("READ_LOGS granted")
+                .setMessage("Logs have been read — crash reports will now include system_server lines.")
+                .setCancelable(false)
+                .setPositiveButton("OK", null)
+                .show()
+        } else {
+            androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle("READ_LOGS grant failed")
+                .setMessage("The grant did not go through — Shizuku may not be running. Start Shizuku and try again, or close and grant it on the next start.")
+                .setCancelable(false)
+                .setPositiveButton("Retry") { _, _ ->
+                    Thread {
+                        runCatching { com.assistant.ShizukuShellExecutor.grantReadLogs() }
+                        val retried = com.assistant.ShizukuShellExecutor.isReadLogsGranted(this)
+                        runOnUiThread { showReadLogsGrantResult(retried) }
+                    }.start()
+                }
+                .setNegativeButton("Close", null)
+                .show()
+        }
     }
 
     // UI-1: the dashboard bulbs. Same live sources the old monospace dump
