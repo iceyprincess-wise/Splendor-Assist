@@ -97,6 +97,25 @@ object ConAIEngine {
     private val metaDecisions = AtomicLong(0L)
     private val metaOverrides = AtomicLong(0L)
 
+    // KEEPER PICK (Fix 3, 2026-12-06): best KEEPER offer by score; an
+    // exact score tie breaks toward the quicker action (shorter
+    // durationHintMs), so the 26 ms panic dive outranks the 28 ms bias
+    // dive when both saturate on the same decision. Pure (no Android,
+    // no I/O); used by both off-ball KEEPER selections in arbitrate().
+    // A tie-break only — whenever scores differ the winner is unchanged.
+    private fun bestKeeper(candidates: List<EngineContribution>): EngineContribution? {
+        var best: EngineContribution? = null
+        for (c in candidates) {
+            if (c.actionClass != ActionClass.KEEPER) continue
+            val b = best
+            if (b == null) { best = c; continue }
+            val s = c.weight * c.authority
+            val bs = b.weight * b.authority
+            if (s > bs || (s == bs && c.durationHintMs < b.durationHintMs)) best = c
+        }
+        return best
+    }
+
     fun arbitrate(
         frame: RuntimeFrame,
         candidates: List<EngineContribution>,
@@ -155,8 +174,7 @@ object ConAIEngine {
             // (dragOutHeld false) the ladder is unchanged: plain
             // weight*authority, BuildUpPress may press.
             val bestDef = if (frame.dragOutHeld) {
-                val keeper = defCandidates.filter { it.actionClass == ActionClass.KEEPER }
-                    .maxByOrNull { it.weight * it.authority }
+                val keeper = bestKeeper(defCandidates)
                 val cover = defCandidates.filter {
                     it.actionClass == ActionClass.DEFEND &&
                         it.defenseMode == DefenseMode.COVER
@@ -180,7 +198,27 @@ object ConAIEngine {
                     if (tackle != null && BeastTackleEngine.window(frame).open) tackle else null
                 keeper ?: pointBlankTackle ?: cover ?: defCandidates.maxByOrNull { it.weight * it.authority }
             } else {
-                defCandidates.maxByOrNull { it.weight * it.authority }
+                // PANIC CARVE-OUT (Fix 3, 2026-12-06): a saturated KEEPER
+                // offer (authority 1.0 = threat priority at/above the
+                // PANIC line, since authority is priority/150 with fluid
+                // 1.0 off-ball) is a save in progress — it outranks a
+                // DEFEND offer whatever the learned multipliers say.
+                // v347 proof: PanicSave contributed saturated (auth 1.0)
+                // on 168 + 305 frames (hos3-1 / hos4-2) yet dispatched
+                // 0 times in 15,128 [Dispatch] lines, because
+                // PanicSave / KeeperBias / ThreatPriority all saturate
+                // at authority 1.0 on the same decision with the same
+                // confidence and all credits 1.0 live, so the score is
+                // decided only by per-class reliability — and any exact
+                // tie breaks by registration order (ThreatPriority 136,
+                // KeeperBias 138, PanicSave 139), against PanicSave.
+                // Same carve-out shape as the dragOutHeld branch above
+                // (D8): KEEPER first, best KEEPER by score. No authority
+                // rewrite, no engine-name matching, no threshold touched.
+                // Falls through to the plain max when no KEEPER is
+                // saturated, so every non-panic frame is unchanged.
+                bestKeeper(defCandidates.filter { it.authority >= 1.0f })
+                    ?: defCandidates.maxByOrNull { it.weight * it.authority }
             }
             if (bestDef != null && bestDef.authority >= 0.25f) {
                 return bestDef
