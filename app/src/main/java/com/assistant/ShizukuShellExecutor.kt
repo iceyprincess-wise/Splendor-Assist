@@ -92,15 +92,29 @@ object ShizukuShellExecutor {
     @Volatile
     private var lastBindAttemptMs = 0L
 
+    /**
+     * Fix 4 (2026-12-06) — retry budget + PARK. The 5 s cooldown alone
+     * let a dead server draw one SHIZUKU_BIND_ATTEMPT every 5 s for a
+     * whole session (493 in hos4-5): 12 attempts at 5 s, then parked
+     * with one quiet probe every 5 min until the binder comes back.
+     * See [ShizukuBindRetryPolicy]. Reset on bind success; unparked by
+     * the binder-received listener below.
+     */
+    private val bindRetryPolicy = ShizukuBindRetryPolicy()
+
     /** Bound for waiting on the daemon shell service to connect (matches both backends). */
     private const val BIND_WAIT_MS = 250L
     private const val BIND_POLL_MS = 10L
 
-    /** Minimum gap between bind attempts (a failed bind is not retried on every call). */
-    private const val BIND_RETRY_COOLDOWN_MS = 5_000L
-
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         binderAlive = true
+        // Fix 4: the server really came back — clear any bind PARK so
+        // the next tryBindNow binds immediately instead of waiting out
+        // the 5 min probe interval. Logged once, only when parked.
+        if (bindRetryPolicy.unpark()) {
+            lastBindAttemptMs = 0L
+            log("SHIZUKU_BIND_UNPARKED reason=binder-received")
+        }
         log("SHIZUKU_BINDER_RECEIVED")
     }
 
@@ -125,6 +139,8 @@ object ShizukuShellExecutor {
             try {
                 shellService = if (service != null) IShellService.Stub.asInterface(service) else null
                 shellServiceBound = shellService != null
+                // Fix 4: a bind succeeded — the retry budget resets.
+                if (shellServiceBound) bindRetryPolicy.recordSuccess()
                 log("SHIZUKU_SHELL_SERVICE_CONNECTED bound=$shellServiceBound")
                 // G1: shell bound is what makes the getevent reader possible.
                 if (shellServiceBound) PhysicalTouchGeteventPoller.ensureRunning()
@@ -331,6 +347,18 @@ object ShizukuShellExecutor {
     }
 
     /**
+     * Fix 4: log SHIZUKU_BIND_PARKED once, on the transition into PARKED.
+     * [ShizukuBindRetryPolicy.recordFailure] returns true exactly then.
+     */
+    private fun recordBindFailureAndLogParkOnce(reason: String) {
+        if (bindRetryPolicy.recordFailure()) {
+            log("SHIZUKU_BIND_PARKED attempts=" + bindRetryPolicy.consecutiveFailures +
+                " nextProbeMs=" + bindRetryPolicy.cooldownMs() +
+                " reason=" + reason + " — restart the Shizuku server to revive; retries resume on binder-received or next probe")
+        }
+    }
+
+    /**
      * Bind the shell UserService when the server is READY and we are not
      * bound — the bridge the v300 session was missing (root cause,
      * 2026-11-29): nothing ever called [bindShellService] after the
@@ -340,18 +368,28 @@ object ShizukuShellExecutor {
      * and [ensureShellBound] (monitor-tick trigger), so the first command —
      * or the first monitor tick — after the server starts binds instead of
      * failing. One attempt in flight at a time, 5 s cooldown
-     * between attempts, at most 250 ms waited. Never throws.
+     * between attempts, at most 250 ms waited. Fix 4: the attempts are
+     * BUDGETED — 12 failures park the retries (one quiet probe every
+     * 5 min, parked state logged once) until the binder comes back.
+     * Never throws.
      */
     private fun tryBindNow(): Boolean {
         if (shellServiceBound) return true
         var attempted = false
         val now = System.currentTimeMillis()
-        if (!bindInFlight.get() && now - lastBindAttemptMs < BIND_RETRY_COOLDOWN_MS) return false
+        if (!bindInFlight.get() && now - lastBindAttemptMs < bindRetryPolicy.cooldownMs()) return false
         if (bindInFlight.compareAndSet(false, true)) {
             try {
                 lastBindAttemptMs = System.currentTimeMillis()
                 log("SHIZUKU_BIND_ATTEMPT pid=" + android.os.Process.myPid() + " alive=" + isBinderAlive() + " permitted=" + isPermissionGranted() + " bound=" + shellServiceBound)
-                if (!isBinderAlive() || !isPermissionGranted()) return false
+                if (!isBinderAlive() || !isPermissionGranted()) {
+                    // Fix 4: dead server — count it toward the park budget.
+                    // bindUserService is never reached on this path, so
+                    // without the budget this line repeats every 5 s
+                    // forever (493x in hos4-5) with zero chance of success.
+                    recordBindFailureAndLogParkOnce("server-dead")
+                    return false
+                }
                 attempted = true
                 bindShellServiceInternal()
             } catch (_: Throwable) {
@@ -372,7 +410,11 @@ object ShizukuShellExecutor {
                 return false
             }
         }
-        if (attempted && !shellServiceBound) log("SHIZUKU_BIND_WAIT_TIMEOUT bound=false")
+        if (attempted && !shellServiceBound) {
+            log("SHIZUKU_BIND_WAIT_TIMEOUT bound=false")
+            // Fix 4: bind sent, service never connected — counts toward the park budget too.
+            recordBindFailureAndLogParkOnce("bind-timeout")
+        }
         return shellServiceBound
     }
 
