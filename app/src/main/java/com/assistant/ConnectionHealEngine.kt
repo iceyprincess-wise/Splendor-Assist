@@ -79,6 +79,32 @@ object ConnectionHealEngine {
     @Volatile var healSuccessCount = 0; private set
     private const val COOLDOWN_MS = 15_000L
 
+    // Fix 2 (NETHEAL logging, 2026-12-06): every heal line ALSO lands in
+    // the exported /sdcard/Splendor-Assist/SplendorHealLog.txt. Root cause
+    // of the missing v347 heal proof: this engine runs ONLY in the
+    // :survival process (PerformanceEngineService, manifest :survival),
+    // and RuntimeLogger routes :survival writes to the process-private
+    // filesDir/internal-field-log.txt — never in the exported zips —
+    // while logcat is never written by log() and Truth_logcat.txt is
+    // SYSLOG-only since P2-DEDUP. So even "ConnectionHealEngine started"
+    // was invisible in all 4 sets. The mirror uses the same direct
+    // single-write O_APPEND append RuntimeSelfHealEngine already uses
+    // for this file (no RuntimeLogger queue, no field-log contention —
+    // the F40-D1 reason background processes stay off the field log).
+    // Fail-open: a storage failure loses only the mirror line.
+    private fun nethealLog(message: String) {
+        RuntimeLogger.log(message, "NETHEAL")
+        try {
+            val ts = java.text.SimpleDateFormat(
+                "yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US
+            ).format(java.util.Date())
+            val file = com.assistant.storage.SplendorStorageRoot.file("SplendorHealLog.txt")
+            java.io.FileOutputStream(file, true).use { fos ->
+                fos.write("$ts: [NETHEAL] $message\n".toByteArray(Charsets.UTF_8))
+            }
+        } catch (_: Throwable) { }
+    }
+
     // Phase 3 seam: a heal reports its outcome per branch instead of
     // returning Unit. SKIPPED means the branch did not run (cooldown, or
     // a branch that does not apply); it is never logged as a success.
@@ -127,12 +153,12 @@ object ConnectionHealEngine {
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build()
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onLost(network: Network) {
-                    RuntimeLogger.log("ConnectionHeal: network LOST — healing", "NETHEAL")
+                    nethealLog("ConnectionHeal: network LOST — healing")
                     healAsync(appCtx)
                 }
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                     if (caps.linkDownstreamBandwidthKbps in 1..500) {
-                        RuntimeLogger.log("ConnectionHeal: bandwidth critical — healing", "NETHEAL")
+                        nethealLog("ConnectionHeal: bandwidth critical — healing")
                         healAsync(appCtx)
                     }
                 }
@@ -141,7 +167,7 @@ object ConnectionHealEngine {
             connectivityManager = cm
             networkCallback = cb
         } catch (t: Throwable) {
-            RuntimeLogger.log("ConnectionHeal: callback failed: ${t.message}", "NETHEAL")
+            nethealLog("ConnectionHeal: callback failed: ${t.message}")
         }
         val t = Thread {
             while (running) {
@@ -151,7 +177,7 @@ object ConnectionHealEngine {
         }
         t.isDaemon = true; t.name = "net-heal"; t.start()
         pollThread = t
-        RuntimeLogger.log("ConnectionHealEngine started", "NETHEAL")
+        nethealLog("ConnectionHealEngine started")
     }
 
     fun stop() {
@@ -186,7 +212,7 @@ object ConnectionHealEngine {
     private fun healAsync(ctx: Context) {
         val t = Thread {
             try { tryHeal(ctx) } catch (t: Throwable) {
-                RuntimeLogger.log("ConnectionHeal: heal thread failed: ${t.message}", "NETHEAL")
+                nethealLog("ConnectionHeal: heal thread failed: ${t.message}")
             }
         }
         t.isDaemon = true; t.name = "net-heal-work"; t.start()
@@ -205,9 +231,8 @@ object ConnectionHealEngine {
         val preQuality = NetProbeEngine.quality
         val now = System.currentTimeMillis()
         if (now - lastHealMs < COOLDOWN_MS) {
-            RuntimeLogger.log(
-                "ConnectionHeal: heal SKIPPED_COOLDOWN (${now - lastHealMs}ms since last, cooldown ${COOLDOWN_MS}ms)",
-                "NETHEAL")
+            nethealLog(
+                "ConnectionHeal: heal SKIPPED_COOLDOWN (${now - lastHealMs}ms since last, cooldown ${COOLDOWN_MS}ms)")
             return HealResult(HealBranch.SKIPPED, HealBranch.SKIPPED,
                 skippedCooldown = true, preRttMs = preRtt, preQuality = preQuality)
         }
@@ -228,25 +253,23 @@ object ConnectionHealEngine {
         val rescan: HealBranch = try {
             val scan = ShizukuShellExecutor.runCommand(arrayOf("cmd", "wifi", "start-scan"))
             if (!scan.ok) {
-                RuntimeLogger.log(
-                    "ConnectionHeal: rescan FAILED start-scan exit=${scan.exitCode} err=${scan.error ?: scan.stderr}",
-                    "NETHEAL")
+                nethealLog(
+                    "ConnectionHeal: rescan FAILED start-scan exit=${scan.exitCode} err=${scan.error ?: scan.stderr}")
                 HealBranch.FAILED
             } else {
                 val list = ShizukuShellExecutor.runCommand(arrayOf("cmd", "wifi", "list-scan-results"))
                 if (!list.ok) {
-                    RuntimeLogger.log(
-                        "ConnectionHeal: rescan FAILED list-scan-results exit=${list.exitCode} err=${list.error ?: list.stderr}",
-                        "NETHEAL")
+                    nethealLog(
+                        "ConnectionHeal: rescan FAILED list-scan-results exit=${list.exitCode} err=${list.error ?: list.stderr}")
                     HealBranch.FAILED
                 } else {
                     val apLines = list.stdout.lines().count { it.isNotBlank() }
-                    RuntimeLogger.log("ConnectionHeal: rescan OK start-scan + list-scan-results lines=$apLines", "NETHEAL")
+                    nethealLog("ConnectionHeal: rescan OK start-scan + list-scan-results lines=$apLines")
                     HealBranch.OK
                 }
             }
         } catch (t: Throwable) {
-            RuntimeLogger.log("ConnectionHeal: rescan FAILED throw ${t.message}", "NETHEAL")
+            nethealLog("ConnectionHeal: rescan FAILED throw ${t.message}")
             HealBranch.FAILED
         }
 
@@ -260,29 +283,28 @@ object ConnectionHealEngine {
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             val net = cm.activeNetwork
             if (net == null) {
-                RuntimeLogger.log("ConnectionHeal: rebind FAILED no active network", "NETHEAL")
+                nethealLog("ConnectionHeal: rebind FAILED no active network")
                 HealBranch.FAILED
             } else {
                 val bound = cm.bindProcessToNetwork(net)
                 if (!bound) {
-                    RuntimeLogger.log("ConnectionHeal: rebind FAILED bindProcessToNetwork returned false", "NETHEAL")
+                    nethealLog("ConnectionHeal: rebind FAILED bindProcessToNetwork returned false")
                     HealBranch.FAILED
                 } else {
-                    RuntimeLogger.log("ConnectionHeal: rebind OK active network rebound", "NETHEAL")
+                    nethealLog("ConnectionHeal: rebind OK active network rebound")
                     HealBranch.OK
                 }
             }
         } catch (t: Throwable) {
-            RuntimeLogger.log("ConnectionHeal: rebind FAILED throw ${t.message}", "NETHEAL")
+            nethealLog("ConnectionHeal: rebind FAILED throw ${t.message}")
             HealBranch.FAILED
         }
 
         if (rebind == HealBranch.OK) healSuccessCount++
         // Outcome, not attempts: the counts are labelled as counters,
         // never printed as a success claim.
-        RuntimeLogger.log(
-            "ConnectionHeal: heal outcome rescan=$rescan rebind=$rebind attempts=$healCount successes=$healSuccessCount preRtt=${preRtt}ms preQuality=$preQuality",
-            "NETHEAL")
+        nethealLog(
+            "ConnectionHeal: heal outcome rescan=$rescan rebind=$rebind attempts=$healCount successes=$healSuccessCount preRtt=${preRtt}ms preQuality=$preQuality")
 
         // Probe hook — no new probe code. One post-heal round on this
         // worker thread (never the ConnectivityManager callback thread):
@@ -294,9 +316,8 @@ object ConnectionHealEngine {
         // is a live post-heal RTT (>= 0) and/or quality != BAD against
         // the pre-heal values above.
         val postRtt = try { NetProbeEngine.rawSample() } catch (_: Throwable) { -1L }
-        RuntimeLogger.log(
-            "ConnectionHeal: post-heal probe rtt=${postRtt}ms pre=${preRtt}ms live=${postRtt >= 0}",
-            "NETHEAL")
+        nethealLog(
+            "ConnectionHeal: post-heal probe rtt=${postRtt}ms pre=${preRtt}ms live=${postRtt >= 0}")
         try { NetProbeEngine.onLinkChanged() } catch (_: Throwable) { }
 
         return HealResult(rescan, rebind,
