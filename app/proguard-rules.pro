@@ -12,8 +12,6 @@
 # core/consumer-rules.pro ("* extends AccessibilityService") plus the
 # manifest service declaration — no app keep is needed.
 -keep class com.assistant.adapter.** extends android.app.Service { *; }
--keep class org.tensorflow.lite.** { *; }
--dontwarn org.tensorflow.lite.**
 
 # #149 (2026-11-29): Shizuku UserService is loaded by the Shizuku server
 # via reflection (tries the (Context) constructor, then the no-arg one)

@@ -9,7 +9,7 @@ object FrameNormalizer {
     data class FrameMetadata(
         // Letter F (item 19): deltaNanos deleted — PROVEN zero readers
         // tree-wide; timestampNanos stays (read live by VisionCore
-        // :144/:219/:236 and TrainedDetectionEngine:319).
+        // :144/:219/:236).
         val timestampNanos: Long,
     )
 

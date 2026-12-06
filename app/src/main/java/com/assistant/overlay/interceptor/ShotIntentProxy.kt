@@ -10,10 +10,10 @@ import kotlin.math.hypot
  * Phase 4, step 1 — ShotIntentProxy (pure Kotlin, no Android, no native).
  *
  * The pose-blocked #8 SUBSTITUTE. Engine #8 (AttackerShotIntentEngine)
- * as originally specified is BLOCKED: TrainedDetectionEngine outputs
- * boxes + class scores only (Ball/Keeper/MyPlayer/OpponentPlayer/
- * Buttons) and NO pose/keypoint/skeleton data exists anywhere in the
- * repo (Adaeze's correction, verified). This proxy produces the
+ * as originally specified is BLOCKED: only boxes + class scores are
+ * available (Ball/Keeper/MyPlayer/OpponentPlayer/Buttons) and NO
+ * pose/keypoint/skeleton data exists anywhere in the repo (Adaeze's
+ * correction, verified). This proxy produces the
  * DetectionFusionEngine.IntentHint that fuse() already accepts
  * (nullable, never required) from ONLY data that already exists:
  * the ball prediction, the frame entities, and the goal mouth.

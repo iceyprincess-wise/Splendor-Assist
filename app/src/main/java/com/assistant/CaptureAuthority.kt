@@ -27,9 +27,8 @@ import java.nio.ByteBuffer
 // The executor is the ONLY shell path: every screencap goes through
 // ShizukuShellExecutor.runCommand. stdout is a String, so a binary PNG must
 // NEVER come through stdout — screencap writes to a file and the app reads
-// the file bytes. The file lives in /sdcard/Splendor-Assist/ (the same dir
-// the TFLite side-load already reads; the manifest holds
-// MANAGE_EXTERNAL_STORAGE).
+// the file bytes. The file lives in /sdcard/Splendor-Assist/
+// (the manifest holds MANAGE_EXTERNAL_STORAGE).
 //
 // What breaks at ~1 fps, and how this piece handles it:
 //  - Staleness: per-backend thresholds (5 s MediaProjection, 15 s screencap).

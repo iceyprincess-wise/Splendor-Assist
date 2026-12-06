@@ -246,7 +246,6 @@ object DashboardInjector {
                     append("Booster: inMatch=").append(com.assistant.FreeBoosterEngine.isInMatch()).append(" matches=").append(com.assistant.FreeBoosterEngine.matchesBoosted).append(" sheds=").append(com.assistant.FreeBoosterEngine.shedsApplied).append(" droppedLines=").append(com.assistant.FreeBoosterEngine.routineLinesDropped).append(" droppedBytes=").append(com.assistant.FreeBoosterEngine.routineBytesDropped).append("\n")
                     append("Vision config: enabled=").append(diagSnap.visionConfiguration.enabled)
                         .append(" blob=").append(diagSnap.visionConfiguration.blobThreshold)
-                        .append(" tflite=").append(diagSnap.visionConfiguration.trainedDetectionEnabled)
                         .append(" trackingEnabled=").append(diagSnap.trackingConfiguration.enabled).append("\n")
                     // GER-D6 (batch 5): the last-accepted-contribution
                     // map was write-only — its first reader. Compact

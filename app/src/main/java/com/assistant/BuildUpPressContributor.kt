@@ -110,7 +110,7 @@ object BuildUpPressContributor : GameplayContributor {
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         // No68-I-D15: `nativeLoaded` can be false while the native library is
-        // loaded (TrainedDetectionEngine marks preprocess unavailable without
+        // loaded (preprocess can be marked unavailable without
         // clearing `nativeReady`), which used to silence this contributor
         // while KickingPosture (isNativeReady-gated) kept working.
         if (!NativeBridge.isNativeReady()) return null
