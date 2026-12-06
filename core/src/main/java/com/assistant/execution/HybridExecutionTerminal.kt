@@ -72,8 +72,7 @@ object HybridExecutionTerminal {
      * coordinates + duration), and WHETHER the bus took it (accepted).
      * The line is built by dispatchLine() (pure, pinned in the no59
      * harness) and written through RuntimeLogger, so it lands in
-     * Splendor_Field_Logs.txt in the item-2 grouped format and in the
-     * LogMirror. Lock order is safe: route() is called under the
+     * Splendor_Field_Logs.txt in the item-2 grouped format. Lock order is safe: route() is called under the
      * ContributionRegistry monitor from offer(), and RuntimeLogger never
      * takes that monitor, so no cycle.
      */

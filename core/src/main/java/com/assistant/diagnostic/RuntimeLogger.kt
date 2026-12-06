@@ -37,22 +37,6 @@ object RuntimeLogger {
     @Volatile
     private var heartbeatLog: File? = null
 
-    @Volatile
-    private var fieldTestLog: File? = null
-
-    // P2-DEDUP (2026-11-30, v342 session proof): was `true`. With it on,
-    // log() mirrored EVERY line into Forensics/fieldtest.log via
-    // forensic() — the v342 session wrote 39,477 fieldtest lines
-    // against 39,478 field lines, 35,039 verbatim-identical. The
-    // field log is the one authentic app-truth source; the mirror
-    // only bought a second copy of it on every log() call (a second
-    // Grouper format + a second batched append on the RuntimeLogIO
-    // thread). Default OFF: fieldtest.log now holds only explicit
-    // forensic() calls (session header etc.). Flip to true only for
-    // a field-test session that explicitly needs the mirror.
-    @Volatile
-    var FIELD_TEST_MODE = false
-
     // F40-D8: the session header (SESSION_START + forensic marker + BOOT
     // line) used to be re-emitted on every initialize() call, so a
     // re-initialisation duplicated the header mid-log. Once per process.
@@ -104,7 +88,7 @@ object RuntimeLogger {
                     try {
                         android.util.Log.w(
                             "RuntimeLogger",
-                            "MONITOR STUCK: global log monitor held > 2000ms; droppedWrites=${droppedWriteCount()} mirrorDropped=${LogMirror.droppedCount()}"
+                            "MONITOR STUCK: global log monitor held > 2000ms; droppedWrites=${droppedWriteCount()}"
                         )
                     } catch (_: Throwable) {
                     }
@@ -115,7 +99,7 @@ object RuntimeLogger {
                         try {
                             android.util.Log.i(
                                 "RuntimeLogger",
-                                "monitor ok; droppedWrites=${droppedWriteCount()} mirrorDropped=${LogMirror.droppedCount()}"
+                                "monitor ok; droppedWrites=${droppedWriteCount()}"
                             )
                         } catch (_: Throwable) {
                         }
@@ -184,7 +168,6 @@ object RuntimeLogger {
                     executionChainLog = File(dir, "execution_chain.log")
                     telemetryLog = File(dir, "telemetry.log")
                     heartbeatLog = File(dir, "heartbeat.log")
-                    fieldTestLog = File(dir, "fieldtest.log")
                 }
             }
         }
@@ -232,11 +215,6 @@ object RuntimeLogger {
 
         writeToAll(
             "\n=== SESSION START: $timestamp | versionName=$versionName versionCode=$versionCode ===$droppedNote\n"
-        )
-
-        forensic(
-            "FORENSIC",
-            "SESSION_START $timestamp versionCode=$versionCode versionName=$versionName"
         )
 
         log(
@@ -311,12 +289,12 @@ object RuntimeLogger {
 
     private const val RETENTION_MS = 10_800_000L
 
-    // The four live forensic logs. The retention sweep must never delete
+    // The three live forensic logs. The retention sweep must never delete
     // these (F40-D5): on a restart after >3h idle they are all older than
     // RETENTION_MS, and deleting them would erase the previous session's
     // death-window record (execution_chain.log) mid-investigation.
     private val LIVE_FORENSIC_FILES = setOf(
-        "execution_chain.log", "telemetry.log", "heartbeat.log", "fieldtest.log"
+        "execution_chain.log", "telemetry.log", "heartbeat.log"
     )
 
     /**
@@ -430,12 +408,11 @@ object RuntimeLogger {
     private val executionGrouper = LogFormat.Grouper()
     private val telemetryGrouper = LogFormat.Grouper()
     private val heartbeatGrouper = LogFormat.Grouper()
-    private val forensicGrouper = LogFormat.Grouper()
 
     // no59 ITEM 4 (file-logging load): Splendor_Field_Logs.txt used to
     // grow WITHOUT BOUND — every RuntimeLogger.log() appended forever
-    // (88 caller files repo-wide) and nothing ever rotated it. LogMirror
-    // (8MB) and FilterEngine (1MB) already rotate; the field log is now
+    // (88 caller files repo-wide) and nothing ever rotated it.
+    // FilterEngine (1MB) already rotates; the field log is now
     // capped the same way. TruthLogcatEngine's tailer already handles a
     // shrunk/rotated source file (it resets its pointer to 0), so a
     // rotation mid-session does not freeze Truth_logcat.txt.
@@ -480,22 +457,13 @@ object RuntimeLogger {
         // no59 ITEM 2: grouped short-location format. The header
         // "<timestamp>: <location>:" is printed only when the location
         // changed since the last main-log line; a repeat prints just
-        // "[$tag] $message". P2 stroke-mirror removal: log() lines no
-        // longer go to LogMirror — stroke_log keeps crash + direct-sampler lines
-        // (FPS/NET/MEM/THRM + NativeBridge failures) only; the field log is the one
-        // authentic app-truth source
+        // "[$tag] $message". The field log is the one authentic
+        // app-truth source
         // and execution_chain.log already carries every BUS_DISPATCH.
         val logEntry = mainGrouper.format(timestamp, callerLocation(), "[$tag] $message\n")
 
         // P2: urgent lines flush to disk immediately, never batched.
         writeToAll(logEntry, isUrgentLog(tag, message))
-
-        if (FIELD_TEST_MODE) {
-            forensic(
-                tag,
-                message
-            )
-        }
     }
 
     // SPLENDOR_P12_A6_SYNC (revised): the chain log is the death-window
@@ -505,7 +473,7 @@ object RuntimeLogger {
     // global @Synchronized monitor: a stalled disk write used to hold the
     // monitor and silence every logging thread at once (total log
     // silence, no crash). A stall now blocks only other execution()
-    // callers; log()/telemetry()/heartbeat()/forensic() keep flowing.
+    // callers; log()/telemetry()/heartbeat() keep flowing.
     // The single FileOutputStream write stays O_APPEND-atomic (FIX #4),
     // so concurrent chain writes cannot interleave bytes, and each line
     // is timestamped, so a reordering between two racing chain writes
@@ -516,9 +484,8 @@ object RuntimeLogger {
         stage:String,
         details:String
     ){
-        // P2 stroke-mirror removal: execution() lines no longer go to
-        // LogMirror — execution_chain.log is the chain record and
-        // already carries every BUS_DISPATCH actionId.
+        // execution() lines go to execution_chain.log — the chain record,
+        // which already carries every BUS_DISPATCH actionId.
         // no59 ITEM 2: grouped short-location format (own Grouper: the
         // chain log is its own stream — see the Grouper comment above).
         synchronized(executionLock) {
@@ -559,18 +526,6 @@ object RuntimeLogger {
         append(
             heartbeatLog,
             heartbeatGrouper.format(now(), callerLocation(), "$details\n")
-        )
-    }
-
-    @Synchronized
-    fun forensic(
-        tag:String,
-        details:String
-    ){
-        // no59 ITEM 2: grouped short-location format (own Grouper).
-        append(
-            fieldTestLog,
-            forensicGrouper.format(now(), callerLocation(), "[$tag] $details\n")
         )
     }
 

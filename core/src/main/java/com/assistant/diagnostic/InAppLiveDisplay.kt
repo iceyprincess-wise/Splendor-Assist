@@ -15,7 +15,7 @@ package com.assistant.diagnostic
  * live display before it re-arms its timer. When the flag is false (the
  * shipped state) each display refreshes exactly ONCE — on open, or on
  * the user's explicit tap — and never polls again. File logging is
- * untouched by this flag: RuntimeLogger, LogMirror, the forensic logs
+ * untouched by this flag: RuntimeLogger, the forensic logs
  * and every other file writer keep writing exactly as before.
  *
  * STOPPED (periodic in-app live displays — each site's re-post is gated
@@ -44,7 +44,7 @@ package com.assistant.diagnostic
  *     was ever there, so there is nothing to stop.
  *
  * STAYS (not displays at all — file logging and engine health loops):
- *   - RuntimeLogger / LogMirror / forensic / deathwatch / heal-log /
+ *   - RuntimeLogger / forensic / deathwatch / heal-log /
  *     filter-report / TruthLogcat file writers (the proof Ed keeps).
  *   - DiagnosticSamplers (5s FPS / 15s net / 30s mem+thermal, file
  *     only, background thread), CrashForensics 10s snapshot monitor

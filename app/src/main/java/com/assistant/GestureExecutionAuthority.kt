@@ -214,21 +214,15 @@ object GestureExecutionAuthority {
     private const val MATCH_STATE_MAX_AGE_MS = 10_000L
 
     private fun isLiveMatchPlay(nowMs: Long): Boolean {
-        // MANUAL MATCH SWITCH (v343, Ed 2026-11-30 ~23:13 WAT): the user
-        // asserted a live match from the Mod Menu inner panel switch.
-        // This bypasses ONLY the OCR match-state proof (known/phase) —
-        // the frame must still be trusted and fresh, and every other
-        // gate in execute() (package, foreground, injection lock,
-        // UiExecutionGate, touch/desync) runs unchanged. The switch is
-        // set while the menu is open; G5 still blocks while the menu
-        // is open, so it takes effect once the menu is closed and play
-        // resumes. OFF path below is the verified latch fix, untouched.
-        // Residual: a forgotten ON admits dispatches until the user
-        // turns it OFF or the process restarts (flag is in-memory
-        // only); FULLTIME does not veto a manual ON — the switch alone
-        // is the assertion, per Ed's direction.
+        // OCR-ONLY GATE (Manual Match switch removed 2026-12-06, Ed):
+        // the engine is pre-warmed before the match; the full engine
+        // is active when OCR detects the match. A live KNOWN state
+        // with a live phase (EARLY/MID/LATE) plus a fresh TRUSTED
+        // frame is live play — no manual bypass exists any more.
+        // FULLTIME is denied on this path (minute >= 90 maps to
+        // FULLTIME, so live stoppage-time play is denied too — known
+        // v1 cost).
         val frame = try { FrameAssembler.current() } catch (_: Throwable) { null }
-        if (frame != null && ManualMatchState.acceptsLivePlay(frame.trusted, nowMs - frame.timestampMs)) return true
         val state = try { MatchStateEngine.current() } catch (_: Throwable) { return false }
         if (!state.known) return false
         if (state.phase != MatchPhase.EARLY && state.phase != MatchPhase.MID &&
@@ -266,7 +260,6 @@ object GestureExecutionAuthority {
             val f = try { FrameAssembler.current() } catch (_: Throwable) { null }
             "matchKnown=${s.known} matchPhase=${s.phase} matchMinute=${s.minute} " +
                 "matchScore=${s.scoreFor}-${s.scoreAgainst} matchAgeMs=${if (upd > 0L) nowMs - upd else -1} " +
-                "manualMatch=${try { ManualMatchState.isMatchLive() } catch (_: Throwable) { false }} " +
                 "frameTrusted=${f?.trusted ?: false} frameAgeMs=${if (f != null) nowMs - f.timestampMs else -1}"
         } catch (_: Throwable) { "matchState=unavailable" }
     }

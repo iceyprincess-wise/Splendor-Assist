@@ -287,10 +287,9 @@ object DeathWatch {
         // mid-match. Best-effort: never let a counter read fail the report.
         val loggingDrops = try {
             "field droppedWrites=" + com.assistant.diagnostic.RuntimeLogger.droppedWriteCount() +
-                " mirror droppedRecords=" + com.assistant.diagnostic.LogMirror.droppedCount() +
                 " heal dropped=" + com.assistant.RuntimeSelfHealEngine.healLogDroppedCount()
         } catch (_: Throwable) {
-            "field droppedWrites=? mirror droppedRecords=? heal dropped=?"
+            "field droppedWrites=? heal dropped=?"
         }
         sb.appendLine("Logging drops : " + loggingDrops)
         if (nativeCrashDetails.isNotBlank()) {

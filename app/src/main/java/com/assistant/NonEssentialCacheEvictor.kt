@@ -1,7 +1,5 @@
 package com.assistant
 
-import com.assistant.diagnostic.LogMirror
-
 /**
  * P4 — Non-Essential Cache Evictor (NonEssentialCacheEvictor).
  *
@@ -19,11 +17,6 @@ import com.assistant.diagnostic.LogMirror
  *     .processBitmapForOCR, via acquire/fill/release — a checked-out
  *     snapshot is never touched, and the next acquire simply allocates
  *     fresh. Freed: up to MAX_POOL_SIZE bitmaps.
- *  2. Stale routine log records queued in LogMirror: records with no
- *     crash waiter (completion == null). Crash-waiter records are
- *     always kept — a crash line is never dropped by this evictor.
- *     Readers: the LogMirror writer thread (file sink only); no
- *     decision reads the queue.
  *
  * Explicitly NOT evicted (negative allow-list — a source pin asserts
  * none of these names appears in this file):
@@ -79,15 +72,7 @@ object NonEssentialCacheEvictor {
             snapshots = SnapshotBufferPool.stats().pooled
             freed += SnapshotBufferPool.evict()
         } catch (_: Throwable) {}
-        var droppedLines = 0L
-        var droppedBytes = 0L
-        try {
-            val dropped = LogMirror.dropQueuedRoutine()
-            droppedLines = dropped.count
-            droppedBytes = dropped.bytes
-            freed += droppedBytes
-        } catch (_: Throwable) {}
-        return EvictionReport(freed, snapshots, droppedLines, droppedBytes)
+        return EvictionReport(freed, snapshots, 0L, 0L)
     }
 
     fun logLine(report: EvictionReport): String =

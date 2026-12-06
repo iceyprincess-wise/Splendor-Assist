@@ -60,7 +60,7 @@ object SelfAuditRegistry {
      * totalNodes. It is now refused. The refusal is deliberately NOT
      * logged: this registry is a leaf object with zero Android
      * dependencies today (pure Kotlin + ConcurrentHashMap), and
-     * pulling RuntimeLogger in would drag file I/O and LogMirror into
+     * pulling RuntimeLogger in would drag file I/O into
      * every update() and break its plain-JVM testability. The caller
      * gets the false return instead; the only caller passes constants.
      */

@@ -541,33 +541,6 @@ class ModMenuController(private val context: Context) {
             val result = try { OverlayService.requestAutoHealSilent() } catch (t: Throwable) { "EXCEPTION:${t.javaClass.simpleName}" }
             "Capture restart requested — auto-heal result=$result"
         }
-        // MANUAL MATCH SWITCH (v343, Ed 2026-11-30 ~23:13 WAT): OCR
-        // is heavy work and often cannot see the score/clock at the
-        // top of the screen, so the EXEC gate starved (5 of 2096 in
-        // v342). This switch is the user's own assertion instead:
-        // ON when a match starts, OFF when the 90 minutes are done.
-        // It is WIRED, not decorative — it toggles the single
-        // ManualMatchState flag that GestureExecutionAuthority reads,
-        // and its state is visible in the label (ON/OFF). Same
-        // panel, same Mod Menu window: no Activity, no Intent.
-        // NOTE: the switch is set while the menu is open, and the
-        // injection lock still blocks dispatches while the menu is
-        // open — it takes effect once the menu is closed and play
-        // resumes. Default OFF; in-memory only, never persisted.
-        val swMatchLive = Switch(context).apply {
-            text = if (ManualMatchState.isMatchLive()) "Match Live: ON" else "Match Live: OFF"
-            setTextColor(Color.WHITE)
-            isChecked = ManualMatchState.isMatchLive()
-            setOnCheckedChangeListener { _, isChecked ->
-                ManualMatchState.setMatchLive(isChecked)
-                text = if (isChecked) "Match Live: ON" else "Match Live: OFF"
-                val msg = if (isChecked) "Match switch ON — app treats play as a live match (turn OFF after the match)"
-                    else "Match switch OFF — match over, OCR match-state gate applies again"
-                try { android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show() } catch (_: Throwable) {}
-                try { RuntimeLogger.log("USER_GUIDED $msg", "USER_GUIDED") } catch (_: Throwable) {}
-            }
-        }
-        userGuidedPanel.addView(swMatchLive)
         val btnUserGuidedRoom = Button(context).apply {
             text = "User-Guided Room ▸"
             setTextColor(Color.WHITE)

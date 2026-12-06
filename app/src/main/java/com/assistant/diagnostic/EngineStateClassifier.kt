@@ -23,8 +23,6 @@ package com.assistant.diagnostic
  */
 enum class EngineState { ACTIVE, IDLE, UNKNOWN }
 
-enum class AdapterState { ACTIVE, STALE, UNKNOWN }
-
 /** Minimal observed shape of a contribution — plain values, no Android types.
  *
  * DETAIL LOCK (Ed, 2026-11-30 ~23:25 WAT — skeletal detail per event):
@@ -136,9 +134,6 @@ object EngineStateClassifier {
     /** An engine is ACTIVE only if it acted within this window. */
     const val ACTIVE_WINDOW_MS = 10_000L
 
-    /** An adapter heartbeat older than this is STALE, not ACTIVE. */
-    const val ADAPTER_FRESH_MS = 30_000L
-
     /**
      * @param prev contribution seen at the previous poll, null if never seen.
      * @param cur contribution seen at this poll, null if the engine never contributed.
@@ -167,11 +162,5 @@ object EngineStateClassifier {
         if (prev == null) return EngineState.ACTIVE to nowMs
         if (cur != prev) return EngineState.ACTIVE to nowMs
         return EngineState.IDLE to lastActMs
-    }
-
-    /** Adapter health from its heartbeat alone — no log line is evidence. */
-    fun classifyAdapter(lastHeartbeatMs: Long, nowMs: Long): AdapterState {
-        if (lastHeartbeatMs <= 0L) return AdapterState.UNKNOWN
-        return if (nowMs - lastHeartbeatMs <= ADAPTER_FRESH_MS) AdapterState.ACTIVE else AdapterState.STALE
     }
 }

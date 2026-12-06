@@ -4,7 +4,6 @@ package com.assistant
 
 import com.assistant.storage.SplendorStorageRoot
 import com.assistant.diagnostic.RuntimeLogger
-import com.assistant.diagnostic.LogMirror
 import com.assistant.execution.DispatchBounds
 import android.content.ComponentCallbacks2
 import android.content.Context
@@ -17,21 +16,6 @@ class App : Application() {
         // FIX #5: Centralized process role suffixes to prevent silent role drift
         const val ROLE_SUFFIX_SURVIVAL = ":survival"
         const val ROLE_SUFFIX_TELEMETRY = ":telemetry"
-    }
-
-    private fun installF47CrashMirror() {
-        val previous = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
-            try {
-                val trace = java.io.StringWriter().also { writer ->
-                    error.printStackTrace(java.io.PrintWriter(writer))
-                }.toString()
-                LogMirror.mirrorCrashAndWait("F47CRASH", "F47CRASH\n$trace")
-            } catch (_: Throwable) {
-                // Crash reporting is best-effort and must not replace the process failure.
-            }
-            try { previous?.uncaughtException(thread, error) } catch (_: Throwable) {}
-        }
     }
 
     private fun getCurrentProcessName(): String {
@@ -69,8 +53,6 @@ class App : Application() {
         // uninstall and never restores from backup) and recreate it
         // empty. Runs before any storage use; fail-open inside.
         SplendorStorageRoot.attach(this)
-        // No65-D10: LogMirror.init() takes no Context any more.
-        LogMirror.init()
         GlobalCrashHandler.install(this)
         ShizukuShellExecutor.registerListeners()
         OverrideStore.initialize(this)
@@ -78,7 +60,6 @@ class App : Application() {
         // NEXT-FIX (2026-11-29): one-time slot training — load the
         // persisted trained slots (if any) before the first frame.
         try { com.assistant.ControlMappingTrainer.initialize(this) } catch (_: Throwable) { }
-        installF47CrashMirror()
         registerComponentCallbacks(object : ComponentCallbacks2 {
             override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {}
             override fun onTrimMemory(level: Int) {}

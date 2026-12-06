@@ -1,7 +1,6 @@
 package com.assistant.diagnostic
 
 import com.assistant.EngineCreditStore
-import com.assistant.diagnostic.registry.AdapterHealthRegistry
 import com.assistant.runtime.GameplayEngineRegistry
 import com.assistant.storage.SplendorStorageRoot
 import java.io.BufferedWriter
@@ -18,8 +17,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * Answers, from live in-process state (NOT from log lines): for each
  * registered engine, is it ACTIVE or IDLE, what did it last do, and when
- * did the logger last see it act. Plus adapter health (performance
- * engines) from AdapterHealthRegistry heartbeats.
+ * did the logger last see it act.
  *
  * PROVEN SOURCE OF TRUTH (live HEAD 3bebb7ce, traced, not assumed):
  * - 65 contributors registered in AppContributorRegistration
@@ -27,8 +25,6 @@ import java.util.concurrent.atomic.AtomicBoolean
  *   runs them once per assembled frame from RuntimeDecisionLoop.onFrame().
  * - GameplayEngineRegistry.lastContributionSnapshot() = the latest
  *   accepted contribution per engine (WHAT it last did, no timestamp).
- * - AdapterHealthRegistry.getAllLive() = per-adapter status +
- *   lastHeartbeat + error/recovery counts (performance engines).
  * - EngineCreditStore.diagnostics() = per-engine credit (outcome memory).
  *
  * HARD CONSTRAINTS (Ed, 2026-11-30):
@@ -41,9 +37,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  *    2,000 ms. No OCR, no per-frame work, no thread per engine, no
  *    per-line file open/write/close (one held BufferedWriter, flush
  *    once per poll). Writes are change-only per engine + one summary
- *    line per poll, plus 3 adapter rows per poll: steady state floor is
- *    4 lines / poll, ~1 MB per 90-minute session (corrected per verifier
- *    Richard; the earlier <100 KB figure was wrong by ~10x).
+ *    line per poll: steady state floor is
+ *    1 line / poll.
  * 3. Observes only. It never decides, never dispatches, never gates.
  *
  * FORMAT LOCK (Ed, 2026-11-30 ~23:25 WAT): plain `.log` TXT,
@@ -246,33 +241,14 @@ object EngineLogger {
                 }
             }
         }
-        // Adapter health (performance engines): heartbeat truth, one row
-        // per adapter per poll is 3 rows — cheap, and heartbeats change.
-        try {
-            for (snap in AdapterHealthRegistry.getAllLive()) {
-                val st = EngineStateClassifier.classifyAdapter(snap.lastHeartbeat, nowMs)
-                sb.append("ENGINE ").append(ts(nowMs)).append(" ADAPTER:")
-                    .append(snap.adapterName).append(' ').append(st)
-                    .append(" lastBeat=").append(if (snap.lastHeartbeat > 0L) "${nowMs - snap.lastHeartbeat}ms" else "never")
-                    .append(" errors=").append(snap.errorCount)
-                    .append(" recoveries=").append(snap.recoveryCount).append('\n')
-            }
-        } catch (_: Throwable) { }
         // One summary line per poll: the whole fleet in one row.
         val cycles = GameplayEngineRegistry.collectCycleCount()
-        // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted — no
-        // load-shed / frame-rate signal exists anymore; the catch
-        // defaults ("?", 0f) are now the values.
-        val loadShed = "?"
-        val fps = 0f
         sb.append("ENGINE SUMMARY ").append(ts(nowMs))
             .append(" cycles=").append(cycles)
             .append(" active=").append(active)
             .append(" idle=").append(idle)
             .append(" unknown=").append(unknown)
-            .append(" registered=").append(names.size)
-            .append(" loadShed=").append(loadShed)
-            .append(" fps=").append(fps).append('\n')
+            .append(" registered=").append(names.size).append('\n')
         w.write(sb.toString())
         w.flush()
     }
