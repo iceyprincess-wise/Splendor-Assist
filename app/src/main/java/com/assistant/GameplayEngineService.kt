@@ -70,7 +70,7 @@ class GameplayEngineService : Service() {
         ignite({ MemoryMonitorEngine.start(this) }, "MemoryMonitorEngine")
         ignite({ InputPriorityEngine.start() }, "InputPriorityEngine")
         ignite({ InputThermalEliminatorEngine.start(this) }, "InputThermalEliminatorEngine")
-        ignite({ InputVsyncEliminatorEngine.start(this) }, "InputVsyncEliminatorEngine")
+        ignite({ InputVsyncEliminatorEngine.start() }, "InputVsyncEliminatorEngine")
         ignite({ OomAdaptiveThrottleEngine.start() }, "OomAdaptiveThrottleEngine")
         ignite({ PerformanceScheduler.start(this) }, "PerformanceScheduler")
 

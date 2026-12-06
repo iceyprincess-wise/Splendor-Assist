@@ -282,12 +282,12 @@ class ActiveGestureController(
             pressureMap.rows.coerceAtLeast(1)
         val pressureCellX =
             (
-                (telemetry.ballX.coerceIn(0f, captureWidthSafe) / captureWidthSafe) *
+                (earlyScene.trackedBallX.coerceIn(0f, captureWidthSafe) / captureWidthSafe) *
                 pressureColumnsSafe
             ).toInt().coerceIn(0, pressureColumnsSafe - 1)
         val pressureCellY =
             (
-                (telemetry.ballY.coerceIn(0f, captureHeightSafe) / captureHeightSafe) *
+                (earlyScene.trackedBallY.coerceIn(0f, captureHeightSafe) / captureHeightSafe) *
                 pressureRowsSafe
             ).toInt().coerceIn(0, pressureRowsSafe - 1)
         val visionPressure =
@@ -328,7 +328,7 @@ class ActiveGestureController(
             if(goalFrameDetected)
                 (
                     kotlin.math.abs(
-                        telemetry.goalkeeperX - goalCenterX
+                        scene.goalkeeperX - goalCenterX
                     ) / goalWidth
                 ).coerceIn(0f,2f)
             else
@@ -425,7 +425,7 @@ class ActiveGestureController(
                 passingGraphScore +
                 shootingLaneScore +
                 crossingLaneScore +
-                telemetry.confidence +
+                scene.confidence +
                 (1f - (goalkeeperVisionBias * 0.5f).coerceIn(0f,1f))
             ).coerceIn(0f,8f) / 8f
 
@@ -528,15 +528,15 @@ class ActiveGestureController(
         ).toFloat()
         val movementAngleDegrees = if (rawAngleDegrees.isNaN() || rawAngleDegrees.isInfinite()) 0f else rawAngleDegrees
         val safeAngleRatio = if (angle.isNaN() || angle.isInfinite()) 0f else (kotlin.math.abs(angle) / 180f).coerceIn(0f, 1f)
-        val safeConfidence = if (telemetry.confidence.isNaN() || telemetry.confidence.isInfinite()) 0.5f else telemetry.confidence.coerceIn(0f, 1f)
+        val safeConfidence = if (scene.confidence.isNaN() || scene.confidence.isInfinite()) 0.5f else scene.confidence.coerceIn(0f, 1f)
 
         // SPLENDOR_AGILITY_AGC_TELEMETRY_V1 - live carrier/opponent telemetry.
         // Nearest opponent to the carrier (the earlier scan in this method).
         val agilityOpponent = nearestOppEarly
-        val agilityOppX = (agilityOpponent?.x ?: telemetry.ballX).let { if (it.isFinite()) it else 0f }
-        val agilityOppY = (agilityOpponent?.y ?: telemetry.ballY).let { if (it.isFinite()) it else 0f }
-        val agilityPlayerX = telemetry.ballX.let { if (it.isFinite()) it else 0f }
-        val agilityPlayerY = telemetry.ballY.let { if (it.isFinite()) it else 0f }
+        val agilityOppX = (agilityOpponent?.x ?: scene.trackedBallX).let { if (it.isFinite()) it else 0f }
+        val agilityOppY = (agilityOpponent?.y ?: scene.trackedBallY).let { if (it.isFinite()) it else 0f }
+        val agilityPlayerX = scene.trackedBallX.let { if (it.isFinite()) it else 0f }
+        val agilityPlayerY = scene.trackedBallY.let { if (it.isFinite()) it else 0f }
         // Real carrier-to-opponent distance for the shield engine. safeDistance is the
         // drag-vector length, not a defender distance. No opponent -> 9999f, which the
         // native layer clamps to farUnits so the proximity masks go to zero.
