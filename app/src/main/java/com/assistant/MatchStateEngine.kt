@@ -60,6 +60,21 @@ object MatchStateEngine {
     private val CLOCK_REGEX = Regex("(\\d{1,3}):([0-5]\\d)")
     private val FULLTIME_REGEX = Regex("(?i)\\bft\\b|full[- ]?time")
 
+    // FULLTIME-EARLY FIX (HOS4 round, Dec 2026): a single OCR tick
+    // containing a standalone "FT" / "full time" flipped phase to
+    // FULLTIME, and the parser then starved (60 s score latch expired,
+    // no new score+clock conjunction), freezing FULLTIME at minute
+    // 51-62 for the rest of the match (matchAgeMs grew to 249-311 s).
+    // A real full-time screen persists across ticks; a transient
+    // misread / menu flash does not. The text trigger now needs TWO
+    // CONSECUTIVE ticks with fulltime text. The minute>=90 branch is
+    // unchanged (genuine end of regulation still flips immediately).
+    // The flip is also logged with the triggering text — observe()
+    // previously logged nothing, which is why the trigger text was
+    // unverifiable from the logs.
+    @Volatile private var fulltimeStreak = 0
+    private const val FULLTIME_TEXT_MIN_STREAK = 2
+
     @Volatile private var state = MatchState()
 
     // G4: wall time of the last ACCEPTED parse. FrameAssembler copies the
@@ -97,6 +112,8 @@ object MatchStateEngine {
         if (text.isBlank()) return state
         val nowMs = System.currentTimeMillis()
         val fulltime = FULLTIME_REGEX.containsMatchIn(text)
+        fulltimeStreak = if (fulltime) fulltimeStreak + 1 else 0
+        val fulltimeConfirmed = fulltimeStreak >= FULLTIME_TEXT_MIN_STREAK
         val minuteMatch = MINUTE_REGEX.find(text)
         val clockMatches = CLOCK_REGEX.findAll(text).toList()
         // Score: prefer a dash-separated score ("0 - 0"). The general
@@ -145,10 +162,15 @@ object MatchStateEngine {
                 }
             } else null
         if (minute == null) {
-            if (fulltime && state.known) {
+            if (fulltimeConfirmed && state.known) {
+                val wasFulltime = state.phase == MatchPhase.FULLTIME
                 val done = state.copy(phase = MatchPhase.FULLTIME)
                 state = done
                 lastUpdatedMs = System.currentTimeMillis()
+                if (!wasFulltime) {
+                    android.util.Log.w("MatchState",
+                        "FULLTIME via text streak=$fulltimeStreak text=${text.take(200)}")
+                }
                 return done
             }
             return state
@@ -169,7 +191,7 @@ object MatchStateEngine {
             forGoals == prev.scoreFor && againstGoals == prev.scoreAgainst
         ) return prev
         val phase = when {
-            fulltime || minute >= 90 -> MatchPhase.FULLTIME
+            fulltimeConfirmed || minute >= 90 -> MatchPhase.FULLTIME
             minute >= 61 -> MatchPhase.LATE
             minute >= 31 -> MatchPhase.MID
             else -> MatchPhase.EARLY
@@ -181,6 +203,10 @@ object MatchStateEngine {
             phase = phase,
             known = true
         )
+        if (next.phase == MatchPhase.FULLTIME && prev.phase != MatchPhase.FULLTIME && minute < 90) {
+            android.util.Log.w("MatchState",
+                "FULLTIME via text streak=$fulltimeStreak minute=$minute text=${text.take(200)}")
+        }
         state = next
         lastUpdatedMs = System.currentTimeMillis()
         return next
@@ -217,5 +243,6 @@ object MatchStateEngine {
         lastScoreFor = 0
         lastScoreAgainst = 0
         lastScoreMs = 0L
+        fulltimeStreak = 0
     }
 }
