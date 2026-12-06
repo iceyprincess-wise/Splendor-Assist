@@ -32,6 +32,14 @@ object SceneTracker {
 
     private const val CONFIDENCE_DECAY = 0.05f
 
+    // LIGHTWEIGHT-2E (5): stamina-proxy tuning. Sprint = moving faster
+    // than this (px/s). Decay/recover are per-second rates on the
+    // 0.2..1 stamina scale. All ESTIMATES — no ground truth exists;
+    // tune from on-device evidence before any weight > 0 uses them.
+    private const val SPRINT_PX_PER_SEC = 300f
+    private const val STAMINA_DECAY_PER_S = 0.02f
+    private const val STAMINA_RECOVER_PER_S = 0.005f
+
     /**
      * Test hook (no53 round): resets the frame counter, the tracked ball
      * state, the published snapshot and all tracks, under the same lock
@@ -141,9 +149,38 @@ object SceneTracker {
             val convert = { track: TrackedPlayer ->
                 track.velocityXPerSecond = PlayerMotionProducer.perSecond(track.velocityX, dtMs)
                 track.velocityYPerSecond = PlayerMotionProducer.perSecond(track.velocityY, dtMs)
+                // LIGHTWEIGHT-2E (5): stamina proxy — accumulate work.
+                // Displacement is the per-frame EMA (px/frame); sprint
+                // is speed above SPRINT_PX_PER_SEC. Thresholds are
+                // ESTIMATES, accuracy UNVERIFIED until on-device tuning.
+                // dtMs outside the B6 window is 0 here (convert runs
+                // with dtMs = 0 on the first/stall frame), so no work
+                // is ever invented from a clock jump.
+                val disp = hypot(track.velocityX.toDouble(), track.velocityY.toDouble()).toFloat()
+                track.distanceCoveredPx += disp
+                val speedPs = hypot(track.velocityXPerSecond.toDouble(), track.velocityYPerSecond.toDouble()).toFloat()
+                val dtSec = if (dtMs in 8L..250L) dtMs / 1000f else 0f
+                if (speedPs > SPRINT_PX_PER_SEC) {
+                    track.sprintSeconds += dtSec
+                    track.staminaEstimate = (track.staminaEstimate - dtSec * STAMINA_DECAY_PER_S).coerceAtLeast(0.2f)
+                } else {
+                    track.staminaEstimate = (track.staminaEstimate + dtSec * STAMINA_RECOVER_PER_S).coerceAtMost(1f)
+                }
             }
             trackedPlayers.forEach(convert)
             trackedGoalkeeper?.let(convert)
+            // LIGHTWEIGHT-2E (4): identity confidence — consecutive
+            // sightings (seen THIS frame) x confidence. A track seen
+            // 10+ frames running at full confidence scores 1.0; a
+            // flickering track scores near 0 and never gates a
+            // decision until a consumer sets identityConfidenceMin.
+            // LIGHTWEIGHT-2E2: the keeper counts too (stage 1 looped
+            // trackedPlayers only, so the goalkeeper's consecutiveSeen
+            // stayed 0 and identity gating could never see him).
+            (trackedPlayers + listOfNotNull(trackedGoalkeeper)).forEach { track ->
+                if (track.lastSeenFrame == frameCounter) track.consecutiveSeen++ else track.consecutiveSeen = 0
+                track.identityConfidence = (track.consecutiveSeen / 10f).coerceIn(0f, 1f) * track.confidence
+            }
         }
 
         // prune the dead: unseen too long or fully faded

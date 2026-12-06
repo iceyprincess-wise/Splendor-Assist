@@ -40,6 +40,17 @@ object TrueThroughPassContributor : GameplayContributor {
     @Volatile
     var autonomousEnabled: Boolean = false
 
+    // LIGHTWEIGHT-2E (3): offside gate. OFF by default — and inert
+    // while frame.offsideLineX is 0f (unset; the VisionCore ->
+    // FrameAssembler plumbing is a second-stage item). When ON and the
+    // line is set, a through ball whose predicted landing point is
+    // beyond the line is refused. NOTE: strict gate — the shoulder-run
+    // window (receiver sprinting past within 120 ms, OffsideRisk 0.45)
+    // is modelled in OffsideRiskEstimationEngine, not consulted here;
+    // the gate should consult it before it is ever turned on.
+    @Volatile
+    var offsideGateEnabled: Boolean = false
+
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!autonomousEnabled) return null
         if (!frame.trusted || !frame.hasBall || !frame.throughLaneViable) return null
@@ -58,6 +69,18 @@ object TrueThroughPassContributor : GameplayContributor {
         // already on the frame (throughLeadX/Y).
         val predictedX = frame.throughReceiverX + frame.throughLeadX
         val predictedY = frame.throughReceiverY + frame.throughLeadY
+
+        // LIGHTWEIGHT-2E (3): offside gate — refuse a through ball
+        // landing beyond the line (when the gate is on AND the line
+        // is set; 0f means unset, gate passes).
+        // LIGHTWEIGHT-2E2 (2d): shoulder-run consultation — the gate
+        // refuses only a receiver ALREADY beyond the line before release
+        // (OffsideRiskEstimationEngine: the rx > line branch, risk
+        // 0.70-1.0, unsafe). A receiver currently onside
+        // (throughReceiverX <= line) sprinting onto the pass is the
+        // shoulder-run window (risk 0.45f, safe) — the predicted landing
+        // beyond the line is the sprint-through, not an offside offence.
+        if (offsideGateEnabled && frame.offsideLineX > 0f && predictedX > frame.offsideLineX && frame.throughReceiverX > frame.offsideLineX) return null
 
         return EngineContribution(
             engine = engineName,

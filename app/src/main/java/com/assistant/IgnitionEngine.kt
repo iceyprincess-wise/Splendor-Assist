@@ -35,7 +35,6 @@ object IgnitionEngine {
         }
 
         val adapters = listOf(
-            "com.assistant.PerformanceEngineService",
             "com.assistant.GameplayEngineService",
             "com.assistant.adapter.watchdog.WatchdogAdapterService"
         )

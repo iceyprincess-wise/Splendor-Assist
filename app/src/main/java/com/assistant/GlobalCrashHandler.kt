@@ -452,16 +452,9 @@ class GlobalCrashHandler(
                                 EngineEntry("CrossDeliveryContributor","com.assistant.contributors.CrossDeliveryContributor","ACTIVE","cross into goal box delivery"),
                 EngineEntry("HybridOmnipotentMatrixEngine","com.assistant.HybridOmnipotentMatrixEngine","ACTIVE","direct intercept injector; 16ms cooldown; bypasses contributor registry"),
                 EngineEntry("AntiCutbackSubEngine","com.assistant.AntiCutbackSubEngine","ACTIVE","anti-cutback defensive sub-engine"),
-                EngineEntry("ConnectionHealEngine","com.assistant.ConnectionHealEngine","ACTIVE","WiFi rescan+rebind on HOLD; 15s cooldown"),
-                EngineEntry("InputLatencyEngine","com.assistant.InputLatencyEngine","ACTIVE","main-thread dispatch latency; 6s boot suppress"),
                 EngineEntry("InputPriorityEngine","com.assistant.InputPriorityEngine","ACTIVE","URGENT_DISPLAY priority; re-applies every 500ms"),
                 EngineEntry("TouchQualityEngine","com.assistant.TouchQualityEngine","ACTIVE","OOM adj + IRQ stall monitor"),
                 EngineEntry("MemoryPressureBusEngine","com.assistant.MemoryPressureBusEngine","ACTIVE","memory tier → bus publish"),
-                EngineEntry("StutterPulseEngine","com.assistant.StutterPulseEngine","ACTIVE","burst radar; BURST_MULT=4 for 30fps eFootball on 90Hz panel"),
-                EngineEntry("BurstForensicsEngine","com.assistant.BurstForensicsEngine","ACTIVE","burst classifier; now correctly publishes to AdapterSignalBus"),
-                EngineEntry("LagVerdictEngine","com.assistant.LagVerdictEngine","ACTIVE","SMOOTH/JITTERY/CHOKING verdict; CHOKE_STALLS=12"),
-                EngineEntry("LoadShedGovernor","com.assistant.LoadShedGovernor","ACTIVE","load shed; 10s boot grace; ARM_POLLS=4"),
-                EngineEntry("FramePacingEngine","com.assistant.FramePacingEngine","ACTIVE","vsync bucket mixture analysis; real stall detection"),
                 EngineEntry("SpeedCompensationEngine","com.assistant.SpeedCompensationEngine","ACTIVE","speed compensation math; called by SpeedCompensationContributor"),
                 EngineEntry("AutoEvadeEngine","com.assistant.AutoEvadeEngine","ACTIVE","auto-evade evasion path")
             )
@@ -490,31 +483,6 @@ class GlobalCrashHandler(
                 } else if (e.expectedStatus != "ACTIVE") {
                     out.appendLine("           WHY ${e.expectedStatus}: ${e.why}")
                 }
-            }
-            out.appendLine()
-
-            out.appendLine("═══ LOAD SHED GOVERNOR ═══")
-            try {
-                val lsg = Class.forName("com.assistant.LoadShedGovernor")
-                // Batch 6c (v219 item g): the old call read the level by
-                // direct reflective field access on the object class.
-                // That throws NoSuchFieldException two ways: the Kotlin
-                // backing field for `var level` is private (getField
-                // finds public fields only), and it is an INSTANCE field
-                // of the object, not a static — so the catch printed
-                // "[FAIL] LoadShedGovernor: level" (the exception message
-                // IS the field name) in all three v219 crash reports.
-                // Read it the way the neighbouring sections already do:
-                // the public getLevel() on the object INSTANCE.
-                val level = lsg.getMethod("getLevel").invoke(lsg.getField("INSTANCE").get(null)) as? String ?: "UNKNOWN"
-                out.appendLine("  current level     : $level")
-                out.appendLine("  NONE=full engines  LIGHT=minor shed  HEAVY=major shed (capture rate only, capped 33 ms in-game)")
-                if (level == "HEAVY") {
-                    out.appendLine("  *** HEAVY LOAD SHED ACTIVE — no gameplay engine is throttled by the shed ***")
-                    out.appendLine("      The shed sheds capture rate only; the HEAVY>20 s purge was removed after freeing 0 MB in v300")
-                }
-            } catch (e: Throwable) {
-                out.appendLine("  [FAIL] LoadShedGovernor: ${e.message}")
             }
             out.appendLine()
 

@@ -18,7 +18,6 @@ import com.assistant.GestureExecutionAuthority
 import com.assistant.RuntimeCoordinator
 import com.assistant.RuntimeDecisionLoop
 import com.assistant.RuntimeHealthMonitor
-import com.assistant.RuntimePerformanceCoordinator
 import com.assistant.SmartAssistRepository
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -222,9 +221,6 @@ class GoalkeeperControlRoomActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        RuntimePerformanceCoordinator.updateAuthority(
-            SmartAssistRepository.configuration().authority
-        )
         renderLivePanel()
     }
 }

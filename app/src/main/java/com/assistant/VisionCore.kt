@@ -1,11 +1,25 @@
 package com.assistant
 
 import com.assistant.diagnostic.RuntimeLogger
-import com.assistant.diagnostic.registry.PerformanceTelemetryRegistry
 import com.assistant.overlay.interceptor.InterceptionRuntimeRegistry
 import java.util.Locale
 
 object VisionCore {
+
+    // LIGHTWEIGHT-2C: per-engine ping parameter (Splendor's design — no
+    // separate latency/net engine). NetProbeEngine is deleted in 2C; VisionCore
+    // carries its own RTT value. Default 0f = never measured, so
+    // effectivePingMs() falls back to DEFAULT_PING_MS (15.0f) exactly as
+    // before the first probe.
+    @Volatile var networkRttMs: Float = 0f
+
+    // LIGHTWEIGHT-2E2 (2d): the measured offside line in original frame
+    // coords (last defender x along the attack axis; 0f = unset).
+    // VisionCore sets it every frame in the offside block below;
+    // FrameAssembler copies it onto RuntimeFrame so the through-pass
+    // gate can fire. Written on the vision thread, read on the frame
+    // thread — @Volatile like the other cross-thread params.
+    @Volatile var offsideLineX: Float = 0f
 
     fun process(
         frame: FrameNormalizer.NormalizedFrame
@@ -105,9 +119,14 @@ val motion =
     )
 recordReader("motion", tMotion)
 
-// Single writer of ball telemetry: publishes only on a real detection so
-// FrameAssembler can mark the frame trusted and all contributors activate.
-BallTelemetryBridge.publish(ball)
+// LIGHTWEIGHT-2E3: bridge deleted — the trust stamps live here now,
+// beside MotionTracker.update, guarded by the same detection check
+// publish() used to do. Without the stamp, ballTrust() decays to zero
+// and the trusted gate locks the contributor stack out.
+if (ball.detected && ball.observed) {
+    try { VisionTrust.stampBall(ball.confidence.coerceIn(0f, 1f)) } catch (_: Throwable) {}
+    try { VisionTrust.pushMotion(motion.velocityX, motion.velocityY) } catch (_: Throwable) {}
+}
 
 val tPlayers = System.nanoTime()
 val heuristicPlayers =
@@ -183,21 +202,6 @@ recordReader("sceneTracker", tSceneTracker)
   val scene =
       SceneTracker.current()
 
-  // Keep the telemetry repository goalkeeper slot live. SceneTracker is the
-  // only component that actually tracks the keeper, but its result was never
-  // copied into TelemetryRepository, so goalkeeperX/Y stayed 0 for every
-  // consumer. Publish the real tracked position; when the keeper is not
-  // visible publish 0,0 so confidence collapses instead of holding a stale
-  // position.
-  if (scene.goalkeeperVisible) {
-      TelemetryCoordinator.updateGoalkeeperPosition(
-          scene.goalkeeperX,
-          scene.goalkeeperY,
-          scene.goalkeeperConfidence
-      )
-  } else {
-      TelemetryCoordinator.updateGoalkeeperPosition(0f, 0f, 0f)
-  }
 
   val tEnginesDef = System.nanoTime()
   val ownership =
@@ -607,7 +611,7 @@ recordReader("sceneTracker", tSceneTracker)
               // effectivePingMs() keeps the default only while rtt is 0f
               // (never measured yet / just wiped on link change).
               // Mode-blind on purpose (Ed's decision 1): no mode input.
-              networkPingMs = OnlineParameterAdaptationEngine.effectivePingMs(NetProbeEngine.rtt)
+              networkPingMs = OnlineParameterAdaptationEngine.effectivePingMs(networkRttMs)
           )
 
       // Offside line (DecoyRun TRACE §1): VisionCore used to call analyze()
@@ -628,8 +632,10 @@ val offsideRiskEstimationResult = run {
     }
     val lastDefender = opponents.maxByOrNull { it.x * attackSign }
     if (attackSign == 0f || lastDefender == null) {
+        offsideLineX = 0f
         OffsideRiskEstimationEngine.analyze(passingGraph)
     } else if (attackSign > 0f) {
+        offsideLineX = lastDefender.x
         OffsideRiskEstimationEngine.analyze(passingGraph, lastDefender.x)
     } else {
         val w = frame.width.toFloat()
@@ -643,6 +649,7 @@ val offsideRiskEstimationResult = run {
                 score = lane.score
             )
         }
+        offsideLineX = lastDefender.x // original coords; the mirror is analysis-only
         val scored = OffsideRiskEstimationEngine.analyze(
             PassingLaneGraph(mirrored), w - lastDefender.x
         )
@@ -732,9 +739,8 @@ return state
         // so the :survival governor can grade the choke from vision cost.
         // The file write is throttled to 1/s inside publishVisionCost;
         // this call itself is one volatile write per frame, never blocking.
-        if (stage == "goal") {
-            try { PerformanceTelemetryRegistry.publishVisionCost(dtMs.toFloat()) } catch (_: Throwable) { }
-        }
+        // LIGHTWEIGHT-2C: publishVisionCost removed — the :survival governor
+        // it fed (LagVerdictEngine) is deleted in 2A; the write is dead.
     }
 
     // B7: the vision-latency producer — reports this process() call's
@@ -789,6 +795,14 @@ return state
                 frame.buffer, frame.width, frame.height,
                 frame.rowStride, frame.pixelStride
             )?.let { pair ->
+                // LIGHTWEIGHT-2E3: calibrate the px->m scale from the
+                // detected goal span (real goal width 7.32 m). Only a real
+                // reader detection calibrates; the span is the reader's
+                // own measurement in frame px.
+                val spanPx = pair.span
+                if (spanPx in 25f..520f) {
+                    BallTrajectoryPredictor.pxToMetreScale = 7.32f / spanPx
+                }
                 return GoalDetectionResult(
                     detected = true,
                     leftX = pair.left.centreX,
@@ -829,11 +843,13 @@ return state
     @Volatile private var boostDegradeLogged = false
 
     private fun isVisionDegraded(): Boolean {
-        val brakeDegraded = try {
-            val s = PerformanceTelemetryRegistry.currentDeviceState()
-            s.executionBrake >= 1 && System.currentTimeMillis() - s.updatedMs < 15_000L
-        } catch (_: Throwable) { false }
-        val boostDegraded = try { ManualBoost.isBoostActive() } catch (_: Throwable) { false }
+        // LIGHTWEIGHT-2C: no execution brake exists anymore
+        // (LoadShedCaptureBrakeEngine deleted in 2A) — never brake-degraded.
+        val brakeDegraded = false
+        // LIGHTWEIGHT-2D: ManualBoost rewired — the boost degraded the
+        // goal reader to the blob fallback; the goal reader stays on the
+        // full PostPairReader scan always (KEEP decision).
+        val boostDegraded = false
         if (boostDegraded != boostDegradeLogged) {
             boostDegradeLogged = boostDegraded
             try {
@@ -888,7 +904,12 @@ return state
             PlayerDetectionResult(false, 0f, emptyList())
         }
         val motion = MotionTracker.update(ball)
-        BallTelemetryBridge.publish(ball)
+        // LIGHTWEIGHT-2E3: bridge deleted — trust stamps re-homed here
+        // (same detection guard publish() used to do).
+        if (ball.detected && ball.observed) {
+            try { VisionTrust.stampBall(ball.confidence.coerceIn(0f, 1f)) } catch (_: Throwable) {}
+            try { VisionTrust.pushMotion(motion.velocityX, motion.velocityY) } catch (_: Throwable) {}
+        }
         val state = GameStateFusion.fuse(
             ball,
             motion,
@@ -898,7 +919,6 @@ return state
             FieldLineDetectionResult(false, false, false, false, 0f)
         )
         SceneTracker.update(state, players)
-        TelemetryCoordinator.updateGoalkeeperPosition(0f, 0f, 0f)
         try {
             val now = System.currentTimeMillis()
             if (now - lastBallOnlyLogMs >= 1000L) {

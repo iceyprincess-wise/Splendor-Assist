@@ -183,6 +183,16 @@ data class RuntimeFrame(
     val opponentPressFrequency: Float = 0f,
     val opponentBehaviourConfidence: Float = 0f,
     val offsideRisk: Float = 0f,
+    // LIGHTWEIGHT-2E (3): the offside line X (last defender X) as a
+    // first-class frame field. 0f = unset — no gate fires. Plumbing
+    // VisionCore -> FrameAssembler is a 2E-second-stage item: VisionCore
+    // computes lastDefender.x (VisionCore.kt:639) but the frame is built
+    // in FrameAssembler, which has no line value today.
+    val offsideLineX: Float = 0f,
+    // LIGHTWEIGHT-2E (6): carrier heading at release, radians (from
+    // TrackedPlayer.headingRadians). 0f = unset. Lets the passing
+    // engine prefer passes played with the carrier's facing.
+    val carrierHeadingAtRelease: Float = 0f,
     val counterattackDetected: Boolean = false,
     val temporalConfidence: Float = 0f,
     /*

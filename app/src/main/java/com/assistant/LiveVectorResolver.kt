@@ -12,31 +12,37 @@ object LiveVectorResolver {
     )
 
     fun resolve(frameWidth: Float, frameHeight: Float): LiveVector {
-        val t = TelemetryRepository.current()
+        // LIGHTWEIGHT-2E3: bridge deleted — ball/keeper state comes from the
+        // live scene + predictor. Freshness reads the scene timestamp
+        // (SceneTracker.update() rebuilds the snapshot per frame, so a dead
+        // vision thread leaves a stale stamp). playerVelocity /
+        // opponentDistance have NO producer (their fields sat at no-data
+        // defaults), so the duration stays at its 90 ms default and the
+        // hasReal check drops them — identical values to before.
+        val scene = try { SceneTracker.current() } catch (_: Throwable) { null }
+        val pred = try { BallTrajectoryPredictor.current() } catch (_: Throwable) { null }
+        val ballStamped = scene?.timestamp ?: 0L
+        val snapshotFresh = scene != null && System.currentTimeMillis() - ballStamped <= MAX_TELEMETRY_AGE_MS
+        val ballX = scene?.trackedBallX ?: 0f
+        val ballY = scene?.trackedBallY ?: 0f
+        val ballVx = pred?.velocityX ?: 0f
+        val ballVy = pred?.velocityY ?: 0f
+        val hasReal = snapshotFresh && (ballX != 0f || ballY != 0f)
 
-        // SPLENDOR_P12_T2_STALE: a frozen snapshot used to read as real data
-        // (any nonzero ball coordinate counted), so a stale point produced a
-        // "real" vector. Require a fresh snapshot — freshness reads the
-        // SPLIT ball timestamp (B2 / Q68-54: the shared stamp was
-        // refreshed by keeper writes, so a stale ball read as fresh).
-        val ballStamped = if (t.ballTimestampMs > 0L) t.ballTimestampMs else t.timestamp
-        val snapshotFresh = System.currentTimeMillis() - ballStamped <= MAX_TELEMETRY_AGE_MS
-        val hasReal = snapshotFresh && (t.ballX != 0f || t.ballY != 0f ||
-                      t.playerVelocity != 0f ||
-                      t.opponentDistance != Float.MAX_VALUE)
-
-        // Anchor: real goalkeeper/player position, else lower-left attacking zone.
-        val startX = if (t.goalkeeperX != 0f) t.goalkeeperX else frameWidth * 0.30f
-        val startY = if (t.goalkeeperY != 0f) t.goalkeeperY else frameHeight * 0.62f
+        // Anchor: real goalkeeper position, else lower-left attacking zone.
+        val gkX = scene?.goalkeeperX ?: 0f
+        val gkY = scene?.goalkeeperY ?: 0f
+        val startX = if (gkX != 0f) gkX else frameWidth * 0.30f
+        val startY = if (gkY != 0f) gkY else frameHeight * 0.62f
 
         // Target: predicted ball if real, else forward attacking vector toward goal.
         val lookAhead = 6f
-        val endX = if (hasReal) (t.ballX + t.ballVelocityX * lookAhead).coerceIn(0f, frameWidth)
+        val endX = if (hasReal) (ballX + ballVx * lookAhead).coerceIn(0f, frameWidth)
                    else frameWidth * 0.70f
-        val endY = if (hasReal) (t.ballY + t.ballVelocityY * lookAhead).coerceIn(0f, frameHeight)
+        val endY = if (hasReal) (ballY + ballVy * lookAhead).coerceIn(0f, frameHeight)
                    else frameHeight * 0.40f
 
-        val duration = (90L - (t.playerVelocity * 40f).toLong()).coerceIn(35L, 120L)
+        val duration = 90L
 
         // Preserve fallback vectors, but expose whether telemetry is actually live.
         return LiveVector(

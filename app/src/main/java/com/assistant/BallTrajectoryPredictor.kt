@@ -127,10 +127,28 @@ object BallTrajectoryPredictor {
         // The linear predictedX/predictedY are untouched: no existing
         // reader's numbers move.
         val accelerationX:Float=0f,
-        val accelerationY:Float=0f
+        val accelerationY:Float=0f,
+        // LIGHTWEIGHT-2E (vision upgrade 1a): physical ball speed.
+        // speed is px/frame; speedPxPerSec uses the MEASURED
+        // inter-frame gap (MotionTracker, B6 pattern) — never a guessed
+        // fps. speedMetresPerSec needs pxToMetreScale (0 = unknown,
+        // calibrated from a detected goal span in a later stage — until
+        // then it stays 0 and only px/s is live). lastKickSpeedMs is
+        // the m/s speed at the last detected kick (sudden velocity
+        // jump, MotionTracker) — 0 until a kick is seen AND the scale
+        // is known. All default 0 = today's behaviour.
+        val speedPxPerSec:Float=0f,
+        val speedMetresPerSec:Float=0f,
+        val lastKickSpeedMs:Float=0f
     )
 
     private var latest=Prediction()
+
+    // LIGHTWEIGHT-2E (1a): px -> metre scale, set by VisionCore from a
+    // detected goal span (real goal width 7.32 m / span px). 0f =
+    // unknown — m/s fields stay 0 until calibrated. Volatile: written
+    // by the vision thread, read by keeper/passing threads.
+    @Volatile var pxToMetreScale:Float = 0f
 
     fun update(
         currentX:Float,
@@ -142,7 +160,10 @@ object BallTrajectoryPredictor {
         speed:Float,
         valid:Boolean=false,
         accelerationX:Float=0f,
-        accelerationY:Float=0f
+        accelerationY:Float=0f,
+        speedPxPerSec:Float=0f,
+        speedMetresPerSec:Float=0f,
+        lastKickSpeedMs:Float=0f
     ){
         latest=Prediction(
             currentX,
@@ -154,7 +175,10 @@ object BallTrajectoryPredictor {
             speed,
             valid,
             accelerationX,
-            accelerationY
+            accelerationY,
+            speedPxPerSec,
+            speedMetresPerSec,
+            lastKickSpeedMs
         )
     }
 

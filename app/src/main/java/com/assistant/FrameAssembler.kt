@@ -143,21 +143,21 @@ object FrameAssembler {
         val passTargetX = passingTarget?.targetX ?: 0f
         val passTargetY = passingTarget?.targetY ?: 0f
 
-        val telemetry = TelemetryRepository.current().takeIf { snapshot ->
-            // B2 / Q68-54: ball freshness reads the SPLIT ball
-            // timestamp — the shared stamp used to be refreshed by
-            // keeper writes, so a stale ball read as fresh.
-            val ballAgeMs = System.currentTimeMillis() -
-                (snapshot.ballTimestampMs.takeIf { ts -> ts > 0L } ?: snapshot.timestamp)
-            ballAgeMs in 0L..MAX_TELEMETRY_AGE_MS
-        }
-        val ballX = telemetry?.ballX ?: 0f
-        val ballY = telemetry?.ballY ?: 0f
-        val ballVx = telemetry?.ballVelocityX ?: 0f
-        val ballVy = telemetry?.ballVelocityY ?: 0f
+        // LIGHTWEIGHT-2E3: bridge deleted — ball state comes from the live
+        // scene + predictor. Freshness reads the scene timestamp
+        // (SceneTracker.update() rebuilds the snapshot per frame, so a dead
+        // vision thread leaves a stale stamp); velocity is the predictor's
+        // raw per-frame delta, the same px/frame convention the bridge used.
+        val ballPred = try { com.assistant.BallTrajectoryPredictor.current() } catch (_: Throwable) { null }
+        val ballAgeMs = if (scene != null) System.currentTimeMillis() - scene.timestamp else Long.MAX_VALUE
+        val ballFresh = scene != null && ballAgeMs in 0L..MAX_TELEMETRY_AGE_MS
+        val ballX = if (ballFresh && scene != null) scene.trackedBallX else 0f
+        val ballY = if (ballFresh && scene != null) scene.trackedBallY else 0f
+        val ballVx = if (ballFresh) (ballPred?.velocityX ?: 0f) else 0f
+        val ballVy = if (ballFresh) (ballPred?.velocityY ?: 0f) else 0f
         val ballTrustNow = VisionTrust.ballTrust()
-        val ballSeen = telemetry != null && telemetry.confidence > 0f &&
-            scene?.trackedBallVisible == true && ballTrustNow > 0f && ballX.isFinite() && ballY.isFinite()
+        val ballSeen = ballFresh && scene != null && scene.confidence > 0f &&
+            scene.trackedBallVisible && ballTrustNow > 0f && ballX.isFinite() && ballY.isFinite()
 
         /*
          * ROOT-CAUSE FIX (round 2): possession, not visibility.
@@ -326,6 +326,30 @@ object FrameAssembler {
             else -> cursorTop.id
         }
 
+        // LIGHTWEIGHT-2E6: carrier heading from MEASURED velocity.
+        // The 2E5 stamp read the ring-marked carrier's headingRadians,
+        // but that field is never written for field players (the only
+        // writer is the keeper's, SceneTracker:117-121), so the stamp
+        // was always 0f and the TruePassContributor facing term could
+        // never fire (verifier-2e5, PROVEN). atan2 of the carrier's
+        // per-second velocity — the same approach as 2E4's predictTarget
+        // commit (OurInterceptionContributor:80-93); static carrier
+        // (speed <= 1 px/s) → 0f = unset (RuntimeFrame convention).
+        // Known edge: a carrier moving due east has heading exactly
+        // 0f, indistinguishable from unset under the 0f convention —
+        // the facing term then stays 1f for that frame.
+        val carrier = players.firstOrNull { it.id == cursorId }
+        val carrierSpeedPs = if (carrier != null) kotlin.math.hypot(
+            carrier.velocityXPerSecond.toDouble(),
+            carrier.velocityYPerSecond.toDouble()
+        ).toFloat() else 0f
+        val carrierHeading: Float = if (carrier != null && carrierSpeedPs > 1f) {
+            kotlin.math.atan2(
+                carrier.velocityYPerSecond.toDouble(),
+                carrier.velocityXPerSecond.toDouble()
+            ).toFloat()
+        } else 0f
+
         val observedFrame = RuntimeFrame(
             frameId = scene?.frameNumber ?: id,
             timestampMs = System.currentTimeMillis(),
@@ -356,6 +380,12 @@ object FrameAssembler {
             goalkeeperVisible = scene?.goalkeeperVisible ?: false,
             goalkeeperX = scene?.goalkeeperX ?: 0f,
             goalkeeperY = scene?.goalkeeperY ?: 0f,
+            // LIGHTWEIGHT-2E6: carrier heading at release — computed
+            // from the ring-marked carrier's measured velocity just
+            // above (2E5 read headingRadians, which field players
+            // never get; see the 2E6 note). 0f = unset (RuntimeFrame
+            // convention).
+            carrierHeadingAtRelease = carrierHeading,
             opticalVariance = opticalVariance.coerceIn(0f, 1f),
             entities = players.map { com.assistant.runtime.RuntimeEntity(it.id, it.x, it.y,
                 it.velocityX, it.velocityY, it.confidence, it.isUserTeam,
@@ -370,6 +400,9 @@ object FrameAssembler {
             opponentPressFrequency = learning.opponentPressFrequency,
             opponentBehaviourConfidence = learning.opponentBehaviourConfidence,
             offsideRisk = learning.offsideRisk,
+            // LIGHTWEIGHT-2E2 (2d): the measured line, set by VisionCore
+            // every frame (0f = unset, gate passes).
+            offsideLineX = VisionCore.offsideLineX,
             counterattackDetected = learning.counterattackDetected,
             temporalConfidence = learning.temporalConfidence,
             // D8: the cross type + its own target (see above).
@@ -462,7 +495,6 @@ object FrameAssembler {
         // Queue item 7 (F5): end-to-end latency measurement — record the
         // age at assemble time + whether the 100 ms cap bound the lead.
         // Measurement only; the cap and PREDICTION_LEAD_MS are unchanged.
-        PipelineLatencyMonitor.recordAssemble(capturedAtNanos, now, leadMs)
         val width = observedFrame.captureWidth; val height = observedFrame.captureHeight
         // PS-D3 (batch 5): the layout check + predictor reset + layout
         // assign used to be three unsynchronised steps on shared singleton

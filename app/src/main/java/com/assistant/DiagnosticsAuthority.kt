@@ -1,7 +1,6 @@
 package com.assistant
 
 import com.assistant.diagnostic.RuntimeLogger
-import com.assistant.diagnostic.registry.PerformanceTelemetryRegistry
 import com.assistant.storage.SplendorStorageRoot
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -171,10 +170,8 @@ object DiagnosticsAuthority {
         val view = buildSystemView(trigger)
         cached = view
         persist(view)
-        try {
-            PerformanceTelemetryRegistry.publishSystemView(view.summary())
-        } catch (_: Throwable) {
-        }
+        // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted — the
+        // publishSystemView telemetry write is gone with it.
         // LIGHTWEIGHT-1: TruthLogcatEngine deleted — system-server lines
         // are no longer copied to Truth_logcat.txt (accepted log loss).
         try {

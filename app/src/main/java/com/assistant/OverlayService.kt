@@ -360,7 +360,12 @@ class OverlayService : Service(), ComponentCallbacks2 {
             // this user-authorized boost can raise it. Evaluated per
             // frame, so it applies on the next frame gate (the safe
             // window), never mid-frame. Transition logged once below.
-            val boostActive = try { ManualBoost.isBoostActive() } catch (_: Throwable) { false }
+            // LIGHTWEIGHT-2D: ManualBoost rewired — the boost is a manual
+            // performance brake (100 ms capture interval); the engine is
+            // being removed, so the boost can never be active anymore.
+            // The button still exists until 2F removes it; tapping it now
+            // arms nothing. Capture interval follows the memory gate only.
+            val boostActive = false
             val combinedWithBoost = if (boostActive) maxOf(combined, 100L) else combined
             if (boostActive != lastBoostIntervalState) {
                 lastBoostIntervalState = boostActive
@@ -654,11 +659,9 @@ class OverlayService : Service(), ComponentCallbacks2 {
         // due check the trigger below uses, computed here so the copy and
         // the trigger agree on one instant. The copy must still happen in
         // the listener, before image.close() below.
-        val shedFactor = when (com.assistant.diagnostic.registry.PerformanceTelemetryRegistry.currentLoadShed()) {
-            "HEAVY" -> 4L
-            "LIGHT" -> 2L
-            else -> 1L
-        }
+        // LIGHTWEIGHT-2C: no load shed anymore (LoadShedGovernor deleted
+        // in 2A) — the shed factor is always the base interval.
+        val shedFactor = 1L
         val ocrDue = System.currentTimeMillis() - lastOcrTime >= OCR_INTERVAL_MS * shedFactor
 
         // Deep copy for OCR (sync safe via reusableBitmap) — only when OCR
@@ -793,7 +796,6 @@ class OverlayService : Service(), ComponentCallbacks2 {
                     // stamp the 3 s capture-alive window
                     // (currentCaptureAlive) and the staleness detectors
                     // would read a live capture as dead.
-                    try { com.assistant.diagnostic.registry.PerformanceTelemetryRegistry.publishCaptureHeartbeat() } catch (_: Throwable) {}
                     try { com.assistant.SplendorCaptureRecovery.markFrame() } catch (_: Throwable) {}
                     com.assistant.FrameAssembler.current()?.let { com.assistant.ActionOutcomeVerifier.verify(it) }
                     // #159 (narrow dedup fix): the Trainer must see duplicate
@@ -890,7 +892,6 @@ class OverlayService : Service(), ComponentCallbacks2 {
                 // above. The old copy's stale-bytes envelope is closed.)
                 if (frameGeneration != visionGeneration.get()) return@launch
                 com.assistant.CrashForensics.mark(4, 2, captureFrameCount)
-                com.assistant.BoosterIgnition.ensureIgnited(this@OverlayService)
                 com.assistant.AppContributorRegistration.ensureRegistered()
                 com.assistant.RuntimeCoordinator.reportCaptureReady()
                 com.assistant.CrashForensics.mark(5, 3, captureFrameCount)
@@ -901,10 +902,8 @@ class OverlayService : Service(), ComponentCallbacks2 {
                 // queue leg (capture → vision start) + vision leg
                 // (vision start → assemble-end). t0 here IS the
                 // assemble-end timestamp. Measurement only.
-                com.assistant.PipelineLatencyMonitor.recordVision(capturedAtNanos, visionStartedNanos, t0)
                 // F37-D7: cross-process capture heartbeat for LagVerdictEngine
                 // (:survival cannot see FrameAssembler — a main-process object).
-                try { com.assistant.diagnostic.registry.PerformanceTelemetryRegistry.publishCaptureHeartbeat() } catch (_: Throwable) {}
                 com.assistant.CrashForensics.mark(6, 3, captureFrameCount)
                 // Queue item 7 (F2): the N4 generation guards stop an
                 // abandoned frame after dedup and after visionCore — but
@@ -1636,7 +1635,6 @@ class OverlayService : Service(), ComponentCallbacks2 {
             // the rotation. Reset it when the dimensions change so the next
             // publish has no previous frame instead of a cross-era delta.
             if (dimensionsChanged) {
-                try { com.assistant.BallTelemetryBridge.reset() } catch (_: Throwable) {}
             }
             // Do NOT prematurely force visionInFlight = false while background coroutine is still reading/assembling
             // visionInFlight resets cleanly in the coroutine finally block

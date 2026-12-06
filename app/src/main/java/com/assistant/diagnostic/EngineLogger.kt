@@ -2,7 +2,6 @@ package com.assistant.diagnostic
 
 import com.assistant.EngineCreditStore
 import com.assistant.diagnostic.registry.AdapterHealthRegistry
-import com.assistant.diagnostic.registry.PerformanceTelemetryRegistry
 import com.assistant.runtime.GameplayEngineRegistry
 import com.assistant.storage.SplendorStorageRoot
 import java.io.BufferedWriter
@@ -261,8 +260,11 @@ object EngineLogger {
         } catch (_: Throwable) { }
         // One summary line per poll: the whole fleet in one row.
         val cycles = GameplayEngineRegistry.collectCycleCount()
-        val loadShed = try { PerformanceTelemetryRegistry.currentLoadShed() } catch (_: Throwable) { "?" }
-        val fps = try { PerformanceTelemetryRegistry.currentFrameRate() } catch (_: Throwable) { 0f }
+        // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted — no
+        // load-shed / frame-rate signal exists anymore; the catch
+        // defaults ("?", 0f) are now the values.
+        val loadShed = "?"
+        val fps = 0f
         sb.append("ENGINE SUMMARY ").append(ts(nowMs))
             .append(" cycles=").append(cycles)
             .append(" active=").append(active)

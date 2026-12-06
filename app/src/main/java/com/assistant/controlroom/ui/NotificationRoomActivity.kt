@@ -60,7 +60,6 @@ class NotificationRoomActivity : AppCompatActivity() {
             "bus-idle" -> "Bus idle"
             "dispatch-stale" -> "Dispatch stale"
             "gameplay-idle" -> "Gameplay idle"
-            "booster-not-ready" -> "Booster not ready"
             "emergency-rejected" -> "Emergency save rejected"
             else -> code
         }
@@ -73,7 +72,6 @@ class NotificationRoomActivity : AppCompatActivity() {
             "bus-idle" -> "No offers on the adapter bus."
             "dispatch-stale" -> "A requested gesture was not dispatched."
             "gameplay-idle" -> "No gameplay engine is producing."
-            "booster-not-ready" -> "The booster fleet is not ready."
             "emergency-rejected" -> "A save was rejected and never reached the bus."
             else -> "An issue was reported by the health monitor."
         }

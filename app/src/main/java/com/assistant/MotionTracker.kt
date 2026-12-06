@@ -8,6 +8,18 @@ import com.assistant.diagnostic.RuntimeLogger
 
 object MotionTracker {
 
+    // LIGHTWEIGHT-2E (1a/1b): measured inter-update gap for the px/s
+    // conversion (B6 pattern — never a guessed fps). 0 = no previous
+    // update yet. lastSpeed/lastKickSpeedMs track the kick signature:
+    // a kick is a sudden velocity jump (speed > 1.8x previous AND
+    // above KICK_MIN_PX_PER_FRAME); thresholds are ESTIMATES,
+    // accuracy UNVERIFIED until on-device evidence tunes them.
+    private var lastUpdateNanos = 0L
+    private var lastSpeed = 0f
+    private var lastKickSpeedMs = 0f
+    private const val KICK_JUMP_RATIO = 1.8f
+    private const val KICK_MIN_PX_PER_FRAME = 15f
+
     private var previousX = 0f
     private var previousY = 0f
 
@@ -178,6 +190,28 @@ object MotionTracker {
         val predictedY =
             ball.y + (vy * LOOK_AHEAD_FRAMES)
 
+        // LIGHTWEIGHT-2E (1a/1b): physical speed from the MEASURED gap
+        // (B6 window 8..250 ms — an unbelievable gap yields 0, never a
+        // scaled-up guess). m/s needs the calibrated scale (0 until
+        // VisionCore calibrates it from a goal span). Kick signature:
+        // sudden jump past the ratio AND the floor — records the m/s
+        // speed at the kick; 0 until a kick is seen with a known scale.
+        // LIGHTWEIGHT-2E2: the kick detector runs on System.nanoTime()
+        // (monotonic), NOT the wall clock SceneTracker's B6 block uses.
+        // Same 8..250 ms numeric window; only the clock differs, so a
+        // wall-clock jump can never fake a kick or hide one.
+        val nowNanos = System.nanoTime()
+        val dtMs2E = if (lastUpdateNanos == 0L) 0L else (nowNanos - lastUpdateNanos) / 1_000_000L
+        lastUpdateNanos = nowNanos
+        val dtSec2E = if (dtMs2E in 8L..250L) dtMs2E / 1000f else 0f
+        val speedPxPerSec2E = if (dtSec2E > 0f) speed / dtSec2E else 0f
+        val scale2E = BallTrajectoryPredictor.pxToMetreScale
+        val speedMs2E = if (scale2E > 0f) speedPxPerSec2E * scale2E else 0f
+        if (lastSpeed > 0f && speed > lastSpeed * KICK_JUMP_RATIO && speed > KICK_MIN_PX_PER_FRAME) {
+            lastKickSpeedMs = speedMs2E
+        }
+        lastSpeed = speed
+
         BallTrajectoryPredictor.update(
             ball.x,
             ball.y,
@@ -188,7 +222,10 @@ object MotionTracker {
             speed,
             true,
             accelX,
-            accelY
+            accelY,
+            speedPxPerSec2E,
+            speedMs2E,
+            lastKickSpeedMs
         )
 
         prevVx = lastVx

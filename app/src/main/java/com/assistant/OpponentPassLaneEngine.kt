@@ -54,6 +54,13 @@ object OpponentPassLaneEngine {
     // Risk threshold — the existing engine's predictedIntercept bar.
     const val INTERCEPT_RISK_THRESHOLD = 0.50f
 
+    // LIGHTWEIGHT-2E (vision upgrade 2): opponent-intent weight.
+    // 0f = today's behaviour (intent scored but never changes a
+    // decision). Set > 0 only from on-device evidence. The intent
+    // score itself is always computed (cheap, pure) so the
+    // DefenderInterceptionPredictionEngine can read it whenever.
+    @Volatile var intentWeight: Float = 0f
+
     // The alignment bonus applies only when the defender is really
     // moving: the existing engine tests |v| > 10 px/frame (TrackedPlayer
     // per-frame velocity); here the velocity is per-second, so the same
@@ -68,13 +75,37 @@ object OpponentPassLaneEngine {
         val predictedIntercept: Boolean,
         val reachable: Boolean,
         val defenderTimeSec: Float,
-        val ballTimeSec: Float
+        val ballTimeSec: Float,
+        // LIGHTWEIGHT-2E (2): intent score 0..1 — how likely the
+        // carrier picks THIS receiver: carrier-heading alignment +
+        // receiver run-direction alignment + lane openness (1 - risk).
+        // 0 = no intent signal (e.g. carrier heading unknown and the
+        // receiver is static). Sorting stays risk-first; intent only
+        // moves a decision through predictTarget() when intentWeight
+        // is set above 0 by on-device evidence.
+        val intentScore: Float = 0f
     )
+
+    // LIGHTWEIGHT-2E (2): the most likely pass target from an
+    // analyze() result — (receiverId, intentScore), or null when no
+    // lane carries intent. Lets the pre-move commit to the most
+    // likely target instead of the nearest lane.
+    fun predictTarget(lanes: List<LaneIntercept>): Pair<Int, Float>? {
+        val best = lanes.maxByOrNull { it.intentScore } ?: return null
+        if (best.intentScore <= 0f) return null
+        return Pair(best.receiverId, best.intentScore)
+    }
 
     fun analyze(
         carrierX: Float, carrierY: Float,
         receivers: List<RuntimeEntity>,
-        defender: RuntimeEntity
+        defender: RuntimeEntity,
+        // LIGHTWEIGHT-2E (2): carrier heading in radians (atan2 of his
+        // velocity, as TrackedPlayer.headingRadians carries it), or null
+        // when unknown — the heading term then reads neutral (0.5) and
+        // the score rests on run direction + openness. Optional: every
+        // existing caller compiles unchanged.
+        carrierHeadingRadians: Float? = null
     ): List<LaneIntercept> {
         if (receivers.isEmpty()) return emptyList()
         val result = ArrayList<LaneIntercept>(receivers.size)
@@ -126,6 +157,26 @@ object OpponentPassLaneEngine {
                 else -> ((timeDifference + 0.8f) / (SAFE_PASS_BUFFER_SEC + 0.8f)).coerceIn(0.0f, 1.0f)
             }
 
+            // LIGHTWEIGHT-2E (2): intent score — 0.5 heading +
+            // 0.3 run direction + 0.2 lane openness. Heading alignment
+            // is cos(carrier heading, lane direction) mapped 0..1;
+            // run alignment is cos(receiver velocity, lane direction)
+            // mapped 0..1 (0 when the receiver is static); openness is
+            // 1 - risk (an open lane is one our defender cannot cut).
+            val laneUx = laneDx / laneDistance
+            val laneUy = laneDy / laneDistance
+            val headingTerm = if (carrierHeadingRadians != null) {
+                val hDot = (kotlin.math.cos(carrierHeadingRadians.toDouble()).toFloat() * laneUx +
+                    kotlin.math.sin(carrierHeadingRadians.toDouble()).toFloat() * laneUy)
+                ((hDot + 1f) / 2f).coerceIn(0f, 1f)
+            } else 0.5f
+            val recvSpeed = hypot(receiver.velocityXPerSecond.toDouble(), receiver.velocityYPerSecond.toDouble()).toFloat()
+            val runTerm = if (recvSpeed > 1f) {
+                val rDot = ((receiver.velocityXPerSecond * laneUx + receiver.velocityYPerSecond * laneUy) / recvSpeed)
+                ((rDot + 1f) / 2f).coerceIn(0f, 1f)
+            } else 0f
+            val intentScore = (0.5f * headingTerm + 0.3f * runTerm + 0.2f * (1f - risk)).coerceIn(0f, 1f)
+
             result.add(
                 LaneIntercept(
                     receiverId = receiver.id,
@@ -139,7 +190,8 @@ object OpponentPassLaneEngine {
                     // first, not when he merely contests it.
                     reachable = risk >= 1.0f,
                     defenderTimeSec = defenderTimeToC,
-                    ballTimeSec = timeForBallToReachC
+                    ballTimeSec = timeForBallToReachC,
+                    intentScore = intentScore
                 )
             )
         }

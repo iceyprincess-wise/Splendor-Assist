@@ -7,13 +7,6 @@
     <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <!-- Batch booster (queue item 4, free booster engine): the transport
-         preference request needs CHANGE_NETWORK_STATE (normal permission,
-         no runtime grant); the real signal reading needs READ_PHONE_STATE
-         (dangerous — asked once per process in MainActivity, denial never
-         blocks the pipeline). -->
-    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
@@ -191,15 +184,6 @@
              a real upstream needs Ed's server decision). Do not re-add
              a VpnService entry without that decision. -->
 
-        <service
-            android:name="com.assistant.PerformanceEngineService"
-            android:exported="false"
-            android:process=":survival"
-            android:foregroundServiceType="specialUse" >
-            <property
-                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Consolidated performance domain (lag, stutter, net, input, lmk, memory, thermal, battery)." />
-        </service>
     
         <service
             android:name="com.assistant.GameplayEngineService"

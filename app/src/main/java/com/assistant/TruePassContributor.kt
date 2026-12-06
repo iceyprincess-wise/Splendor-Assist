@@ -22,6 +22,17 @@ object TruePassContributor : GameplayContributor {
     override val engineName = "TruePass"
     override val capabilities = setOf(EngineCapability.PASSING, EngineCapability.ATTACK)
 
+    // LIGHTWEIGHT-2E5: consumer weights for the 2E vision fields.
+    // All default to today's behaviour (0f = no effect):
+    // - identityConfidenceMin: receivers below this identity
+    //   confidence are not accepted as the pass target.
+    // - staminaWeight: authority falls as the receiver tires.
+    // - facingWeight: authority falls as the pass goes against the
+    //   carrier's facing (frame.carrierHeadingAtRelease, 0f = unset).
+    @Volatile var identityConfidenceMin: Float = 0f
+    @Volatile var staminaWeight: Float = 0f
+    @Volatile var facingWeight: Float = 0f
+
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || !frame.hasBall || frame.viableLaneCount <= 0) return null
 
@@ -50,7 +61,8 @@ object TruePassContributor : GameplayContributor {
             for (i in 0 until size) {
                 val p = players[i]
                 if (p.id == targetId && p.isUserTeam && !p.isGoalkeeper &&
-                    p.lastSeenFrame == scene.frameNumber
+                    p.lastSeenFrame == scene.frameNumber &&
+                    p.identityConfidence >= identityConfidenceMin
                 ) {
                     bestReceiver = p
                     minDistance = hypot(
@@ -78,7 +90,8 @@ object TruePassContributor : GameplayContributor {
         if (bestReceiver == null) {
             for (i in 0 until size) {
                 val p = players[i]
-                if (p.isUserTeam && !p.isGoalkeeper && p.lastSeenFrame == scene.frameNumber) {
+                if (p.isUserTeam && !p.isGoalkeeper && p.lastSeenFrame == scene.frameNumber &&
+                    p.identityConfidence >= identityConfidenceMin) {
                     val d = hypot((p.x - frame.passTargetX).toDouble(), (p.y - frame.passTargetY).toDouble()).toFloat()
                     if (d < minDistance) {
                         minDistance = d
@@ -156,7 +169,26 @@ object TruePassContributor : GameplayContributor {
             )
         ) return null
 
-        val authority = ((1f - r.interceptionRisk) * frame.bestLaneConfidence.coerceAtLeast(0.3f)).coerceIn(0f, 1f)
+        // LIGHTWEIGHT-2E5: stamina + facing terms. At the 0f defaults
+        // both factors are 1.0 — authority is exactly today's value.
+        // Stamina: a tired receiver lowers authority (fresh legs
+        // preferred). Facing: a pass against the carrier's facing
+        // lowers authority; skipped when carrierHeadingAtRelease is
+        // 0f (unset). Alignment is cos(heading - passAngle), mapped
+        // 0..1; headingRadians is atan2(velocityY, velocityX), the
+        // same convention as the pass angle here.
+        val staminaFactor = if (bestReceiver != null && staminaWeight > 0f) {
+            1f - staminaWeight * (1f - bestReceiver.staminaEstimate)
+        } else 1f
+        val facingFactor = if (facingWeight > 0f && frame.carrierHeadingAtRelease != 0f) {
+            val passAngle = atan2(
+                (r.correctedY - frame.ballY).toDouble(),
+                (r.correctedX - frame.ballX).toDouble()
+            ).toFloat()
+            val alignment = ((cos((frame.carrierHeadingAtRelease - passAngle).toDouble()) + 1.0) / 2.0).toFloat()
+            1f - facingWeight * (1f - alignment)
+        } else 1f
+        val authority = ((1f - r.interceptionRisk) * frame.bestLaneConfidence.coerceAtLeast(0.3f) * staminaFactor * facingFactor).coerceIn(0f, 1f)
 
         return EngineContribution(
             engine = engineName,

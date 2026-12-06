@@ -33,11 +33,8 @@ import com.assistant.controlroom.ui.GoalkeeperControlRoomActivity
 import com.assistant.controlroom.ui.InterceptionControlRoomActivity
 import com.assistant.controlroom.ui.SmartAssistControlRoomActivity
 import com.assistant.SmartAssistRepository
-import com.assistant.RuntimePerformanceCoordinator
 import com.assistant.RuntimeDiagnosticsRegistry
 import com.assistant.RuntimeVisualizationRegistry
-import com.assistant.FPSMonitor
-import com.assistant.VisionLatencyMonitor
 import com.assistant.ConfidenceHeatmap
 import com.assistant.compliance.ComplianceState
 
@@ -57,11 +54,6 @@ class MainActivity : AppCompatActivity() {
     private var permissionStage = PermissionStage.BATTERY
 
     companion object {
-        // Batch booster: READ_PHONE_STATE is asked once per process in the
-        // notification stage. A denial never blocks the pipeline and is
-        // never re-asked (the booster then runs with signal unknown and
-        // logs the Settings path once).
-        private var phonePermissionAskedOnce = false
 
         // F-AUTOSTART-1: keys for the permission-pipeline state saved
         // across the settings round-trip (see onSaveInstanceState).
@@ -209,11 +201,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun synchronizeApplicationRuntime() {
-        runCatching { RuntimePerformanceCoordinator.synchronizeExistingPerformanceEngines() }
-        runCatching { RuntimePerformanceCoordinator.synchronizeRuntimePipeline() }
         runCatching { RuntimeDiagnosticsRegistry.refresh() }
         runCatching { RuntimeVisualizationRegistry.refresh() }
-        runCatching { FPSMonitor.refresh() }
         runCatching { ConfidenceHeatmap.refresh() }
     }
 
@@ -498,24 +487,9 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        checkPhoneStateAndProceed()
-    }
-
-    private fun checkPhoneStateAndProceed() {
-        // Batch booster: ask for READ_PHONE_STATE once per process so the
-        // free booster can read real signal level/dBm. This check sits
-        // AFTER the notification gate, so a denial here can never loop
-        // the pipeline: onResume re-enters by stage, the flag is already
-        // set, and the flow proceeds to media projection.
-        if (!phonePermissionAskedOnce &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
-            phonePermissionAskedOnce = true
-            requestPermissions(arrayOf(Manifest.permission.READ_PHONE_STATE), 9002)
-            return
-        }
-
         checkMediaProjectionAndProceed()
     }
+
 
     private fun checkMediaProjectionAndProceed() {
         permissionStage = PermissionStage.MEDIA_PROJECTION
@@ -572,23 +546,14 @@ class MainActivity : AppCompatActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
 
         if (requestCode == 9001) {
-            // F-PERMS-1: re-enter the notification stage when granted, so
-            // the READ_PHONE_STATE prompt (9002) still comes up — the old
-            // code jumped straight to media projection, so 9002 never
-            // appeared when the notification prompt was shown first.
-            // When denied, go to the phone-state gate directly: re-entering
+            // F-PERMS-1: re-enter the notification stage when granted.
+            // When denied, go straight to media projection: re-entering
             // checkNotificationAndProceed would re-prompt 9001 forever.
             if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
                 checkNotificationAndProceed()
             } else {
-                checkPhoneStateAndProceed()
+                checkMediaProjectionAndProceed()
             }
-        }
-
-        if (requestCode == 9002) {
-            // F-PERMS-2: 9002 was unhandled — the flow only recovered via
-            // onResume re-entry. Advance explicitly.
-            checkMediaProjectionAndProceed()
         }
     }
 
@@ -862,7 +827,6 @@ class MainActivity : AppCompatActivity() {
                 bool("permissionsVerified", "Permissions"),
                 bool("accessibilityReady", "Accessibility"),
                 bool("captureReady", "Capture"),
-                bool("boosterReady", "Booster"),
                 bool("enginesWarm", "Engines warm"),
                 bool("busEnabled", "Bus"),
                 bool("runtimeReady", "Runtime ready"),
@@ -898,7 +862,6 @@ class MainActivity : AppCompatActivity() {
                 alive("busAlive", "Bus", "bus-idle"),
                 alive("dispatchAlive", "Dispatch", "dispatch"),
                 alive("gameplayAlive", "Gameplay", "gameplay-idle"),
-                alive("boosterAlive", "Booster", "booster-not-ready"),
                 BulbEntry("Health checks", if (evaluations > 0) BulbState.GREEN else BulbState.YELLOW, "$evaluations checks")
             )
         )

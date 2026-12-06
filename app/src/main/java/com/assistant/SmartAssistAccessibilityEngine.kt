@@ -385,9 +385,6 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
                 // in the same change, so each executed gesture records
                 // exactly once). e2e is capture→actual-gesture-dispatch
                 // (includes bus queue wait), the truer end-to-end.
-                dispatchFrame?.let {
-                    PipelineLatencyMonitor.recordDispatch(it.capturedAtNanos, System.nanoTime())
-                }
                 ControlMappingTrainer.recordDispatch(request.phase, request.duration)
             }
 

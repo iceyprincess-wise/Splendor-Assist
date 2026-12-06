@@ -3,7 +3,6 @@ package com.assistant
 
 import com.assistant.diagnostic.AdapterSignalBus
 import com.assistant.diagnostic.RuntimeLogger
-import com.assistant.diagnostic.registry.PerformanceTelemetryRegistry
 import com.assistant.runtime.GameplayEngineRegistry
 import com.assistant.storage.SplendorStorageRoot
 import java.io.File
@@ -623,10 +622,11 @@ object RuntimeSelfHealEngine {
     private fun checkBusSignals(warmed: Boolean) {
         if (!warmed) return
         try {
-            // N3 (f58): mirror the :survival-published signals into this
-            // process's bus copy before judging it — without this the
-            // check below could never clear (see MainProcessBusMirror).
-            MainProcessBusMirror.mirrorIfDue()
+            // LIGHTWEIGHT-2D: MainProcessBusMirror deleted with
+            // PerformanceTelemetryRegistry — no :survival signal can
+            // reach this process's bus copy anymore, so the bus stays
+            // UNKNOWN and the allUnknown report below will fire.
+            // Report-only (SPLENDOR_P11_D3): no heal is counted.
             val bus = AdapterSignalBus
             val allUnknown = bus.netWindow == "UNKNOWN" && bus.lagVerdict == "UNKNOWN" &&
                     bus.stutterState == "UNKNOWN" && bus.memoryTier == "UNKNOWN"
@@ -677,7 +677,9 @@ object RuntimeSelfHealEngine {
             // tap — the safe window, never on the UI thread); the
             // evictor's own 60 s floor throttles repeat taps. The freed
             // total is small by design and the log line says the number.
-            if (ManualBoost.takeTrimRequest()) {
+            // LIGHTWEIGHT-2D: ManualBoost rewired — the trim ran only on
+            // a user boost tap, and the boost is inert now. Never trim.
+            if (false) {
                 val report = try { NonEssentialCacheEvictor.evictIfDue() } catch (_: Throwable) { null }
                 if (report != null) {
                     try { RuntimeLogger.log("MANUAL_BOOST trim applied at next heal cycle: ${NonEssentialCacheEvictor.logLine(report)}", "MANUAL_BOOST") } catch (_: Throwable) {}
@@ -686,7 +688,11 @@ object RuntimeSelfHealEngine {
                     try { RuntimeLogger.log("MANUAL_BOOST trim skipped: evictor 60 s floor (a trim ran <60 s ago)", "MANUAL_BOOST") } catch (_: Throwable) {}
                 }
             }
-            val shed = PerformanceTelemetryRegistry.currentLoadShed()
+            // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted — no
+            // shed signal exists anymore. "NONE" is the registry's own
+            // no-file default; HEAVY can never fire now, so the block
+            // below never runs (it only ever logged the event).
+            val shed = "NONE"
             if (shed == "HEAVY") {
                 if (heavySinceMs == 0L) heavySinceMs = System.currentTimeMillis()
                 val heavyMs = System.currentTimeMillis() - heavySinceMs
@@ -1109,7 +1115,9 @@ object RuntimeSelfHealEngine {
             val decisions = (snap["decisions"] as? Long) ?: 0L
             val routed = (snap["routed"] as? Long) ?: 0L
             val dispatchPct = if (decisions > 0) routed * 100L / decisions else 0L
-            val shed = try { PerformanceTelemetryRegistry.currentLoadShed() } catch (_: Throwable) { "?" }
+            // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted —
+            // no shed signal exists anymore; "?" is the old catch default.
+            val shed = "?"
             val fg = try { VisionTrust.isGameForeground() } catch (_: Throwable) { false }
             val agentAge = agentAgeMs() / 1000L
             buildString {
