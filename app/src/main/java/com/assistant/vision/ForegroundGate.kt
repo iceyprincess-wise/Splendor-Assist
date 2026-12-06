@@ -63,7 +63,9 @@ object ForegroundGate {
 
     private fun push() {
         try {
-            com.assistant.VisionTrust.setGameForeground(started <= 0)
+            // COLLECT_ZERO: forced — the gate's push is authoritative
+            // ground truth and must never be dwell-dropped.
+            com.assistant.VisionTrust.setGameForegroundForced(started <= 0)
         } catch (t: Throwable) {
             // No62-D11: the old code swallowed this silently, so a
             // VisionTrust failure left the gate and VisionTrust diverged

@@ -75,6 +75,25 @@ object RuntimeDecisionLoop {
     private val idleUntrustedFg = AtomicLong(0L)
     private val idleUntrustedFrame = AtomicLong(0L)
     private val idleUntrustedVariance = AtomicLong(0L)
+    // COLLECT_ZERO (f70): the merged idleUntrustedFg hid WHICH fg
+    // sub-cause blocked the frame (own UI vs FORCE_OFF vs AUTO-not-game
+    // vs disabled), so the 2026-12-06 session's 724 idleFg could not be
+    // attributed. Split counters below are the attribution;
+    // idleUntrustedFg stays the sum for existing readers.
+    private val idleFgOwnUi = AtomicLong(0L)
+    private val idleFgForceOff = AtomicLong(0L)
+    private val idleFgNotGame = AtomicLong(0L)
+    private val idleFgDisabled = AtomicLong(0L)
+    // COLLECT_ZERO ramp (Ed 22:36 WAT): when the fg gate re-opens after
+    // a starved period, release the load gradually — collect every 4th
+    // frame for the first 20 ramp frames, then every 2nd for the next
+    // 20, then every frame. Frame-skipping so arbitration is never
+    // biased toward particular engines.
+    private const val COLLECT_RAMP_FRAMES = 40
+    @Volatile private var rampFramesRemaining = 0
+    @Volatile private var rampFrameIndex = 0
+    private val idleFgSinceCollect = AtomicLong(0L)
+    @Volatile private var lastFgBlockLogMs = 0L
     // F37-D4/D6: the four loss exits below had no counter, so a DEC/ROUTED
     // gap could not be attributed. chooseNull splits the silent
     // chooseRequest() nulls out of idleNoContribution.
@@ -133,11 +152,64 @@ object RuntimeDecisionLoop {
         decisions.incrementAndGet()
         lastUpdatedMs = System.currentTimeMillis()
 
-        if (!com.assistant.VisionTrust.isGameForeground() || !com.assistant.SmartAssistRepository.enabled()) {
+        // COLLECT_ZERO: name the fg sub-cause instead of guessing — the
+        // merged idleFg hid whether the block was own UI, FORCE_OFF,
+        // AUTO-not-game, or disabled. Zero behaviour change: the gate
+        // blocks exactly when the old condition blocked.
+        val gameForeground = com.assistant.VisionTrust.isGameForeground()
+        val assistEnabled = com.assistant.SmartAssistRepository.enabled()
+        if (!gameForeground || !assistEnabled) {
             idleUntrusted.incrementAndGet()
             idleUntrustedFg.incrementAndGet()
+            idleFgSinceCollect.incrementAndGet()
+            val ownUi = com.assistant.vision.ForegroundGate.ownUiVisible()
+            val mode = com.assistant.OverrideStore.mode("GAME")
+            val flag = com.assistant.VisionTrust.isForegroundFlag()
+            when {
+                !assistEnabled -> idleFgDisabled.incrementAndGet()
+                ownUi -> idleFgOwnUi.incrementAndGet()
+                mode == com.assistant.OverrideStore.Mode.FORCE_OFF -> idleFgForceOff.incrementAndGet()
+                else -> idleFgNotGame.incrementAndGet()
+            }
+            val nowBlock = System.currentTimeMillis()
+            if (nowBlock - lastFgBlockLogMs >= 1_000L) {
+                lastFgBlockLogMs = nowBlock
+                try {
+                    com.assistant.diagnostic.RuntimeLogger.log(
+                        "FG_BLOCK ownUi=$ownUi mode=$mode flag=$flag enabled=$assistEnabled",
+                        "FGATE"
+                    )
+                } catch (_: Throwable) { }
+            }
             lastAction = "idle-untrusted-fg"
             return false
+        }
+
+        // COLLECT_ZERO ramp (Ed 22:36 WAT): engines are pre-warmed
+        // before the match; when the gate re-opens after starvation the
+        // full load is released GRADUALLY, never as a massive spike.
+        if (idleFgSinceCollect.get() > 0L && rampFramesRemaining <= 0) {
+            rampFramesRemaining = COLLECT_RAMP_FRAMES
+            rampFrameIndex = 0
+            try { com.assistant.diagnostic.RuntimeLogger.log("COLLECT_RAMP start frames=$COLLECT_RAMP_FRAMES", "FGATE") } catch (_: Throwable) { }
+        }
+        if (rampFramesRemaining > 0) {
+            rampFrameIndex++
+            rampFramesRemaining--
+            val collectThisFrame = when {
+                rampFrameIndex <= 20 -> rampFrameIndex % 4 == 1
+                rampFrameIndex < COLLECT_RAMP_FRAMES -> rampFrameIndex % 2 == 1
+                else -> true
+            }
+            if (rampFrameIndex >= COLLECT_RAMP_FRAMES) {
+                rampFramesRemaining = 0
+                try { com.assistant.diagnostic.RuntimeLogger.log("COLLECT_RAMP end", "FGATE") } catch (_: Throwable) { }
+            }
+            if (!collectThisFrame) {
+                idleNoContribution.incrementAndGet()
+                lastAction = "idle-ramp-skip"
+                return false
+            }
         }
 
         if (!frame.trusted) {
@@ -185,6 +257,7 @@ object RuntimeDecisionLoop {
         // requiredControlSlot is pure (controlSlot/actionClass only),
         // so per-element interleaving cannot change any verdict.
         val contributions = ArrayList<EngineContribution>()
+        idleFgSinceCollect.set(0L)
         for (c in GameplayEngineRegistry.collect(frame)) {
             if (ActionOutcomeVerifier.cooling(c.actionClass)) continue
             val scaled = c.copy(confidence = c.confidence * ActionOutcomeVerifier.confidenceFactor(c.actionClass) * EngineCreditStore.credit(c.engine))
@@ -993,6 +1066,8 @@ object RuntimeDecisionLoop {
         lastParkedTriggerMs = 0L
         idleNoContribution.set(0L); idleUntrusted.set(0L)
         idleUntrustedFg.set(0L); idleUntrustedFrame.set(0L); idleUntrustedVariance.set(0L)
+        idleFgOwnUi.set(0L); idleFgForceOff.set(0L); idleFgNotGame.set(0L); idleFgDisabled.set(0L)
+        rampFramesRemaining = 0; rampFrameIndex = 0; idleFgSinceCollect.set(0L); lastFgBlockLogMs = 0L
         gateBlocked.set(0L); staleFrame.set(0L); settingsExit.set(0L); routeRejected.set(0L); chooseNull.set(0L)
         moveHeldNoTouch.set(0L); intentHeld.set(0L)
         lastAction = "none"; lastWeight = 0f; lastUpdatedMs = 0L
@@ -1003,6 +1078,11 @@ object RuntimeDecisionLoop {
         "routed" to routed.get(),
         "idleUntrusted" to idleUntrusted.get(),
         "idleUntrustedFg" to idleUntrustedFg.get(),
+        "idleFgOwnUi" to idleFgOwnUi.get(),
+        "idleFgForceOff" to idleFgForceOff.get(),
+        "idleFgNotGame" to idleFgNotGame.get(),
+        "idleFgDisabled" to idleFgDisabled.get(),
+        "rampFramesRemaining" to rampFramesRemaining,
         "idleUntrustedFrame" to idleUntrustedFrame.get(),
         "idleUntrustedVariance" to idleUntrustedVariance.get(),
         "idleNoContribution" to idleNoContribution.get(),

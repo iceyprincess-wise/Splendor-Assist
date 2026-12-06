@@ -207,15 +207,40 @@ object RuntimeSelfHealEngine {
             // suppressor is ForegroundGate.ownUiVisible(), read
             // directly by VisionTrust.isGameForeground()). The gate owns
             // the decision while any of our activities is visible.
-            if (com.assistant.vision.ForegroundGate.ownUiVisible()) return
-            val frame = FrameAssembler.current() ?: return
+            if (com.assistant.vision.ForegroundGate.ownUiVisible()) {
+                // COLLECT_ZERO: a stuck gate must be visible, not silent.
+                if (shouldLog("FG_FORCE_SKIP_OWN_UI", "ownUiVisible")) {
+                    com.assistant.diagnostic.RuntimeLogger.log("FG_FORCE_SKIP ownUiVisible", "SELF_HEAL")
+                }
+                return
+            }
+            val frame = FrameAssembler.current()
+            if (frame == null) {
+                // COLLECT_ZERO: log the silent early return (throttled).
+                if (shouldLog("FG_FORCE_SKIP_NO_FRAME", "no-frame")) {
+                    com.assistant.diagnostic.RuntimeLogger.log("FG_FORCE_SKIP no-frame", "SELF_HEAL")
+                }
+                return
+            }
             val frameAgeMs = System.currentTimeMillis() - frame.timestampMs
-            if (frameAgeMs > 3000L) return  // capture stale — don't force
+            if (frameAgeMs > 3000L) {
+                // COLLECT_ZERO: log the silent early return (throttled).
+                if (shouldLog("FG_FORCE_SKIP_STALE_FRAME", "stale-frame ageMs=$frameAgeMs")) {
+                    com.assistant.diagnostic.RuntimeLogger.log("FG_FORCE_SKIP stale-frame ageMs=$frameAgeMs", "SELF_HEAL")
+                }
+                return
+            }  // capture stale — don't force
 
             // SPLENDOR_P12_T4_FG: forcing foreground=true with a known
             // non-game app in front made fg=true for non-game packages.
             // Empty package (eFootball child surfaces) still forces.
-            if (VisionTrust.isKnownNonGameForeground()) return
+            if (VisionTrust.isKnownNonGameForeground()) {
+                // COLLECT_ZERO: log the silent early return (throttled).
+                if (shouldLog("FG_FORCE_SKIP_NON_GAME", "known-non-game")) {
+                    com.assistant.diagnostic.RuntimeLogger.log("FG_FORCE_SKIP known-non-game pkg=${VisionTrust.lastForegroundPackage()}", "SELF_HEAL")
+                }
+                return
+            }
 
             val fg = VisionTrust.isGameForeground()
             if (!fg) {
