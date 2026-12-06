@@ -154,15 +154,9 @@ class App : Application() {
             // path lived inside OverlayService's per-frame block). The
             // :survival process must NOT start one: App.onCreate runs
             // there too, and two FilterEngines would interleave writes to
-            // the same report file. Registry initialize first: without it
-            // the file fallbacks (currentNet / currentLoadShed /
-            // currentDeviceState) can never resolve their files in this
-            // process and every read stays at its UNKNOWN default (2A-b).
-            try {
-                com.assistant.diagnostic.registry.PerformanceTelemetryRegistry.initialize(applicationContext)
-            } catch (t: Throwable) {
-                logSafe("App.onCreate: PerformanceTelemetryRegistry init failed: ${t.message}", "BOOT")
-            }
+            // the same report file.
+            // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted — the
+            // registry initialize call is gone with it.
             try {
                 com.assistant.diagnostic.FilterEngine.start()
                 logSafe("App.onCreate: FilterEngine started (main process)", "BOOT")

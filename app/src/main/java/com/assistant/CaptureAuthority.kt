@@ -168,12 +168,6 @@ object CaptureAuthority {
         try { RuntimeLogger.log(msg, "CAPTURE") } catch (_: Throwable) { }
     }
 
-    private fun publish(summary: String) {
-        try {
-            com.assistant.diagnostic.registry.PerformanceTelemetryRegistry.publishCaptureBackend(summary)
-        } catch (_: Throwable) { }
-    }
-
     private fun setBackend(next: CaptureBackend, reason: String) {
         val prev = currentBackend
         if (prev == next) return
@@ -182,10 +176,10 @@ object CaptureAuthority {
         // A switch is a new capture era: no velocity sample, no dedup or
         // variance sample may straddle it (same precedent as the rotation
         // reset in OverlayService.recreateCaptureSurfaces).
-        try { BallTelemetryBridge.reset() } catch (_: Throwable) { }
         try { OverlayService.instance?.resetFrameHistory() } catch (_: Throwable) { }
         log("CAPTURE_BACKEND $prev -> $next ($reason)")
-        publish("backend=" + next.name + " reason=" + reason)
+        // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted — the
+        // publishCaptureBackend telemetry call is gone with it.
     }
 
     private fun monitorLoop() {

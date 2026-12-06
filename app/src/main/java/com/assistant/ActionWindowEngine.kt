@@ -39,7 +39,6 @@ import com.assistant.diagnostic.RuntimeLogger
 
 
 
-import com.assistant.diagnostic.registry.PerformanceTelemetryRegistry
 import java.util.Locale
 
 
@@ -80,6 +79,24 @@ object ActionWindowEngine {
     @Volatile private var running = false
     @Volatile private var pollThread: Thread? = null
     @Volatile var verdict = "UNKNOWN"; private set
+    // LIGHTWEIGHT-2A: per-engine network parameters (Splendor's design — no
+    // separate latency/net engine). NetProbeEngine is deleted in Piece 2C
+    // (2B drill: it still has live readers — ConnectionHeal, FreeBooster,
+    // VisionCore:610 — so it stays until 2C); ActionWindow now carries its
+    // own ping values. Defaults reproduce the steady-state GO behaviour when
+    // the network is unknown/good (rtt 0, jitter 0, quality GOOD); the
+    // pre-first-probe CAUTION transient is gone by design — no probe exists
+    // anymore.
+    // LIGHTWEIGHT-2B: same pattern for the three remaining probe reads.
+    // Defaults reproduce today's steady state: uncongested (CongestionSentinel
+    // starts false), no loss (PacketLossProbe starts 0f), jitter tolerance 12
+    // (CarrierProfile GENERIC default — the startup profile before detect()).
+    @Volatile var networkRttMs: Float = 0f
+    @Volatile var networkJitterMs: Float = 0f
+    @Volatile var networkQuality: String = "GOOD"
+    @Volatile var networkCongested: Boolean = false
+    @Volatile var networkLossPct: Float = 0f
+    @Volatile var networkJitterTolMs: Float = 12f
     // 6a: `sinceMs` removed with state() — it only fed state()'s held-seconds.
     // 6a: `flips` removed — write-only (incremented, never read); `state()`
     // below is removed with it (zero callers repo-wide; the live reader
@@ -102,25 +119,25 @@ object ActionWindowEngine {
         val t = Thread {
             while (running) {
                 try {
-                    val tol = CarrierProfileEngine.jitterTolMs.toFloat()
-                    val loss = PacketLossProbeEngine.lossPct
+                    val tol = networkJitterTolMs
+                    val loss = networkLossPct
                     val next = when {
-                        CongestionSentinelEngine.congested || loss > HOLD_LOSS_PCT ||
-                            NetProbeEngine.jitter > tol * HOLD_JITTER_MULT -> "HOLD"
-                        NetProbeEngine.quality == "GOOD" && loss < GO_LOSS_PCT -> "GO"
+                        networkCongested || loss > HOLD_LOSS_PCT ||
+                            networkJitterMs > tol * HOLD_JITTER_MULT -> "HOLD"
+                        networkQuality == "GOOD" && loss < GO_LOSS_PCT -> "GO"
                         else -> "CAUTION"
                     }
                     if (next != verdict) {
                         RuntimeLogger.log("WINDOW " + verdict + " -> " + next +
-                            " (rtt=" + String.format(Locale.US, "%.0f", NetProbeEngine.rtt) +
-                            "ms jit=" + String.format(Locale.US, "%.0f", NetProbeEngine.jitter) +
+                            " (rtt=" + String.format(Locale.US, "%.0f", networkRttMs) +
+                            "ms jit=" + String.format(Locale.US, "%.0f", networkJitterMs) +
                             "ms loss=" + String.format(Locale.US, "%.0f", loss) + "%)", "NETWINDOW")
                         verdict = next
                     }
                     AdapterSignalBus.publishNet(verdict)
-                    PerformanceTelemetryRegistry.publishActionWindow(verdict,
-                        "rtt=" + NetProbeEngine.rtt.toInt() + " jit=" + NetProbeEngine.jitter.toInt() +
-                        " loss=" + loss.toInt())
+                    // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted —
+                    // the publishActionWindow mirror is gone with it. The
+                    // bus publish above is the live channel now.
                 } catch (t: Throwable) {
                     com.assistant.diagnostic.RuntimeLogger.log("NetWindow error: " + t, "NETWINDOW")
                 }

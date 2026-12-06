@@ -285,31 +285,31 @@ object GameplayDecisionEngine {
         passAuthority: Float,
         crossAuthority: Float,
         decisionAuthority: Float,
-        telemetry: TelemetrySnapshot,
+        scene: SceneSnapshot,
         temporal: TemporalMemoryState
     ): DecisionResult {
         val decideStartedMs = System.currentTimeMillis()
         recordDecisionActivation(mode, strength, "decide called by runtime path")
-        registerAmplifiedDecisionCycle(if (telemetry.confidence.isFinite()) telemetry.confidence.coerceIn(0f, 1f) else 0f)
+        registerAmplifiedDecisionCycle(if (scene.confidence.isFinite()) scene.confidence.coerceIn(0f, 1f) else 0f)
         assertGameplayDecisionPrimeAuthority("decide")
 
         val now = System.currentTimeMillis()
         // SPLENDOR_P12_T2_SIZE: a capture restart/rotation changes the
         // geometry the coordinates were measured in; treat telemetry from
         // a different capture size as stale instead of deciding on it.
-        val captureSizeChanged = telemetry.captureWidth != 0 && telemetry.captureHeight != 0 &&
-            (telemetry.captureWidth != com.assistant.vision.CameraProfile.captureWidth ||
-                telemetry.captureHeight != com.assistant.vision.CameraProfile.captureHeight)
-        val telemetryFresh = (now - telemetry.timestamp) <= MAX_TELEMETRY_AGE_MS && !captureSizeChanged
+        // LIGHTWEIGHT-2E3: the capture-size check is gone with the snapshot
+        // — size is read live from CameraProfile now, so there is no stored
+        // size to go stale against.
+        val telemetryFresh = (now - scene.timestamp) <= MAX_TELEMETRY_AGE_MS
 
         // SPLENDOR_P12_T2_GATE: 500f let a 334px teleport pass on a 288-wide
         // capture, and the playerVelocity<0 clause could never fire (the
         // only writer produced [0, 0.25]). 150f is ~half the capture width.
         val impossibleTelemetry =
-            fastAbs(telemetry.ballX - previousBallX) > 150f ||
-            fastAbs(telemetry.ballY - previousBallY) > 150f ||
-            fastAbs(telemetry.goalkeeperX - previousGoalkeeperX) > 300f ||
-            fastAbs(telemetry.goalkeeperY - previousGoalkeeperY) > 300f
+            fastAbs(scene.trackedBallX - previousBallX) > 150f ||
+            fastAbs(scene.trackedBallY - previousBallY) > 150f ||
+            fastAbs(scene.goalkeeperX - previousGoalkeeperX) > 300f ||
+            fastAbs(scene.goalkeeperY - previousGoalkeeperY) > 300f
 
         val normalizedShotAuthority = bound(shotAuthority, 0f, 1f)
         val normalizedPassAuthority = bound(passAuthority, 0f, 1f)
@@ -373,10 +373,10 @@ object GameplayDecisionEngine {
             // and never trip it again. Only trusted readings become the
             // baseline.
             if (telemetryFresh && !impossibleTelemetry) {
-                previousBallX = telemetry.ballX
-                previousBallY = telemetry.ballY
-                previousGoalkeeperX = telemetry.goalkeeperX
-                previousGoalkeeperY = telemetry.goalkeeperY
+                previousBallX = scene.trackedBallX
+                previousBallY = scene.trackedBallY
+                previousGoalkeeperX = scene.goalkeeperX
+                previousGoalkeeperY = scene.goalkeeperY
             }
             previousMode = stableMode
             previousStrength = strength

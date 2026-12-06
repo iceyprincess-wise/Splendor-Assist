@@ -479,14 +479,13 @@ class ModMenuController(private val context: Context) {
         // #161 opened UserGuidedRoomActivity with FLAG_ACTIVITY_NEW_TASK +
         // startActivity — a separate foreground Activity. Tapping it took
         // Ed OUT of the game app, and going back restarted the game.
-        // That is NOT what he asked for. The four buttons now live in a
+        // That is NOT what he asked for. The three buttons now live in a
         // collapsible inner panel INSIDE this same Mod Menu overlay
         // window: the top button toggles the panel open/closed in place,
         // the Mod Menu stays alive, no Activity is ever launched, no
         // Intent leaves the overlay, the game is never backgrounded.
-        // Same 4 wirings as the old room (same calls, same Toast + log
-        // confirmation per tap): Boost -> ManualBoost.requestManualBoost(),
-        // Re-sync -> PhysicalTouchGeteventPoller.ensureRunning() +
+        // Same 3 wirings as the old room (same calls, same Toast + log
+        // confirmation per tap): Re-sync -> PhysicalTouchGeteventPoller.ensureRunning() +
         // DispatcherDesyncGuard.reset(), Freeze ->
         // DiagnosticsAuthority.requestCollection("manual-freeze"),
         // Restart -> OverlayService.requestAutoHealSilent().
@@ -525,14 +524,6 @@ class ModMenuController(private val context: Context) {
                 }
             }
             userGuidedPanel.addView(btn)
-        }
-        addUserGuidedButton("⚡  Boost Performance") {
-            try {
-                ManualBoost.requestManualBoost()
-                "Performance boost requested — engines syncing in"
-            } catch (t: Throwable) {
-                "Boost failed (${t.javaClass.simpleName})"
-            }
         }
         addUserGuidedButton("👆  Re-sync Touch") {
             val pollerRunning = try {
@@ -749,32 +740,6 @@ class ModMenuController(private val context: Context) {
         }
         contentContainer.addView(swArmed)
 
-        val tvAuthority = TextView(context).apply {
-            text = "Engine Authority Level: ${SmartAssistRepository.configuration().authority}"
-            setTextColor(TEXT_MUTED.toColorInt())
-            textSize = 12f
-            setPadding(0, 16, 0, 4)
-        }
-        contentContainer.addView(tvAuthority)
-
-        val seekAuthority = SeekBar(context).apply {
-            max = 100
-            progress = SmartAssistRepository.configuration().authority
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    tvAuthority.text = "Engine Authority Level: $progress"
-                    if (fromUser) {
-                        smartRepo.updateAuthority(progress)
-                        // RuntimePerformanceCoordinator.masterAuthority is what the runtime reads;
-                        // the repo write alone never reached it.
-                        RuntimePerformanceCoordinator.updateAuthority(progress)
-                    }
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-            })
-        }
-        contentContainer.addView(seekAuthority)
 
         val tvPass = TextView(context).apply {
             text = "Pass Force Threshold: ${SmartAssistRepository.configuration().passThreshold}"

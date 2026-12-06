@@ -92,6 +92,18 @@ class ActiveGestureController(
 
     private val memoryOptimizer = MemoryStabilityOptimizer(service)
 
+    // LIGHTWEIGHT-2A: per-engine display parameter (Splendor's design).
+    // DisplayProfileEngine is deleted; the controller carries its own panel
+    // rate. Default 60f = DisplayProfileEngine's own default (and the 60 Hz
+    // panel behaviour the old call documented: is120Hz stays false). Set to
+    // 120f on a true 120 Hz panel.
+    @Volatile var displayPanelHz: Float = 120f // LIGHTWEIGHT-2C: Splendor PROVEN 2026-12-06 — Redmi 15C panel is 120 Hz (was 60f)
+    // LIGHTWEIGHT-2B: per-engine measured-RTT value (Splendor's design).
+    // Default 0L = NetProbeEngine.rtt before the first probe (it starts 0f),
+    // so no behaviour change before measurement exists. NetProbeEngine itself
+    // is deleted in Piece 2C (live readers remain); this read is gone now.
+    @Volatile var networkRttMs: Long = 0L
+
     init {
         // L8 (batch 1): register the optimizer with the liveness reporter
         // at controller creation — the startup `optimizer=` line fires
@@ -192,16 +204,17 @@ class ActiveGestureController(
         // the real detected goal centre (the keeper stands on the goal line).
         // The previous hard-coded 1500f/360f was presented to the scoring
         // vector as if it were a measured keeper position.
-        val liveTelemetry = TelemetryRepository.current()
+        // LIGHTWEIGHT-2E3: the telemetry fallback is gone with the bridge —
+        // the repository's keeper slot was itself copied from SceneTracker
+        // by VisionCore, so when the scene keeper is invisible the telemetry
+        // value was a stale copy of the same keeper. Goal centre covers it.
         val dynamicGkX = when {
             earlyScene.goalkeeperVisible -> earlyScene.goalkeeperX
-            liveTelemetry.goalkeeperX > 0f -> liveTelemetry.goalkeeperX
             earlyScene.goalDetected -> (earlyScene.goalLeftX + earlyScene.goalRightX) / 2f
             else -> 0f
         }
         val dynamicGkY = when {
             earlyScene.goalkeeperVisible -> earlyScene.goalkeeperY
-            liveTelemetry.goalkeeperY > 0f -> liveTelemetry.goalkeeperY
             earlyScene.goalDetected -> (earlyScene.goalTopY + earlyScene.goalBottomY) / 2f
             else -> 0f
         }
@@ -236,9 +249,6 @@ class ActiveGestureController(
                 deltaX.toDouble()
             )
         ).toFloat()
-
-        val telemetry =
-            TelemetryRepository.current()
 
         val hasBall = run {
             val own = Phase3WorldStateStore.current().ownership
@@ -477,7 +487,7 @@ class ActiveGestureController(
                 passAuthority = passAuthority,
                 crossAuthority = crossAuthority,
                 decisionAuthority = decisionAuthority,
-                telemetry = telemetry,
+                scene = SceneTracker.current(),
                 temporal = worldState.temporalMemoryState
             )
 
@@ -959,14 +969,14 @@ class ActiveGestureController(
                 safeBoostedBaseDuration,
                 strength,
                 // Letter F (item 19): the two defaulted params finally
-                // get real inputs — display rate from
-                // DisplayProfileEngine.panelHz, measured RTT from
-                // NetProbeEngine.rtt (same ping signal ActionWindowEngine
-                // already reads). On a 60 Hz panel is120Hz stays false;
-                // rtt is 0 until the first probe, so no behaviour change
-                // before measurement exists.
-                DisplayProfileEngine.panelHz >= 120f,
-                NetProbeEngine.rtt.toLong()
+                // get real inputs — display rate from this engine's own
+                // displayPanelHz parameter (LIGHTWEIGHT-2A: DisplayProfileEngine
+                // deleted; default 120f), measured RTT from this engine's own
+                // networkRttMs parameter (LIGHTWEIGHT-2B: was NetProbeEngine.rtt).
+                // On a 120 Hz panel is120Hz is true; rtt is 0 until the
+                // first probe, so no behaviour change before measurement exists.
+                displayPanelHz >= 120f,
+                networkRttMs
             )
         val inputDiagnostics =
             InputAccumulationDiagnosticsEngine.analyze(

@@ -2,7 +2,6 @@ package com.assistant
 
 import android.os.SystemClock
 import com.assistant.diagnostic.RuntimeLogger
-import com.assistant.diagnostic.registry.PerformanceTelemetryRegistry
 
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
@@ -71,13 +70,13 @@ object GameCoexistenceGovernor {
             // FramePacingEngine).
             admittedEmaMs = if (admittedEmaMs == 0f) deltaMs.toFloat()
             else admittedEmaMs * (1 - ADMITTED_ALPHA) + deltaMs * ADMITTED_ALPHA
-            // Primary signal: the panel gap, measured in :survival by
-            // FramePacingEngine and delivered through the registry — the
-            // governor runs in main and cannot read the :survival volatile
-            // directly (same process-boundary trap as #116's brake).
-            val (panelGap, panelBudget) = try {
-                PerformanceTelemetryRegistry.currentPanelGap()
-            } catch (_: Throwable) { Pair(-1f, -1f) }
+            // LIGHTWEIGHT-2D: the panel-gap signal is gone with
+            // PerformanceTelemetryRegistry (FramePacingEngine was deleted
+            // in 2A). Pair(-1f, -1f) always falls through to the
+            // admitted-frame EMA classification below — the only signal
+            // left. Its lines are re-baselined so a normal match reads
+            // GREEN and only sustained slowness reads RED/YELLOW.
+            val (panelGap, panelBudget) = Pair(-1f, -1f)
             if (panelGap >= 0f && panelBudget > 0f) {
                 currentPressure = when {
                     panelGap > PANEL_RED_MULT * panelBudget -> PressureLevel.RED
@@ -117,11 +116,10 @@ object GameCoexistenceGovernor {
         // the classification block so it also applies on the first
         // frame, and is read here (not via a new channel) because the
         // device snapshot already carries the battery field.
-        val batteryForcesYellow = try {
-            val s = PerformanceTelemetryRegistry.currentDeviceState()
-            val fresh = System.currentTimeMillis() - s.updatedMs < 15_000L
-            fresh && s.batteryLevel in 0..14 && !s.batteryCharging
-        } catch (_: Throwable) { false }
+        // LIGHTWEIGHT-2D: disabled — the battery publisher (the
+        // PerformanceScheduler registry mirror) is gone with the
+        // registry, so no battery signal can ever arrive here.
+        val batteryForcesYellow = false
         if (batteryForcesYellow && currentPressure == PressureLevel.GREEN) {
             currentPressure = PressureLevel.YELLOW
             lastPressureSource = "battery"
@@ -144,16 +142,9 @@ object GameCoexistenceGovernor {
         // raises GREEN -> YELLOW); this block was re-based onto the
         // post-#120 file (4fd90cf) by the coordinator, so this stage
         // pushes cleanly on live HEAD.
-        try {
-            val dev = PerformanceTelemetryRegistry.currentDeviceState()
-            val fresh = System.currentTimeMillis() - dev.updatedMs < 15_000L
-            if (fresh && (dev.stutterState == "OSCILLATION" || dev.stutterState == "HICCUP") &&
-                currentPressure == PressureLevel.GREEN
-            ) {
-                currentPressure = PressureLevel.YELLOW
-                lastPressureSource = "stutter"
-            }
-        } catch (_: Throwable) { }
+        // LIGHTWEIGHT-2D: disabled — the stutter publishers
+        // (BurstForensicsEngine, LagVerdictEngine) were deleted in 2A,
+        // so no stutterState can ever arrive here anymore.
         // #129 (gap 7 — thermal LIGHT): status 1 is the last thermal band
         // with no mitigation. InputThermalEliminatorEngine treats LIGHT as
         // CLEAR (its else-branch publishes THERMAL_THROTTLE_CLEAR; only
@@ -172,11 +163,10 @@ object GameCoexistenceGovernor {
         // bounded, not pinned. The snapshot's updatedMs refreshes on every
         // publisher write, so freshness here is the snapshot's, not the
         // thermal value's own age.
-        val thermalForcesYellow = try {
-            val s = PerformanceTelemetryRegistry.currentDeviceState()
-            val fresh = System.currentTimeMillis() - s.updatedMs < 15_000L
-            fresh && s.thermalStatus == 1
-        } catch (_: Throwable) { false }
+        // LIGHTWEIGHT-2D: disabled — the thermal publisher (the
+        // PerformanceScheduler registry mirror) is gone with the
+        // registry, so no thermal signal can ever arrive here.
+        val thermalForcesYellow = false
         if (thermalForcesYellow && currentPressure == PressureLevel.GREEN) {
             currentPressure = PressureLevel.YELLOW
             lastPressureSource = "thermal"
@@ -187,11 +177,13 @@ object GameCoexistenceGovernor {
 
     fun getPressure(): PressureLevel = currentPressure
 
+    // LIGHTWEIGHT-2D: OCR always runs (Grace §3 default). The registry
+    // panel-gap / battery / stutter / thermal signals that fed the
+    // pressure gate are gone with the registry, and OCR is
+    // vision-critical — it must never be throttled by a dead perf
+    // signal. Analytics and diagnostics still shed on the
+    // admitted-frame EMA pressure below.
     fun shouldRunOcr(): Boolean {
-        if (getPressure() == PressureLevel.RED) return false
-        if (getPressure() == PressureLevel.YELLOW) {
-            return frameCounter.get() % 4 == 0
-        }
         return true
     }
 

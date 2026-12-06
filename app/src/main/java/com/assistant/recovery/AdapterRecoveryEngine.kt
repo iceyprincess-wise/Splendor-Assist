@@ -14,8 +14,8 @@ import com.assistant.diagnostic.registry.AdapterHealthRegistry
 /*
  * D31-5: this engine was dead - start() had no callers repo-wide, so no
  * recovery scan ever ran. It is NOT superseded: WatchdogAdapterService
- * (the :survival watchdog) restarts only performance_engine and
- * gameplay_engine, every 15s with no cooldown; it cannot restart itself,
+ * (the :survival watchdog) restarts only gameplay_engine,
+ * every 15s with no cooldown; it cannot restart itself,
  * and nothing else re-launches it after death - IgnitionEngine.ignite()
  * is a one-shot at boot. This engine is the only mechanism that can
  * restart adapter_watchdog, and it must run in the MAIN process to do
@@ -67,8 +67,6 @@ object AdapterRecoveryEngine {
 
         private val adapterMap =
         mapOf(
-            "performance_engine" to
-                "com.assistant.PerformanceEngineService",
 
             "adapter_watchdog" to
                 "com.assistant.adapter.watchdog.WatchdogAdapterService",

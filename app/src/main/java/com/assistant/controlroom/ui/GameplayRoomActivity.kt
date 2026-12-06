@@ -21,8 +21,6 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.assistant.CaptaincySkillEngine
 import com.assistant.ConAIEngine
-import com.assistant.CongestionSentinelEngine
-import com.assistant.ConnectionHealEngine
 import com.assistant.CrowdingZoneDetector
 import com.assistant.DashboardInjector
 import com.assistant.RuntimeDecisionLoop
@@ -655,56 +653,19 @@ class GameplayRoomActivity : AppCompatActivity() {
             // CRITICAL / PRESSURE (isCritical / isUnderPressure).
             // thermalStatus is the Android thermal scale 0=NONE..6=
             // SHUTDOWN, -1 = missing (publishThermal coerces to -1..6).
-            val netWin = AdapterSignalBus.netWindow
-            val lagVerd = AdapterSignalBus.lagVerdict
-            val stut = AdapterSignalBus.stutterState
             val therm = AdapterSignalBus.thermalStatus
-            val memTier = AdapterSignalBus.memoryTier
-            val memAvail = AdapterSignalBus.memoryAvailMb
-            val inputCls = AdapterSignalBus.inputClassification
-            val inputMs = AdapterSignalBus.inputLatencyMs
-            val capThr = AdapterSignalBus.captureThrottle
-            val execBrk = AdapterSignalBus.executionBrake
             val crowdZone = AdapterSignalBus.crowdingZone
             val crowdLvlBus = AdapterSignalBus.crowdingLevel
-            val healCount = ConnectionHealEngine.diagnostics()["healCount"] ?: 0
-            val congested = CongestionSentinelEngine.diagnostics()["congested"] ?: false
-            val congestedSecs = CongestionSentinelEngine.diagnostics()["congestedForSecs"] ?: 0L
             val envHostile = AdapterSignalBus.environmentHostile
             busGrid?.let { grid ->
                 renderBulbGrid(grid, listOf(
-                    BulbEntry("Net", when (netWin) {
-                        "GO" -> BulbState.GREEN
-                        "HOLD" -> BulbState.RED
-                        else -> BulbState.YELLOW
-                    }, netWin),
-                    BulbEntry("Lag", when (lagVerd) {
-                        "SMOOTH" -> BulbState.GREEN
-                        "CHOKING" -> BulbState.RED
-                        else -> BulbState.YELLOW
-                    }, lagVerd),
-                    BulbEntry("Stutter", when (stut) {
-                        "CALM" -> BulbState.GREEN
-                        "SEIZURE" -> BulbState.RED
-                        else -> BulbState.YELLOW
-                    }, stut),
                     BulbEntry("Thermal", when {
                         therm < 0 -> BulbState.YELLOW
                         therm <= 1 -> BulbState.GREEN
                         therm == 2 -> BulbState.YELLOW
                         else -> BulbState.RED
                     }, "$therm"),
-                    BulbEntry("Memory", when (memTier) {
-                        "CRITICAL" -> BulbState.RED
-                        "PRESSURE" -> BulbState.YELLOW
-                        else -> BulbState.GREEN
-                    }, "$memTier (${memAvail}MB)"),
-                    BulbEntry("Input", if (inputCls == "LAGGING" || inputCls == "TOUCH_IRQ_STALL") BulbState.RED else BulbState.GREEN, "$inputCls (${inputMs}ms)"),
-                    BulbEntry("Capture throttle", if (capThr == 0) BulbState.GREEN else BulbState.YELLOW, "$capThr"),
-                    BulbEntry("Exec brake", if (execBrk == 0) BulbState.GREEN else BulbState.YELLOW, "$execBrk"),
                     BulbEntry("Crowding zone", if (crowdZone) BulbState.RED else BulbState.GREEN, "$crowdZone ($crowdLvlBus)"),
-                    BulbEntry("Net heals", if (((healCount as? Number)?.toLong() ?: 0L) > 0L) BulbState.GREEN else BulbState.YELLOW, "$healCount heals"),
-                    BulbEntry("Congested", if ((congested as? Boolean) == true) BulbState.RED else BulbState.GREEN, "$congested ${congestedSecs}s"),
                     BulbEntry("Env hostile", if (envHostile) BulbState.RED else BulbState.GREEN, "$envHostile")
                 ))
             }

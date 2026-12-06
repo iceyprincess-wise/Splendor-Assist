@@ -149,7 +149,8 @@ object RuntimeHealthMonitor {
                 )
 
         // ---- booster: cross-process heartbeats, fresh ones only ----
-        val boosterAlive = try { com.assistant.BoosterIgnition.isFleetReady() } catch (_: Throwable) { false }
+        // LIGHTWEIGHT-2C: no booster fleet anymore — nothing to be not-ready.
+        val boosterAlive = true
 
         val degraded = mutableListOf<String>()
 
@@ -160,7 +161,6 @@ object RuntimeHealthMonitor {
         if (!busAlive) degraded += "bus-idle"
         if (!dispatchAlive) degraded += "dispatch-stale"
         if (!gameplayAlive) degraded += "gameplay-idle"
-        if (!boosterAlive) degraded += "booster-not-ready"
         if (emergencyRejected > 0L) degraded += "emergency-rejected"
 
         // Phase 2 (DiagnosticsAuthority): SYSTEM VIEW is cached only —

@@ -2,7 +2,6 @@ package com.assistant
 // F49_PATCH_V1
 
 import android.os.SystemClock
-import com.assistant.diagnostic.AdapterSignalBus
 import com.assistant.execution.CentralExecutionBus
 import com.assistant.execution.ContributionRegistry
 import com.assistant.execution.ExecutionRequest
@@ -173,8 +172,10 @@ object RuntimeDecisionLoop {
         // what the engine actually did. Scale the weight every arbiter reads
         // (weight = authority * confidence) by the operator authority. At the
         // 100% default the factor is 1.0, so default behaviour is unchanged.
-        // LIGHTWEIGHT-1: RuntimePerformanceCoordinator deleted — authority
-        // constant 100 (the Mod Menu default; factor 1.0, behaviour unchanged).
+        // LIGHTWEIGHT-1 (corrected 2G): authority constant 100 (the Mod Menu
+        // default; factor 1.0, behaviour unchanged). RuntimePerformanceCoordinator
+        // was NOT deleted — it still exists with live callers; only the Mod Menu
+        // authority write path was removed in Piece 1.
         val authorityFactor = 1f
         // #142 fix 6 (fused RDL loop): this was collect().filter{}.map{}
         // .filter{} (+ a conditional second .map{}) — four intermediate
@@ -213,7 +214,11 @@ object RuntimeDecisionLoop {
                 }
             }
         }
-        val netHold = AdapterSignalBus.netIsHold
+        // LIGHTWEIGHT-2A: AdapterSignalBus.netIsHold deleted — the net window
+        // (ActionWindowEngine) no longer publishes HOLD from a probe; the bus
+        // default is UNKNOWN, which reads as "not hold", and the rewired
+        // ActionWindow defaults to GO. Constant false preserves that default.
+        val netHold = false
         
         // ConAI Meta-Arbiter decision loop
         val best = ConAIEngine.arbitrate(frame, contributions, netHold)

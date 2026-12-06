@@ -66,9 +66,12 @@ object OffsideRiskEstimationEngine {
                 }
             }
 
+            // LIGHTWEIGHT-2E (3): stamp the verdict onto the lane
+            // itself so contributors can gate on lane.offsideSafe
+            // without re-running the analysis.
             result.add(
                 OffsideRisk(
-                    lane = lane,
+                    lane = lane.copy(offsideSafe = isSafe),
                     risk = risk,
                     safe = isSafe
                 )

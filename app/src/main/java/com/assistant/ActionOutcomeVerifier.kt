@@ -181,7 +181,6 @@ object ActionOutcomeVerifier {
                 // Queue item 7 (F5): dispatch→effect-observed latency —
                 // the dispatch→on-screen proxy. pre.third is the dispatch
                 // time (Pending.at); only confirmed effects sample.
-                pre?.let { PipelineLatencyMonitor.recordEffect(it.third, now, it.first.frameId, currentFrame.frameId) }
             }
             GestureExecutionAuthority.recordEffectObserved(id, effect)
             // Slice C (target-arrival check, observation only — no

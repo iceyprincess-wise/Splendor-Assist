@@ -96,17 +96,15 @@ object RuntimeCoordinator {
         // opening the G3 booster gate") but the call was missing, so
         // isFleetReady() stayed false forever and the runtime stalled at
         // G2_CAPTURE_READY (booster-not-ready, bus-idle, execution starved).
-        try {
-            com.assistant.BoosterIgnition.verifyFleetHealth()
-        } catch (_: Throwable) { }
-
-        val healthy = try {
-            com.assistant.BoosterIgnition.isFleetReady()
-        } catch (_: Throwable) { false }
+        // LIGHTWEIGHT-2C: no booster fleet anymore — the G3 gate must not
+        // wait for a fleet that will never be READY (a false gate stalls the
+        // runtime at G2_CAPTURE_READY, execution starved — the field-stall
+        // root cause the P0-A comment above describes). Gate always open.
+        val healthy = true
 
         if (healthy) {
             if (boosterReady.compareAndSet(false, true)) {
-                transition("G3 BOOSTER_READY [fleet health confirmed by BoosterIgnition]")
+                transition("G3 BOOSTER_READY [no booster fleet — gate always open]")
             }
         } else {
             // Fleet not ready (COLD/WARMING/DEGRADED) -- re-open gate to reflect reality.
@@ -144,7 +142,6 @@ object RuntimeCoordinator {
         //   survived a shutdown. Next cold-start: isFleetReady() returned true immediately
         //   (ignited still latched), bypassing fleet quorum re-verification entirely.
         boosterReady.set(false)
-        try { com.assistant.BoosterIgnition.reset() } catch (_: Throwable) {}
         resetRuntimeState()
         transition("RUNTIME_OFF")
     }
@@ -159,11 +156,9 @@ object RuntimeCoordinator {
         try { RuntimeDecisionLoop.reset() } catch (_: Throwable) {}
         try { com.assistant.runtime.GameplayEngineRegistry.resetAll() } catch (_: Throwable) {}
         try { FrameAssembler.reset() } catch (_: Throwable) {}
-        try { BallTelemetryBridge.reset() } catch (_: Throwable) {}
         // Q68-53 (batch 5b): TelemetryRepository.reset() existed with no
         // caller — its first caller. Without it the repository's counters
         // survived a session reset and read stale into the next epoch.
-        try { TelemetryRepository.reset() } catch (_: Throwable) {}
         // Q62-2 (batch 5b): OverlaySelfMask.resetStats() existed with no
         // caller — its first caller. Without it the mask's hit/pass stats
         // accumulated across sessions and the dashboard read a stale total.
@@ -290,7 +285,6 @@ object RuntimeCoordinator {
         // are now handled atomically by AppContributorRegistration to prevent 
         // dual-initialization races and warm-up idempotency issues.
         // This function now strictly handles read-only ignition for stores and engines only.
-        try { TelemetryRepository.current() } catch (_: Throwable) {}
         try { SceneTracker.current() } catch (_: Throwable) {}
         try { Phase3WorldStateStore.current() } catch (_: Throwable) {}
         try { SmartAssistRepository.enabled() } catch (_: Throwable) {}

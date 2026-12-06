@@ -364,11 +364,9 @@ object InAppAgentCore {
                     lastReigniteMs = nowMs
                     val ctx = RuntimeSelfHealEngine.appContext()
                     if (ctx != null) {
-                        try { com.assistant.BoosterIgnition.reset() } catch (_: Throwable) {}
-                        try { com.assistant.BoosterIgnition.ensureIgnited(ctx) } catch (_: Throwable) {}
                         try { RuntimeCoordinator.refreshBoosterReadyFromRegistry() } catch (_: Throwable) {}
                         RuntimeLogger.log(
-                            "AGENT ACTION ReigniteFleet: booster reset + re-ignited + G3 re-verified",
+                            "AGENT ACTION ReigniteFleet: G3 re-verified (booster fleet removed)",
                             "AGENT"
                         )
                     } else {

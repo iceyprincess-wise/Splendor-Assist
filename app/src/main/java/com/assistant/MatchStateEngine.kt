@@ -41,7 +41,14 @@ data class MatchState(
     val scoreFor: Int = 0,
     val scoreAgainst: Int = 0,
     val phase: MatchPhase = MatchPhase.UNKNOWN,
-    val known: Boolean = false
+    val known: Boolean = false,
+    // LIGHTWEIGHT-2E5 (7): cards/fouls, parsed from the same OCR text.
+    // No team attribution: the OCR text carries no team signal for the
+    // carded player (TrackedPlayer has no name), so kind + minute only
+    // — lastCardTeam is deliberately NOT a field.
+    val lastCardKind: String = "",
+    val lastCardMinute: Int = 0,
+    val lastFoulMinute: Int = 0
 )
 
 object MatchStateEngine {
@@ -59,6 +66,17 @@ object MatchStateEngine {
     // ("67:23"), never "67'" — the old conjunction could never fire.
     private val CLOCK_REGEX = Regex("(\\d{1,3}):([0-5]\\d)")
     private val FULLTIME_REGEX = Regex("(?i)\\bft\\b|full[- ]?time")
+    // LIGHTWEIGHT-2E5 (7): card/foul keywords. Parse-only — the same
+    // OCR text observe() already receives; a 1.5 s tick can miss a
+    // short banner, and a card/foul is recorded only with a minute.
+    private val CARD_REGEX = Regex("(?i)\\b(yellow|red)\\s+card\\b")
+    private val FOUL_REGEX = Regex("(?i)\\bfoul\\b")
+
+    // LIGHTWEIGHT-2E5 (7): caution weight for decisions after a card.
+    // DECLARED, NO CONSUMER YET — without team attribution a card
+    // cannot tell our caution from the opponent's, so no consumer
+    // reads it until attribution exists. 0f = today's behaviour.
+    @Volatile var cardCautionWeight: Float = 0f
 
     // FULLTIME-EARLY FIX (HOS4 round, Dec 2026): a single OCR tick
     // containing a standalone "FT" / "full time" flipped phase to
@@ -111,6 +129,9 @@ object MatchStateEngine {
     fun observe(text: String): MatchState {
         if (text.isBlank()) return state
         val nowMs = System.currentTimeMillis()
+        // LIGHTWEIGHT-2E5 (7): card/foul keywords in this tick's text.
+        val cardKind = CARD_REGEX.find(text)?.groupValues?.get(1)?.uppercase() ?: ""
+        val foulSeen = FOUL_REGEX.containsMatchIn(text)
         val fulltime = FULLTIME_REGEX.containsMatchIn(text)
         fulltimeStreak = if (fulltime) fulltimeStreak + 1 else 0
         val fulltimeConfirmed = fulltimeStreak >= FULLTIME_TEXT_MIN_STREAK
@@ -173,6 +194,17 @@ object MatchStateEngine {
                 }
                 return done
             }
+            // LIGHTWEIGHT-2E5 (7): no minute this tick, but a card/foul
+            // was seen and the match is known — record it against the
+            // stored minute; a card without a minute is not recorded.
+            if ((cardKind.isNotEmpty() || foulSeen) && state.known) {
+                state = state.copy(
+                    lastCardKind = if (cardKind.isNotEmpty()) cardKind else state.lastCardKind,
+                    lastCardMinute = if (cardKind.isNotEmpty()) state.minute else state.lastCardMinute,
+                    lastFoulMinute = if (foulSeen) state.minute else state.lastFoulMinute
+                )
+                lastUpdatedMs = System.currentTimeMillis()
+            }
             return state
         }
         if (minute < 0 || minute > 120) return state
@@ -201,7 +233,12 @@ object MatchStateEngine {
             scoreFor = forGoals,
             scoreAgainst = againstGoals,
             phase = phase,
-            known = true
+            known = true,
+            // LIGHTWEIGHT-2E5 (7): card/foul recorded against this
+            // tick's minute; otherwise the previous values are kept.
+            lastCardKind = if (cardKind.isNotEmpty()) cardKind else prev.lastCardKind,
+            lastCardMinute = if (cardKind.isNotEmpty()) minute else prev.lastCardMinute,
+            lastFoulMinute = if (foulSeen) minute else prev.lastFoulMinute
         )
         if (next.phase == MatchPhase.FULLTIME && prev.phase != MatchPhase.FULLTIME && minute < 90) {
             android.util.Log.w("MatchState",

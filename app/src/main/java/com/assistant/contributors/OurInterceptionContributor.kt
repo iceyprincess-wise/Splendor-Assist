@@ -2,6 +2,7 @@ package com.assistant.contributors
 
 import com.assistant.OpponentPassLaneEngine
 import com.assistant.runtime.*
+import kotlin.math.atan2
 import kotlin.math.hypot
 
 /*
@@ -75,28 +76,59 @@ object OurInterceptionContributor : GameplayContributor {
         val defenders = frame.entities.filter { it.teammate && !it.isGoalkeeper }
         if (defenders.isEmpty()) return null
 
+        // LIGHTWEIGHT-2E4 (3): intent commit — the carrier's heading is
+        // atan2 of his measured velocity (the same atan2
+        // TrackedPlayer.headingRadians carries); null when he is static,
+        // and the heading term then reads neutral inside the engine.
+        val carrierSpeed = hypot(
+            carrier.velocityXPerSecond.toDouble(),
+            carrier.velocityYPerSecond.toDouble()
+        ).toFloat()
+        val carrierHeading: Float? = if (carrierSpeed > 1f) {
+            atan2(
+                carrier.velocityYPerSecond.toDouble(),
+                carrier.velocityXPerSecond.toDouble()
+            ).toFloat()
+        } else null
+
         // The mirror race, every defender: collect (defender, lane),
         // apply the race veto, then take the fastest arrival first.
+        // Intent commit (gated by intentWeight, default 0f): when the
+        // weight is set, the pre-move commits to the carrier's most
+        // likely target (predictTarget) instead of the fastest arrival
+        // — but ONLY among lanes that already passed the same race
+        // veto, and only when such a candidate exists; otherwise the
+        // pick is exactly today's fastest arrival. At the 0f default
+        // the target is never computed and the pick is unchanged.
         data class Candidate(
             val defenderId: Int,
-            val lane: OpponentPassLaneEngine.LaneIntercept
+            val lane: OpponentPassLaneEngine.LaneIntercept,
+            val isPredictedTarget: Boolean = false
         )
         val candidates = ArrayList<Candidate>()
         for (defender in defenders) {
-            for (lane in OpponentPassLaneEngine.analyze(
-                carrier.x, carrier.y, receivers, defender
-            )) {
+            val lanes = OpponentPassLaneEngine.analyze(
+                carrier.x, carrier.y, receivers, defender, carrierHeading
+            )
+            val target = if (OpponentPassLaneEngine.intentWeight > 0f) {
+                OpponentPassLaneEngine.predictTarget(lanes)
+            } else null
+            for (lane in lanes) {
                 if (!lane.predictedIntercept) continue
                 // Race veto: cannot arrive (defender time past ball
                 // time + buffer) => never offered, however good the lane.
                 if (lane.defenderTimeSec > lane.ballTimeSec +
                     OpponentPassLaneEngine.SAFE_PASS_BUFFER_SEC
                 ) continue
-                candidates.add(Candidate(defender.id, lane))
+                candidates.add(
+                    Candidate(defender.id, lane, lane.receiverId == target?.first)
+                )
             }
         }
         if (candidates.isEmpty()) return null
-        val best = candidates.minByOrNull { it.lane.defenderTimeSec } ?: return null
+        val best = candidates.filter { it.isPredictedTarget }
+            .minByOrNull { it.lane.defenderTimeSec }
+            ?: candidates.minByOrNull { it.lane.defenderTimeSec } ?: return null
 
         return EngineContribution(
             engine = engineName,

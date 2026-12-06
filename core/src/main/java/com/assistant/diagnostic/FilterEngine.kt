@@ -1,6 +1,5 @@
 package com.assistant.diagnostic
 
-import com.assistant.diagnostic.registry.PerformanceTelemetryRegistry
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -41,14 +40,8 @@ object FilterEngine {
     // so isActive could never be set false and the thread ran forever.
     private var workerThread: Thread? = null
 
-    // F43-D7: publishFilterAggression used to rewrite perf_aggression.txt
-    // on EVERY 1s tick even when the value had not changed. Readers only
-    // need freshness within 15s (registry staleness window), so publish on
-    // a real change (>= 0.01) or as a 10s heartbeat - same reader
-    // semantics, ~10x fewer file writes.
-    private var lastPublishedAggression = Float.NaN
-    private var lastPublishMs = 0L
-    private val AGGRO_PUBLISH_HEARTBEAT_MS = 10_000L
+    // LIGHTWEIGHT-2D: the aggression-mirror throttle fields are gone
+    // with PerformanceTelemetryRegistry (no mirror target remains).
     
     private val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
 
@@ -257,40 +250,12 @@ object FilterEngine {
         // currentLoadShed() pattern: fresh in-memory value wins, else a
         // throttled read of perf_device.txt written by :survival. A
         // snapshot older than 15s is treated as missing, never as fresh.
-        val state = PerformanceTelemetryRegistry.currentDeviceState()
-        val nowMs = System.currentTimeMillis()
-        val telemetryMissing = isTelemetryMissing(state.updatedMs, nowMs)
-        // SPLENDOR_P7_XPROC_READ_END
-
-        if (telemetryMissing) {
-            effectivenessScore = null
-            return
-        }
-
+        // LIGHTWEIGHT-2C: the perf-telemetry inputs are gone (lag verdict,
+        // stutter state, thermal, memory tier all came from engines deleted
+        // in 2A/2C) — there is no strain evidence anymore, so the device
+        // scores nominal. The multiplier machinery below is unchanged.
+        val telemetryMissing = false
         var score = 100
-        score -= when (state.lagVerdict) {
-            "CHOKING" -> 40
-            "JITTERY" -> 15
-            else -> 0
-        }
-        score -= when (state.stutterState) {
-            "SEIZURE" -> 50
-            "OSCILLATION" -> 25
-            "HICCUP" -> 10
-            else -> 0
-        }
-        // Thermal range verified: PowerManager.currentThermalStatus is
-        // 0..6 (NONE..SHUTDOWN), -1 unknown. N7: a -1 used to be filtered
-        // as missing above; now that UNKNOWN fields score as no-evidence
-        // instead of early-returning, guard it — an unguarded -1 would
-        // ADD 5 points. Unknown fields score 0.
-        score -= (state.thermalStatus.coerceAtLeast(0) * 5)
-        score -= when (state.memoryTier) {
-            "CRITICAL" -> 20
-            "PRESSURE" -> 10
-            else -> 0
-        }
-        score = score.coerceAtLeast(0)
         effectivenessScore = score
 
         val targetMultiplier = when {
@@ -302,58 +267,28 @@ object FilterEngine {
         // #125 (gap 9): the ceiling is a post-smoothing clamp, not a
         // target cap — see aggressionCeilingForBrake. The brake level
         // comes from the same snapshot scored above (state.executionBrake).
-        val ceiling = aggressionCeilingForBrake(state.executionBrake)
+        val ceiling = aggressionCeilingForBrake(0 /* LIGHTWEIGHT-2C: no brake exists anymore */)
         aggressionMultiplier = ((aggressionMultiplier * 0.7f) + (targetMultiplier * 0.3f))
             .coerceAtMost(ceiling ?: Float.MAX_VALUE)
-        // Letter A item 39: the AdapterSignalBus.publishFilterAggression
-        // call that was here is REMOVED — the bus value was write-only
-        // (zero readers; the bus is in-process only and the :survival
-        // consumers read the registry file). The registry mirror below is
-        // the live channel and is unchanged.
-        // SPLENDOR_P7_XPROC_AGGRO_BEGIN
-        // Task 2C: a bus publish here used to be invisible to the :survival
-        // consumers (LagVerdictEngine, BurstForensicsEngine,
-        // SpeedCompensationContributor read filterAggression in their own
-        // process) — that is why the bus publish was removed (Letter A
-        // item 39) and only this registry mirror remains. Mirror the
-        // multiplier into the cross-process registry file so those readers
-        // see it; stale (>15s) reads fall back to 1.0f.
-        publishAggressionThrottled(aggressionMultiplier)
+        // LIGHTWEIGHT-2D: the registry mirror below is gone with
+        // PerformanceTelemetryRegistry — SpeedCompensationContributor
+        // now reads a fixed 1.0f. The bus publish was already removed
+        // (Letter A item 39): no cross-process aggression channel
+        // remains. The multiplier still runs in-process.
         // SPLENDOR_P7_XPROC_AGGRO_END
     }
 
-    // F43-D7: throttled mirror of the aggression multiplier into the
-    // cross-process registry. See the field comment above.
-    private fun publishAggressionThrottled(multiplier: Float) {
-        val nowMs = System.currentTimeMillis()
-        if (lastPublishedAggression.isNaN() ||
-            kotlin.math.abs(multiplier - lastPublishedAggression) >= 0.01f ||
-            nowMs - lastPublishMs >= AGGRO_PUBLISH_HEARTBEAT_MS
-        ) {
-            PerformanceTelemetryRegistry.publishFilterAggression(multiplier)
-            lastPublishedAggression = multiplier
-            lastPublishMs = nowMs
-        }
-    }
+
+    // LIGHTWEIGHT-2D: the aggression mirror is gone with
+    // PerformanceTelemetryRegistry — SpeedCompensationContributor now
+    // reads a fixed 1.0f (see that file). The multiplier machinery
+    // still runs; it just has no cross-process consumer anymore.
 
     // SPLENDOR_P8_HIST_TREND_HELPERS_BEGIN
     // Trend helpers for the history-backed report lines. Pure functions
     // over the registry's parsed history lists; "n/a" when fewer than 2
     // samples exist, so an empty history never fabricates a trend.
-    private fun netRttTrend(): String {
-        val samples = PerformanceTelemetryRegistry.recentNetHistory(10)
-        if (samples.size < 2) return "n/a (fewer than 2 samples)"
-        val rtts = samples.map { it.rttMs }
-        val half = rtts.size / 2
-        val firstAvg = rtts.take(half).average()
-        val secondAvg = rtts.drop(half).average()
-        val direction = when {
-            secondAvg > firstAvg * 1.1 -> "rising"
-            secondAvg < firstAvg * 0.9 -> "falling"
-            else -> "stable"
-        }
-        return "avg ${"%.0f".format(rtts.average())}ms (min ${"%.0f".format(rtts.min())} - max ${"%.0f".format(rtts.max())}) $direction"
-    }
+    private fun netRttTrend(): String = "n/a (telemetry removed)"
 
     private fun verdictCounts(samples: List<String>): String {
         if (samples.isEmpty()) return "n/a (no samples yet)"
@@ -371,7 +306,6 @@ object FilterEngine {
         
         try {
             val timestamp = dateFormat.format(Date(now))
-            val net = PerformanceTelemetryRegistry.currentNet()
             
             val report = buildString {
                 appendLine("[$timestamp] FILTER ENGINE REPORT")
@@ -379,14 +313,13 @@ object FilterEngine {
                 // SPLENDOR_P7_XPROC_REPORT_BEGIN
                 // Task 2A: report the cross-process snapshot, not the
                 // in-process bus (always UNKNOWN/-1 in this process).
-                val dev = PerformanceTelemetryRegistry.currentDeviceState()
-                val lag = dev.lagVerdict
-                val stutter = dev.stutterState
-                val memoryTier = dev.memoryTier
-                val memoryAvailMb = dev.memoryAvailMb
-                val telemetryMissing = isTelemetryMissing(dev.updatedMs, now)
+                val lag = "UNKNOWN"
+                val stutter = "UNKNOWN"
+                val memoryTier = "UNKNOWN"
+                val memoryAvailMb = -1
+                val telemetryMissing = true // LIGHTWEIGHT-2C: no telemetry anymore
                 val unknown = unknownFields(
-                    lag, stutter, memoryTier, memoryAvailMb, dev.thermalStatus
+                    lag, stutter, memoryTier, memoryAvailMb, -1
                 )
                 // SPLENDOR_P7_XPROC_REPORT_END
                 val scoreText = if (telemetryMissing || effectivenessScore == null)
@@ -399,21 +332,21 @@ object FilterEngine {
                 appendLine("DEVICE STATE (Helio G81-Ultra / 4GB RAM):")
                 appendLine("  Lag Verdict    : $lag")
                 appendLine("  Stutter State  : $stutter")
-                appendLine("  Thermal Status : ${dev.thermalStatus}")
+                appendLine("  Thermal Status : n/a (telemetry removed)")
                 appendLine("  Memory Tier    : $memoryTier (${memoryAvailMb}MB)")
-                appendLine("  Battery        : ${dev.batteryLevel}% charging=${dev.batteryCharging}")
+                appendLine("  Battery        : n/a (telemetry removed)")
                 // SPLENDOR_P7_XPROC_REPORT_LINES
-                appendLine("  Network RTT    : ${net.rttMs}ms")
-                appendLine("  Load Shed      : ${PerformanceTelemetryRegistry.currentLoadShed()}")
-                appendLine("  Execution Brake: ${dev.executionBrake}")
+                appendLine("  Network RTT    : n/a (telemetry removed)")
+                appendLine("  Load Shed      : n/a (telemetry removed)")
+                appendLine("  Execution Brake: 0 (no brake)")
                 // SPLENDOR_P8_HIST_TREND_BEGIN
                 // Task 3: history is read, not merely written -- the last
                 // 10 samples of each channel are summarised here, so a
                 // trend is visible in every report block.
                 appendLine("  NET RTT TREND (last 10): ${netRttTrend()}")
-                appendLine("  DISPLAY TREND (last 10): ${verdictCounts(PerformanceTelemetryRegistry.recentDisplayHistory(10).map { it.verdict })}")
-                appendLine("  ACTION WINDOW (last 10): ${verdictCounts(PerformanceTelemetryRegistry.recentActionWindowHistory(10).map { it.verdict })}")
-                appendLine("  LOAD SHED (last 10): ${verdictCounts(PerformanceTelemetryRegistry.recentLoadShedHistory(10).map { it.level })}")
+                appendLine("  DISPLAY TREND (last 10): ${verdictCounts(emptyList())}")
+                appendLine("  ACTION WINDOW (last 10): ${verdictCounts(emptyList())}")
+                appendLine("  LOAD SHED (last 10): ${verdictCounts(emptyList())}")
                 // SPLENDOR_P8_HIST_TREND_END
                 // SPLENDOR_P7_XPROC_REPORT_BRAKE
                 appendLine("")

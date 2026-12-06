@@ -37,8 +37,8 @@ import com.assistant.compliance.ComplianceState
  * own settings page.
  *
  * Why this screen exists: the system's App info → App permissions page
- * only ever lists runtime permissions, and this app declares only two
- * (Notifications, Phone). The other permissions are SPECIAL permissions
+ * only ever lists runtime permissions, and this app declares only one
+ * (Notifications). The other permissions are SPECIAL permissions
  * (All files access, Display over other apps, Battery optimisation,
  * Install unknown apps, Alarms & reminders) plus the Accessibility
  * service — Android puts those under "Special permissions" / the
@@ -74,9 +74,9 @@ class PermissionsRoomActivity : AppCompatActivity() {
     private var listContainer: LinearLayout? = null
     private var summaryView: TextView? = null
 
-    // F-PERMS3: runtime permissions (Notifications, Phone) are asked
+    // F-PERMS3: runtime permissions (Notifications) are asked
     // with this launcher, self-contained in this screen — MainActivity's
-    // onRequestPermissionsResult (9001/9002) belongs to the pipeline
+    // onRequestPermissionsResult (9001) belongs to the pipeline
     // and is not touched. Any result re-reads the live state.
     private val runtimePermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -127,7 +127,7 @@ class PermissionsRoomActivity : AppCompatActivity() {
         root.addView(titleTv)
 
         val subTv = TextView(this).apply {
-            text = "Every permission the app needs · tap a missing one to open its settings page · the system's App info page only lists Notifications and Phone, the rest are here"
+            text = "Every permission the app needs · tap a missing one to open its settings page · the system's App info page only lists Notifications, the rest are here"
             textSize = 10f; setTextColor(ThemeTokens.TEXT_MUTED)
             setPadding(0, 0, 0, dp(8))
         }
@@ -409,11 +409,6 @@ class PermissionsRoomActivity : AppCompatActivity() {
         }
     } catch (_: Throwable) { false }
 
-    private fun phoneGranted(): Boolean = try {
-        ContextCompat.checkSelfPermission(
-            this, Manifest.permission.READ_PHONE_STATE
-        ) == PackageManager.PERMISSION_GRANTED
-    } catch (_: Throwable) { false }
 
     // ── Tap-to-fix: the same intents the pipeline already uses ──────
 
@@ -463,9 +458,6 @@ class PermissionsRoomActivity : AppCompatActivity() {
         }
     }
 
-    private fun fixPhone() {
-        runtimePermissionLauncher.launch(Manifest.permission.READ_PHONE_STATE)
-    }
 
     private fun refreshNow() {
         val container = listContainer ?: return
@@ -507,7 +499,6 @@ class PermissionsRoomActivity : AppCompatActivity() {
                 entry("Alarms & reminders", "Exact alarms for update reminders", alarmsGranted(), ::fixAlarms),
                 entry("Accessibility service", "Reads the screen so the engines can see the game", accessibilityGranted(), ::fixAccessibility),
                 entry("Notifications", "Shows engine and update notices", notificationsGranted(), ::fixNotifications),
-                entry("Phone", "Reads signal level for the booster", phoneGranted(), ::fixPhone)
             )
             rows.forEach { tally(it.status == PermStatus.GRANTED); box(it) }
 

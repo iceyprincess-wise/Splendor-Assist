@@ -10,10 +10,6 @@ object RuntimePerformanceCoordinator {
     @Volatile
     private var masterAuthority:Int = 100
 
-    fun updateAuthority(authority:Int){
-        masterAuthority = authority.coerceIn(0,100)
-    }
-
     fun authority():Int = masterAuthority
 
     // No68-E1-D41: runtimeAuthority() returned authority * 10 (0..1000)

@@ -26,12 +26,20 @@ import com.assistant.execution.ContributionRegistry
 import com.assistant.execution.ExecutionRequest
 import com.assistant.execution.ExecutionSource
 import com.assistant.overlay.repository.GoalkeeperRuntimeState
-import com.assistant.TelemetryRepository
 
 object OmnipotentGoalkeeperEngine {
     // No65-D13: the ballTrajectory array + BALL_* consts are gone — the
     // array was written on every defensive-layer call and never read
     // anywhere, and the ball velocity params fed only that dead write.
+    // LIGHTWEIGHT-2E (1b): shot-power rush boost. 0f = today's
+    // behaviour (keeper urgency ignores shot power). Declared here so
+    // the parameter exists with its default; WIRING into rush urgency
+    // is a 2E-second-stage item (reads BallTrajectoryPredictor
+    // .current().lastKickSpeedMs once the px->m scale is calibrated).
+    // Until wired it is inert — do not mistake the declaration for
+    // the effect.
+    @Volatile var shotPowerRushBoost: Float = 0f
+
     @Volatile private var lastGkLayerTimestamp = 0L
 
     // Item 12 (A10): which defensive-layer action fired last, so the
@@ -212,27 +220,26 @@ object OmnipotentGoalkeeperEngine {
     // and the save evaluation still runs for a REFLEX-only frame.
     private fun runPreShotRushIfNeeded() {
         if (!GoalkeeperRuntimeState.enabled) return
-        val t = try { TelemetryRepository.current() } catch (_: Throwable) { return }
-        val hasRealGk = t.goalkeeperX != 0f && t.goalkeeperY != 0f
-        if (!hasRealGk) return
-        if (t.ballX == 0f && t.ballY == 0f) return
         val scene = try { com.assistant.SceneTracker.current() } catch (_: Throwable) { null } ?: return
-        val attacker = nearestAttackerToBall(t.ballX, t.ballY, scene) ?: return
+        val hasRealGk = scene.goalkeeperX != 0f && scene.goalkeeperY != 0f
+        if (!hasRealGk) return
+        if (scene.trackedBallX == 0f && scene.trackedBallY == 0f) return
+        val attacker = nearestAttackerToBall(scene.trackedBallX, scene.trackedBallY, scene) ?: return
         // Keeper velocity is per-frame in the predictor — the same unit
         // PreShotRushEngine takes, so no fps is guessed.
         val pred = try { com.assistant.KeeperTrajectoryPredictor.current() } catch (_: Throwable) { null }
         if (!PreShotRushEngine.shouldRush(
-                t.goalkeeperX, t.goalkeeperY,
+                scene.goalkeeperX, scene.goalkeeperY,
                 pred?.velocityX ?: 0f, pred?.velocityY ?: 0f,
-                attacker.x, attacker.y, t.ballX, t.ballY
+                attacker.x, attacker.y, scene.trackedBallX, scene.trackedBallY
             )
         ) return
         val pressureSlot = com.assistant.ControlMappingTrainer.slotCenter(4)
         processGoalkeeperDefensiveLayer(
-            ballX = t.ballX,
-            ballY = t.ballY,
-            gkX = t.goalkeeperX,
-            gkY = t.goalkeeperY,
+            ballX = scene.trackedBallX,
+            ballY = scene.trackedBallY,
+            gkX = scene.goalkeeperX,
+            gkY = scene.goalkeeperY,
             nearestAttackerX = attacker.x,
             nearestAttackerY = attacker.y,
             pressureButtonX = capturedWidth * pressureSlot.first,
@@ -393,14 +400,9 @@ object OmnipotentGoalkeeperEngine {
         lastDefensiveAction = DefensiveAction.NONE
         capturedWidth = width.toFloat()
         capturedHeight = height.toFloat()
-        // B2: resync the scan's ball from fresh telemetry BEFORE any
-        // read below uses it — the scan used to read a frozen ball
-        // while the game was live (N3-trace B). A fresh slot is a
-        // no-op; a stale slot with no fresh scene ball logs BALL_STALE.
-        try { com.assistant.BallTelemetryResync.resyncIfStale() } catch (_: Throwable) { }
-        // Item 12 (12a): pre-shot 1v1 rush — real positions, no gauge.
-        runPreShotRushIfNeeded()
-        // Accessibility connectivity is a dispatch prerequisite, not a detection gate.
+        // LIGHTWEIGHT-2E3: bridge + resync deleted — the scan below
+        // reads the ball straight from SceneTracker (fresh per frame),
+        // so there is no slot to resync and no frozen ball.
         // Detection and decision readiness proceed regardless of dispatch availability.
         // REMOVED: if (isProcessingFrame) return. Frame scanning MUST NEVER be blocked by execution queue!
 
@@ -460,8 +462,8 @@ object OmnipotentGoalkeeperEngine {
         // Item 12 (A10): the result is no longer read — the RUSH state
         // lives in lastDefensiveAction, so this is a bare run block.
         run {
-            val t = TelemetryRepository.current()
-            val hasRealGk = t.goalkeeperX != 0f && t.goalkeeperY != 0f
+            val sceneNow = try { com.assistant.SceneTracker.current() } catch (_: Throwable) { null } ?: return@run false
+            val hasRealGk = sceneNow.goalkeeperX != 0f && sceneNow.goalkeeperY != 0f
             // FABRICATED-THREAT GATE: previously this layer ran on every frame and
             // invented the attacker (width/2, height*0.7) and the keeper
             // (width/2, height*0.9) whenever real telemetry was absent, so the
@@ -493,7 +495,6 @@ object OmnipotentGoalkeeperEngine {
                 // this frame, there is no rush at all (see the
                 // bestOppDist guard below) — the gauge pixel is never
                 // the rush target.
-                val sceneNow = try { com.assistant.SceneTracker.current() } catch (_: Throwable) { null }
                 var attackerX = detectedX.toFloat()
                 var attackerY = detectedY.toFloat()
                 var bestOppDist = Float.MAX_VALUE
@@ -501,7 +502,7 @@ object OmnipotentGoalkeeperEngine {
                     for (p in sceneNow.trackedPlayers) {
                         if (p.isUserTeam || p.isGoalkeeper) continue
                         if (p.lastSeenFrame != sceneNow.frameNumber) continue
-                        val d = kotlin.math.hypot(p.x - t.ballX, p.y - t.ballY)
+                        val d = kotlin.math.hypot(p.x - sceneNow.trackedBallX, p.y - sceneNow.trackedBallY)
                         if (d < bestOppDist) { bestOppDist = d; attackerX = p.x; attackerY = p.y }
                     }
                 }
@@ -515,10 +516,10 @@ object OmnipotentGoalkeeperEngine {
                 // read); the save evaluation below still runs.
                 if (bestOppDist == Float.MAX_VALUE) return@run false
                 processGoalkeeperDefensiveLayer(
-                    ballX = t.ballX,
-                    ballY = t.ballY,
-                    gkX = t.goalkeeperX,
-                    gkY = t.goalkeeperY,
+                    ballX = sceneNow.trackedBallX,
+                    ballY = sceneNow.trackedBallY,
+                    gkX = sceneNow.goalkeeperX,
+                    gkY = sceneNow.goalkeeperY,
                     nearestAttackerX = attackerX,
                     nearestAttackerY = attackerY,
                     pressureButtonX = width * pressureSlot.first,
@@ -531,7 +532,7 @@ object OmnipotentGoalkeeperEngine {
                     // gate moves up the pitch instead of being a fixed 0.7.
                     // Item 12 (A2): renamed — this was never an attacker
                     // check, it is a ball-Y danger-zone check.
-                    isBallInDangerZone = (t.ballY > height * if (GoalkeeperRuntimeState.aggressiveMode) 0.55f else 0.7f),
+                    isBallInDangerZone = (sceneNow.trackedBallY > height * if (GoalkeeperRuntimeState.aggressiveMode) 0.55f else 0.7f),
                     isGkDetected = hasRealGk
                 )
             }
@@ -571,10 +572,15 @@ object OmnipotentGoalkeeperEngine {
             // has NO goalDetected/goalLeftX/goalRightX fields (only ball /
             // keeper telemetry), so the goal comes from SceneTracker
             // (guarded; "n/a" when unavailable) and the ball is re-read
-            // from TelemetryRepository (the local `t` above is scoped
+            // from the live scene (the local `t` above is scoped
             // inside the run{} block and is not visible here).
-            val p10Tele = TelemetryRepository.current()
-            val p10Scene = try { com.assistant.SceneTracker.current() } catch (_: Throwable) { null }
+            // LIGHTWEIGHT-2E4: null-guard, same pattern as runPreShotRushIfNeeded
+            // :223 — the scene is the only source now the bridge is gone, so
+            // with no scene there is no save evaluation this frame (the P10
+            // block is the last statement of this function, so ?: return
+            // skips nothing else). Without the guard every bare p10Scene
+            // member access below is a compile error (nullable receiver).
+            val p10Scene = try { com.assistant.SceneTracker.current() } catch (_: Throwable) { null } ?: return
             // L12 (batch 1): the save path's zone comes from the BALL via
             // the Model-X logic (ThreatZoneEngine.zoneOfBall), not from
             // the scan strip's gauge pixel — the strip only ever yields
@@ -586,8 +592,8 @@ object OmnipotentGoalkeeperEngine {
             // save path. The strip zone stays on the log line as
             // stripZone= for audit.
             val ballZone = ThreatZoneEngine.zoneOfBall(
-                p10Tele.ballX,
-                p10Tele.ballY,
+                p10Scene.trackedBallX,
+                p10Scene.trackedBallY,
                 p10Scene?.goalLeftX ?: 0f,
                 p10Scene?.goalRightX ?: 0f,
                 p10Scene?.goalDetected ?: false,
@@ -603,18 +609,18 @@ object OmnipotentGoalkeeperEngine {
             // uses, so the router only rushes when the attacker still
             // has the ball (a shot already in flight fails the
             // possession check and dives instead).
-            val rushAttacker = nearestAttackerToBall(p10Tele.ballX, p10Tele.ballY, p10Scene)
+            val rushAttacker = nearestAttackerToBall(p10Scene.trackedBallX, p10Scene.trackedBallY, p10Scene)
             val rushPred = try { com.assistant.KeeperTrajectoryPredictor.current() } catch (_: Throwable) { null }
             val isOneVsOne = rushAttacker != null && PreShotRushEngine.shouldRush(
-                p10Tele.goalkeeperX, p10Tele.goalkeeperY,
+                p10Scene.goalkeeperX, p10Scene.goalkeeperY,
                 rushPred?.velocityX ?: 0f, rushPred?.velocityY ?: 0f,
-                rushAttacker.x, rushAttacker.y, p10Tele.ballX, p10Tele.ballY
+                rushAttacker.x, rushAttacker.y, p10Scene.trackedBallX, p10Scene.trackedBallY
             )
             val decision = ThreatPriorityEngine.evaluate(
                 detectedThreat,
                 ballZone,
-                p10Tele.ballX.toInt(),
-                p10Tele.ballY.toInt(),
+                p10Scene.trackedBallX.toInt(),
+                p10Scene.trackedBallY.toInt(),
                 width,
                 height,
                 // Q68-86 (batch 5b — D15): live ball trajectory speed so
@@ -719,7 +725,7 @@ object OmnipotentGoalkeeperEngine {
                     " zone=" + decision.zone + " dir=" + decision.direction + "(ShotDirectionEngine)" +
                     " pri=" + decision.priority + "(ThreatPriorityEngine)" + " band=" + decision.heightBand + " normX=" + decision.normX +
                     " px=(" + detectedX + "," + detectedY + ") stripZone=" + detectedZone + " cap=" + width + "x" + height +
-                    " ball=(" + p10Tele.ballX + "," + p10Tele.ballY + ")" +
+                    " ball=(" + p10Scene.trackedBallX + "," + p10Scene.trackedBallY + ")" +
                     " goalDet=" + p10GoalDet + " goalCX=" + p10GoalCx +
                     " fused=" + fused.isShot + ":" + fused.confidence + " src=" + fused.sources + " save=" + saveDecision +
                     " goalBound=" + keeperGoalBoundScan.goalBound + " predY=" + ballPrediction.predictedY +
@@ -731,11 +737,11 @@ object OmnipotentGoalkeeperEngine {
                 "GOALKEEPER")
 
             // Phase 3 REVIVE-DIVE: keeper position is the real tracked
-            // keeper from this frame's telemetry (p10Tele, same source
+            // keeper from this frame's live scene (p10Scene, same source
             // the pre-shot rush uses) — never a fabricated point.
             evaluateOpponentShotTrajectory(
                 decision, saveDecision, fused, mouth,
-                p10Tele.goalkeeperX, p10Tele.goalkeeperY
+                p10Scene.goalkeeperX, p10Scene.goalkeeperY
             )
         }
     }
@@ -1300,8 +1306,8 @@ object OmnipotentGoalkeeperEngine {
                     // visibility — a save offered while the keeper is
                     // not visible is a blind offer, and the log must
                     // say so instead of counting it silently.
-                    val gkTele = try { TelemetryRepository.current() } catch (_: Throwable) { null }
-                    val keeperVisible = gkTele != null && gkTele.goalkeeperX != 0f && gkTele.goalkeeperY != 0f
+                    val gkScene = try { com.assistant.SceneTracker.current() } catch (_: Throwable) { null }
+                    val keeperVisible = gkScene != null && gkScene.goalkeeperX != 0f && gkScene.goalkeeperY != 0f
                     com.assistant.diagnostic.RuntimeLogger.log(
                         "GK_SAVE accepted action=" + finalAction + " keeperVisible=" + keeperVisible,
                         "GOALKEEPER")
