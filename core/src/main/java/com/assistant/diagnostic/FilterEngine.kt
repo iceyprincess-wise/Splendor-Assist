@@ -316,7 +316,7 @@ object FilterEngine {
                 val lag = "UNKNOWN"
                 val stutter = "UNKNOWN"
                 val memoryTier = "UNKNOWN"
-                val memoryAvailMb = -1
+                val memoryAvailMb = -1L
                 val telemetryMissing = true // LIGHTWEIGHT-2C: no telemetry anymore
                 val unknown = unknownFields(
                     lag, stutter, memoryTier, memoryAvailMb, -1

@@ -81,6 +81,8 @@ class App : Application() {
         installF47CrashMirror()
         registerComponentCallbacks(object : ComponentCallbacks2 {
             override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {}
+            override fun onTrimMemory(level: Int) {}
+            override fun onLowMemory() {}
         })
         try { CrashForensics.install() } catch (t: Throwable) { android.util.Log.e("App", "CrashForensics.install failed, no crash forensics this session", t) }
 
