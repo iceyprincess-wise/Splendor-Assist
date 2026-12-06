@@ -80,12 +80,8 @@ class App : Application() {
         try { com.assistant.ControlMappingTrainer.initialize(this) } catch (_: Throwable) { }
         installF47CrashMirror()
         registerComponentCallbacks(object : ComponentCallbacks2 {
-            override fun onTrimMemory(level: Int) = DiagnosticSamplers.onTrimMemory(level)
-            @Suppress("DEPRECATION")
-            override fun onLowMemory() = DiagnosticSamplers.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
             override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {}
         })
-        DiagnosticSamplers.start(this)
         try { CrashForensics.install() } catch (t: Throwable) { android.util.Log.e("App", "CrashForensics.install failed, no crash forensics this session", t) }
 
         val currentProcess = getCurrentProcessName()
@@ -146,8 +142,6 @@ class App : Application() {
 
         if (isMainProcess) {
             DeathWatch.install(this)
-            com.assistant.diagnostic.TruthLogcatEngine.start()
-            com.assistant.diagnostic.GhostLogger.start()
             com.assistant.diagnostic.EngineLogger.start()
             com.assistant.controlroom.ControlRoomBootstrap.initialize()
             com.assistant.controlroom.AdapterControlRoomSync.start(this)

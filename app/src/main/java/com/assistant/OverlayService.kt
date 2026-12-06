@@ -347,11 +347,9 @@ class OverlayService : Service(), ComponentCallbacks2 {
             // from NONE in-game. NONE is unchanged (16 ms, memory gate).
             // The decision engines themselves are untouched: same decisions
             // on the freshest admitted frame, lower cadence under shed.
-            val brake = try {
-                val s = com.assistant.diagnostic.registry.PerformanceTelemetryRegistry.currentDeviceState()
-                val fresh = System.currentTimeMillis() - s.updatedMs < 15_000L
-                if (fresh) when (s.executionBrake) { 2 -> 100L; 1 -> 66L; else -> 0L } else 0L
-            } catch (_: Throwable) { 0L }
+            // LIGHTWEIGHT-1: load-shed brake deleted — capture interval no
+            // longer follows the brake (memory gate + ManualBoost only).
+            val brake = 0L
             val combined = if (brake > 0L) maxOf(memory, brake) else memory
             // #160 (manual boost): the user-armed boost is a manual brake.
             // While it is active the in-game interval is max(combined,
@@ -478,7 +476,6 @@ class OverlayService : Service(), ComponentCallbacks2 {
     private val imageAvailableListener = ImageReader.OnImageAvailableListener { reader ->
         val image = try { reader.acquireLatestImage() } catch (_: Throwable) { null } ?: return@OnImageAvailableListener
         com.assistant.CrashForensics.mark(2, 1, captureFrameCount)
-        com.assistant.DiagnosticSamplers.onCaptureFrame(System.nanoTime())
         com.assistant.CrashForensics.mark(5, 4, captureFrameCount)
         val acquiredAtNanos = System.nanoTime()
         // No68-C-D15: capturedAtNanos used to be the acquire time, so the

@@ -1,7 +1,6 @@
 package com.assistant
 
 import com.assistant.diagnostic.RuntimeLogger
-import com.assistant.diagnostic.TruthLogcatEngine
 import com.assistant.diagnostic.registry.PerformanceTelemetryRegistry
 import com.assistant.storage.SplendorStorageRoot
 import java.io.File
@@ -176,14 +175,8 @@ object DiagnosticsAuthority {
             PerformanceTelemetryRegistry.publishSystemView(view.summary())
         } catch (_: Throwable) {
         }
-        // System-server lines feed the truth tail directly (file write),
-        // capped at MAX_LINES — never through RuntimeLogger's 256 queue.
-        for (line in view.systemServerLines) {
-            try {
-                TruthLogcatEngine.writeSystemLine(line)
-            } catch (_: Throwable) {
-            }
-        }
+        // LIGHTWEIGHT-1: TruthLogcatEngine deleted — system-server lines
+        // are no longer copied to Truth_logcat.txt (accepted log loss).
         try {
             RuntimeLogger.log("DIAG_SYSTEM_VIEW collected " + view.summary(), "DIAG")
         } catch (_: Throwable) {

@@ -173,8 +173,9 @@ object RuntimeDecisionLoop {
         // what the engine actually did. Scale the weight every arbiter reads
         // (weight = authority * confidence) by the operator authority. At the
         // 100% default the factor is 1.0, so default behaviour is unchanged.
-        val authorityFactor =
-            RuntimePerformanceCoordinator.authority().coerceIn(0, 100) / 100f
+        // LIGHTWEIGHT-1: RuntimePerformanceCoordinator deleted — authority
+        // constant 100 (the Mod Menu default; factor 1.0, behaviour unchanged).
+        val authorityFactor = 1f
         // #142 fix 6 (fused RDL loop): this was collect().filter{}.map{}
         // .filter{} (+ a conditional second .map{}) — four intermediate
         // lists per frame. One pass now: same predicates in the same
@@ -398,11 +399,7 @@ object RuntimeDecisionLoop {
             // .executeDirectRequest), which covers every dispatch path
             // (RDL's own accepted branch executed zero times in v220,
             // so the leg never recorded). See PipelineLatencyMonitor.
-            // L3 (batch 1): density telemetry at the dispatch decision.
-            DensityTelemetryLogger.logDensity(
-                frame.defenderDensity,
-                terminalRequest.actionClass?.name ?: "NONE"
-            )
+
             // L5 / Q68-55 (batch 1): the action-triggered hook, wired at
             // the dispatch site. (noteActionTriggered had zero callers
             // before this round; the snapshot published permanent 0s.)
@@ -747,9 +744,10 @@ object RuntimeDecisionLoop {
         // returns -1 when no effect has been confirmed in the window —
         // that contributes zero (age term alone, as before). The read is
         // a single synchronized Long, no allocation.
-        val forwardLatencyNanos = PipelineLatencyMonitor.effectMeanMs().let {
-            if (it < 0L) 0L else it * 1_000_000L
-        }
+        // LIGHTWEIGHT-1: PipelineLatencyMonitor deleted — forwardLatencyMs
+        // is now a per-engine parameter, default 0L (age term alone, as
+        // when the monitor returned -1). No separate latency engine.
+        val forwardLatencyNanos = 0L
         val motion = com.assistant.execution.AimMotion(aimOriginX, aimOriginY, best.targetX, best.targetY,
             (target?.velocityXPerSecond ?: 0f) - originVx, (target?.velocityYPerSecond ?: 0f) - originVy,
             frame.predictedAtNanos, deflectionRadius, frameWidth(), frameHeight(),
