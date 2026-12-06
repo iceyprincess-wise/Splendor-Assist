@@ -230,6 +230,14 @@ object GestureExecutionAuthority {
         if (frame == null) return false
         if (!frame.trusted) return false
         if (nowMs - frame.timestampMs > MATCH_STATE_MAX_AGE_MS) return false
+        // OCR page-gate (Ed 2026-12-06, FULL gate): the game plan page must
+        // have armed the gate after the last FULLTIME flip.
+        val gateDeny = try { GamePlanGate.denyReason(MatchStateEngine.lastFulltimeMs()) }
+            catch (_: Throwable) { "not-armed" }
+        if (gateDeny != null) {
+            logGateDeny(gateDeny, nowMs)
+            return false
+        }
         return true
     }
 
@@ -253,14 +261,31 @@ object GestureExecutionAuthority {
     // the v341 logs). Every TOUCH_TRACE now carries the gate inputs, and
     // the G4 rejection line carries them too. Fail-safe: any read failure
     // yields "matchState=unavailable", never a throw on the dispatch path.
+    // OCR page-gate (Ed 2026-12-06): throttled GATE_DENY log + the last
+    // deny reason for the snapshot leg. At most one line per 5 s per
+    // reason; the reason var itself always tracks the latest denial.
+    @Volatile private var lastGateDenyLogMs = 0L
+    private var lastGateDenyReason: String? = null
+
+    private fun logGateDeny(reason: String, nowMs: Long) {
+        val sameReason = reason == lastGateDenyReason
+        lastGateDenyReason = reason
+        if (sameReason && nowMs - lastGateDenyLogMs < 5_000L) return
+        lastGateDenyLogMs = nowMs
+        try { RuntimeLogger.log("GATE_DENY reason=$reason", "GATE") } catch (_: Throwable) { }
+    }
+
     private fun matchStateSnapshot(nowMs: Long): String {
         return try {
             val s = MatchStateEngine.current()
             val upd = try { MatchStateEngine.lastUpdateMs() } catch (_: Throwable) { 0L }
             val f = try { FrameAssembler.current() } catch (_: Throwable) { null }
+            val gateArmed = try { GamePlanGate.armedSince(MatchStateEngine.lastFulltimeMs()) } catch (_: Throwable) { false }
+            val gateArmedAt = try { GamePlanGate.armedAtMs() } catch (_: Throwable) { -1L }
             "matchKnown=${s.known} matchPhase=${s.phase} matchMinute=${s.minute} " +
                 "matchScore=${s.scoreFor}-${s.scoreAgainst} matchAgeMs=${if (upd > 0L) nowMs - upd else -1} " +
-                "frameTrusted=${f?.trusted ?: false} frameAgeMs=${if (f != null) nowMs - f.timestampMs else -1}"
+                "frameTrusted=${f?.trusted ?: false} frameAgeMs=${if (f != null) nowMs - f.timestampMs else -1} " +
+                "gateArmed=$gateArmed gateArmedAtMs=$gateArmedAt gateDeny=${lastGateDenyReason ?: "none"}"
         } catch (_: Throwable) { "matchState=unavailable" }
     }
 

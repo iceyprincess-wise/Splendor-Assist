@@ -86,6 +86,7 @@ class App : Application() {
         // agree. In-session 60 s latch, Manual Match bypass, FULLTIME and
         // forgotten-ON behaviour are all unchanged.
         try { MatchStateEngine.reset() } catch (_: Throwable) { }
+        try { GamePlanGate.reset() } catch (_: Throwable) { }
         RuntimeLogger.initialize(this)
 
         // L15 (batch 1): restore the persisted VisionConfiguration

@@ -100,6 +100,14 @@ object MatchStateEngine {
     // cannot prove live play — only recency of a parse can. 0 = never parsed.
     @Volatile private var lastUpdatedMs = 0L
 
+    // OCR page-gate (Ed 2026-12-06): wall time of the last FULLTIME flip.
+    // Process-lifetime on purpose — reset() does NOT clear it: match 2 in
+    // the same process needs it to compare against the fresh armedAtMs.
+    // A fresh process re-initialises it to 0.
+    @Volatile private var lastFulltimeMs = 0L
+
+    fun lastFulltimeMs(): Long = lastFulltimeMs
+
     // EXEC FIX (v342: score+clock fired 2x in a 90-min match, all 1312
     // known-state gate rejects stale >10 s, median 173 s): the score and
     // the clock almost never share one OCR tick — the HUD clock DOES reach
@@ -191,6 +199,7 @@ object MatchStateEngine {
                 if (!wasFulltime) {
                     android.util.Log.w("MatchState",
                         "FULLTIME via text streak=$fulltimeStreak text=${text.take(200)}")
+                    lastFulltimeMs = System.currentTimeMillis()
                 }
                 return done
             }
@@ -243,6 +252,7 @@ object MatchStateEngine {
         if (next.phase == MatchPhase.FULLTIME && prev.phase != MatchPhase.FULLTIME && minute < 90) {
             android.util.Log.w("MatchState",
                 "FULLTIME via text streak=$fulltimeStreak minute=$minute text=${text.take(200)}")
+            lastFulltimeMs = System.currentTimeMillis()
         }
         state = next
         lastUpdatedMs = System.currentTimeMillis()

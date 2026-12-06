@@ -1763,12 +1763,26 @@ class OverlayService : Service(), ComponentCallbacks2 {
                         
                         if (task.isSuccessful) {
                             val visionText = task.result
-                        val detectedText = visionText.textBlocks.asSequence()
-                            .filterNot { com.assistant.vision.OverlaySelfMask.isSelfDrawnCapture(it.boundingBox) }
-                            .joinToString(" ") { it.text }
+                        val keptBlocks = visionText.textBlocks.filterNot {
+                            com.assistant.vision.OverlaySelfMask.isSelfDrawnCapture(it.boundingBox)
+                        }
+                        val detectedText = keptBlocks.joinToString(" ") { it.text }
                             .replace("\n", " ")
+                        // OCR page-gate (Ed 2026-12-06): thread the blocks
+                        // through with centre fractions; blocks with a null
+                        // box are dropped here only (their text still reaches
+                        // MatchStateEngine via the joined string).
+                        val gateBlocks = keptBlocks.mapNotNull { b ->
+                            b.boundingBox?.let { box ->
+                                GamePlanGate.GateBlock(
+                                    b.text,
+                                    box.centerX().toFloat() / snapshotForClosure.width.toFloat(),
+                                    box.centerY().toFloat() / snapshotForClosure.height.toFloat()
+                                )
+                            }
+                        }
 
-                        UiStateObserver.observeText(detectedText)
+                        UiStateObserver.observeText(detectedText, gateBlocks)
                         com.assistant.vision.OverlaySelfMask.tickAndLog()
 
                         if (detectedText.isNotBlank() && detectedText != lastLoggedOcrText) {
