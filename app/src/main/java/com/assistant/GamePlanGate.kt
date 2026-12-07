@@ -110,6 +110,11 @@ object GamePlanGate {
                     if (streak >= ARM_STREAK_REQUIRED) {
                         state = GateState.ARMED
                         armedAtMs = nowMs
+                        // EXEC fix (Ed 2026-12-07): the page carries no
+                        // clock/score, so the match would never become
+                        // known and isLiveMatchPlay would die at its first
+                        // check. The arm itself is the match proof.
+                        try { MatchStateEngine.markKnownFromGamePlan(nowMs) } catch (_: Throwable) { }
                         log("GATE_ARM streak=$streak armedAtMs=$armedAtMs")
                     }
                 } else {

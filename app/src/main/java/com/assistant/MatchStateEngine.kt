@@ -133,6 +133,25 @@ object MatchStateEngine {
 
     fun lastUpdateMs(): Long = lastUpdatedMs
 
+    /** OCR page-gate arm (Ed 2026-12-07, EXEC fix): the game plan page
+     * proves a match is live, but it carries no clock/score, so observe()
+     * can never mark the match known from it — isLiveMatchPlay then dies
+     * at its first check (state.known) before the gate is even consulted
+     * (v363: 802 samples, minute 0, phase UNKNOWN, 418 authority rejects
+     * with gateArmed=true). Arming the gate therefore marks the match
+     * known: minute 0 / EARLY when nothing is known yet, never clobbering
+     * a parsed minute/score. FULLTIME protection stays with the gate:
+     * armedSince(lastFulltimeMs) still denies after a FULLTIME flip, and
+     * observe() still overwrites minute/phase when real clock text
+     * arrives. This also resolves the gate's own close-watch: watchClose
+     * waits for known (HUD followed the page) and otherwise clears the
+     * arm as a backout after 60 s. */
+    fun markKnownFromGamePlan(nowMs: Long) {
+        if (state.known) return
+        state = MatchState(minute = 0, scoreFor = 0, scoreAgainst = 0, phase = MatchPhase.EARLY, known = true)
+        lastUpdatedMs = nowMs
+    }
+
     /** Parse already-OCR'd text. Pure regex over the given string; no I/O. */
     fun observe(text: String): MatchState {
         if (text.isBlank()) return state
