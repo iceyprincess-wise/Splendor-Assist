@@ -1,4 +1,7 @@
 # Pinned Rust toolchain (Phase 0, piece 2). Sandbox and CI use the same compiler.
 # Installed by piece 1: rustc/cargo 1.100.1 (stable), target aarch64-linux-android.
+# CI fix: rustup installs the listed targets when it syncs this toolchain file
+# (CI run 47972202985 failed E0463: aarch64-linux-android target std missing).
 [toolchain]
 channel = "1.100.1"
+targets = ["aarch64-linux-android"]
