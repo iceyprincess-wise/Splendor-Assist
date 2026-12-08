@@ -10,6 +10,45 @@ object VisionPreprocessor {
     // onset and once on recovery, never per frame.
     @Volatile private var nativeFailed = false
 
+    // Verifier catch (2026-12-08): the onset log fired only on the
+    // failed->recovered transition, so a NEW cause arriving while already
+    // failed (e.g. OOM after an ordinary -3) was invisible. Track the
+    // cause identity and log on cause change, not only on transition.
+    // A repeated identical failure still logs once.
+    @Volatile private var nativeFailureCause: String? = null
+
+    // Vision-fix (Gemini vision report, 2026-12-08): the native call used
+    // to catch Throwable and return -1 with no record of the cause, so a
+    // JNI throw (e.g. UnsatisfiedLinkError) looked exactly like an
+    // ordinary native -1 and the fallback ran silently forever. The cause
+    // is now recorded on the failure-onset line and the native code is
+    // named (native_vision_blob.c table). The fallback itself is KEPT: it
+    // is the documented degraded path ("retained until native path is
+    // 100% live-proven") and killing all vision when the .so is missing
+    // would be worse than degraded blobs. One exception: OutOfMemoryError
+    // — the Kotlin fallback allocates (FrameScanner copy +
+    // ConnectedComponentEngine lookup table), so running it under OOM only
+    // adds pressure; OOM returns emptyList() for this frame instead.
+    // The telemetry guard is KEPT (a logging failure must never break the
+    // frame path) but a failed log now also goes to logcat, which survives
+    // a wedged field log — so the failure is observable, not hidden.
+    private fun logVision(message: String) {
+        try {
+            com.assistant.diagnostic.RuntimeLogger.log(message, "VISION")
+        } catch (t: Throwable) {
+            try { android.util.Log.w("VisionPreprocessor", "field log failed; $message ($t)") } catch (_: Throwable) {}
+        }
+    }
+
+    private fun nativeCodeName(code: Int): String = when (code) {
+        -1 -> "null-arg"
+        -2 -> "not-direct-buffer"
+        -3 -> "bad-geometry"
+        -4 -> "short-buffer"
+        -5 -> "no-output-room"
+        else -> "code-$code"
+    }
+
     // The returned list is the BlobListResult singleton bound to blobPool:
     // single-frame lifetime only. NoiseFilter compacts it in place and every
     // consumer reads it inside VisionCore.process(); nobody may retain it
@@ -24,18 +63,32 @@ object VisionPreprocessor {
         // process on the first real frame. Returns immediately; the timed
         // loop runs on a background thread on a copy of the frame.
         VisionBench.maybeRunOnFrame(frame)
+        var nativeFailure: Throwable? = null
         val blobCount = try {
             com.assistant.NativeBridge.nativeExtractBlobs(
                 frame.buffer, frame.width, frame.height, frame.rowStride, frame.pixelStride, config.blobThreshold, nativeBlobBuffer
             )
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            nativeFailure = t
             -1
+        }
+
+        // OOM: do not run the allocating Kotlin fallback under memory pressure.
+        if (nativeFailure is OutOfMemoryError) {
+            if (nativeFailureCause != "OutOfMemoryError") {
+                nativeFailureCause = "OutOfMemoryError"
+                nativeFailed = true
+                logVision("VisionPreprocessor native path failed with OutOfMemoryError — fallback SKIPPED (would allocate under OOM); this frame returns no blobs")
+                try { android.util.Log.e("VisionPreprocessor", "native path failed with OutOfMemoryError", nativeFailure) } catch (_: Throwable) {}
+            }
+            return emptyList()
         }
 
         if (blobCount >= 0) {
             if (nativeFailed) {
                 nativeFailed = false
-                try { com.assistant.diagnostic.RuntimeLogger.log("VisionPreprocessor native path recovered", "VISION") } catch (_: Throwable) {}
+                nativeFailureCause = null
+                logVision("VisionPreprocessor native path recovered")
             }
             var actualCount = 0
             val limit = minOf(blobCount, blobPool.size)
@@ -59,9 +112,21 @@ object VisionPreprocessor {
             return BlobListResult
         }
 
-        if (!nativeFailed) {
+        // Log on cause change, not only on the failed->recovered
+        // transition (see the nativeFailureCause note above).
+        val causeKey = nativeFailure?.javaClass?.simpleName ?: "native-code-$blobCount"
+        if (nativeFailureCause != causeKey) {
+            nativeFailureCause = causeKey
             nativeFailed = true
-            try { com.assistant.diagnostic.RuntimeLogger.log("VisionPreprocessor native path failed (blobCount=$blobCount) — Kotlin fallback active", "VISION") } catch (_: Throwable) {}
+            val cause = nativeFailure?.let { " thrown=${it.javaClass.simpleName}: ${it.message}" } ?: ""
+            logVision("VisionPreprocessor native path failed (blobCount=$blobCount code=${nativeCodeName(blobCount)}$cause) — Kotlin fallback active")
+            // Gemini fix-1 adoption: full stack trace, but ONCE per onset
+            // (the pasted block logged it on EVERY frame while native was
+            // broken — logcat spam at 20 fps). The field-log line above
+            // carries the cause; this carries the trace.
+            nativeFailure?.let { t ->
+                try { android.util.Log.e("VisionPreprocessor", "native path failed: $t", t) } catch (_: Throwable) {}
+            }
         }
 
         // Fallback retained until native path is 100% live-proven across all device states

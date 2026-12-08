@@ -312,6 +312,18 @@ class OverlayService : Service(), ComponentCallbacks2 {
     // posted re-check below; change it in one place.
     private val VISION_STUCK_HEAL_MS = 1_000L
 
+    // Vision-fix (Gemini vision report, 2026-12-08): a slow-but-not-wedged
+    // frame (under the 1 s heal) still dispatched on a stale frame — the
+    // N4 guards check generation only, never age. Lead compensation tops
+    // out at 200 ms, so a frame older than 500 ms (10 frames at 20 fps)
+    // must not dispatch or keeper-scan. VisionCore/assemble already ran,
+    // so only the dispatch segment is skipped; the dedup path already
+    // skips onFrame the same way, so no consumer depends on onFrame
+    // running for every processed frame.
+    private val STALE_DISPATCH_MAX_MS = 500L
+    @Volatile private var staleDispatchSkips = 0L
+    @Volatile private var lastStaleDispatchLogMs = 0L
+
     // No68-C-D18: one-shot arm for the stuck-vision heal (see the
     // VISION_BUSY branch in imageAvailableListener). Reset in the vision
     // coroutine's finally block when the in-flight frame completes.
@@ -565,41 +577,17 @@ class OverlayService : Service(), ComponentCallbacks2 {
                 // coroutine was still reading the shared buffer) and
                 // nothing replaced it — so a hung vision coroutine dropped
                 // every later frame FOREVER with only the throttled log
-                // above. If the in-flight frame has been stuck >
-                // VISION_STUCK_HEAL_MS (1 s; vision work is normally tens
-                // of ms), ask the main thread to recreate the capture
-                // surfaces: that cancels visionScope children, whose
-                // finally block resets visionInFlight. One attempt per
+                // above. The heal itself lives in armStuckVisionHeal()
+                // (shared with the backend-3 submit path): if the
+                // in-flight frame has been stuck > VISION_STUCK_HEAL_MS
+                // (1 s; vision work is normally tens of ms), abandon it
+                // and recreate the capture surfaces. One attempt per
                 // stall; the flag resets when a frame completes. The 1 s
                 // line is generous — this is a liveness net, not a
-                // performance throttle, and it never touches
-                // visionInFlight itself. (Queue item 7, F1: 5 s -> 1 s;
+                // performance throttle. (Queue item 7, F1: 5 s -> 1 s;
                 // the race that forced 5 s is closed by the N4 generation
                 // guards — see the VISION_STUCK_HEAL_MS comment.)
-                if (visionStartTimeMs > 0L && busyNow - visionStartTimeMs > VISION_STUCK_HEAL_MS && !visionStuckHealArmed) {
-                    visionStuckHealArmed = true
-                    // B1: name the blocking stage — the last stage the
-                    // wedged coroutine reached (visionStage) is the
-                    // suspect; without it the heal log only counts skips.
-                    RuntimeLogger.log("VISION_STUCK inFlightMs=${busyNow - visionStartTimeMs} busySkips=$visionBusySkips stage=$visionStage stageMs=${busyNow - visionStageStartedMs} (recreating capture surfaces)", "OVERLAY")
-                    keepAliveHandler.post {
-                        try {
-                            // N4: cancelChildren() alone cannot stop the
-                            // wedged coroutine (zero suspension points in
-                            // its body), so abandon it first — generation
-                            // bump + flag reset — then recreate. Guarded by
-                            // the same 5 s staleness: if the old coroutine
-                            // already returned and a fresh one started, its
-                            // visionStartTimeMs is fresh and must NOT be
-                            // abandoned. recreateCaptureSurfaces() still
-                            // runs unconditionally (pre-existing behaviour).
-                            if (visionStartTimeMs > 0L && System.currentTimeMillis() - visionStartTimeMs > VISION_STUCK_HEAL_MS) {
-                                abandonWedgedVision()
-                            }
-                            recreateCaptureSurfaces()
-                        } catch (_: Throwable) {}
-                    }
-                }
+                armStuckVisionHeal("listener")
             }
 
         // C1 (batch 5b — P7 REVERTED): the listener must never compare
@@ -914,6 +902,22 @@ class OverlayService : Service(), ComponentCallbacks2 {
                 // on a stale generation before the dispatch-capable
                 // segment, same pattern as the guards above.
                 if (frameGeneration != visionGeneration.get()) return@launch
+                // Vision-fix: age guard (see STALE_DISPATCH_MAX_MS) — the
+                // generation guards above cannot see a slow-but-current
+                // frame. A frame older than 500 ms must not dispatch or
+                // keeper-scan; VisionCore/assemble already ran, so only
+                // the dispatch segment is skipped. Throttled log, same
+                // pattern as VISION_BUSY_SKIP.
+                val frameAgeMs = (System.nanoTime() - capturedAtNanos) / 1_000_000L
+                if (frameAgeMs > STALE_DISPATCH_MAX_MS) {
+                    staleDispatchSkips++
+                    val staleNow = System.currentTimeMillis()
+                    if (staleDispatchSkips == 1L || staleDispatchSkips % 100L == 0L || staleNow - lastStaleDispatchLogMs > 300_000L) {
+                        lastStaleDispatchLogMs = staleNow
+                        RuntimeLogger.log("VISION_STALE_DISPATCH ageMs=$frameAgeMs skips=$staleDispatchSkips (frame too old to dispatch; VisionCore/assemble already ran)", "OVERLAY")
+                    }
+                    return@launch
+                }
                 com.assistant.RuntimeDecisionLoop.onFrame(frame)
                 stage("onFrame", t0); t0 = System.nanoTime()
                 com.assistant.CrashForensics.mark(6, 3, captureFrameCount)
@@ -975,7 +979,16 @@ class OverlayService : Service(), ComponentCallbacks2 {
     // the N4 generation hazard cannot apply here.
     fun submitScreencapFrameImpl(buffer: java.nio.ByteBuffer, width: Int, height: Int, rowStride: Int, pixelStride: Int): Boolean {
         if (!visionInFlight.compareAndSet(false, true)) {
+            // Vision-fix: this drop used to be fully silent (no log, no
+            // heal arm) — a wedge on backend 3 waited for the 5 s timer.
+            // Same throttled log and same stuck-heal arm as the listener.
             visionBusySkips++
+            val busyNow = System.currentTimeMillis()
+            if (visionBusySkips == 1L || visionBusySkips % 100L == 0L || busyNow - lastVisionBusyLogMs > 300_000L) {
+                lastVisionBusyLogMs = busyNow
+                RuntimeLogger.log("VISION_BUSY_SKIP count=$visionBusySkips source=screencap-submit (vision coroutine still in flight; frame dropped)", "OVERLAY")
+            }
+            armStuckVisionHeal("screencap-submit")
             return false
         }
         lastFrameProcessedMs = System.currentTimeMillis()
@@ -1135,7 +1148,45 @@ class OverlayService : Service(), ComponentCallbacks2 {
     // fails and nothing changes. The abandoned coroutine keeps its
     // Default worker until it returns (leak: one worker per wedge) and
     // keeps its own (now per-generation) buffer — see the listener copy.
-    // Callers: the VISION_STUCK heal and restartCapture().
+    //
+    // Vision-fix (Gemini vision report, 2026-12-08): the stuck-vision
+    // heal used to live only in the listener's VISION_BUSY branch, so a
+    // wedge on backend 3 (screencap submits) had no heal arm at all and
+    // waited for the 5 s timer. One shared arm, called from both drop
+    // sites. One-shot per stall: abandon resets the arm, and a completed
+    // frame resets it in finally, so a later stall heals again. The
+    // posted heal's own failure is no longer swallowed (it used to be
+    // `catch (_: Throwable) {}`): it goes to logcat, which survives a
+    // wedged field log. Abandon-before-recreate order is preserved, and
+    // recreateCaptureSurfaces() still runs unconditionally (pre-existing
+    // behaviour). The arm itself never touches visionInFlight.
+    // B1: the log names the blocking stage — the last stage the wedged
+    // coroutine reached (visionStage) is the suspect.
+    // Callers of abandonWedgedVision below: this heal and restartCapture().
+    private fun armStuckVisionHeal(source: String) {
+        val busyNow = System.currentTimeMillis()
+        if (visionStartTimeMs <= 0L || busyNow - visionStartTimeMs <= VISION_STUCK_HEAL_MS || visionStuckHealArmed) return
+        visionStuckHealArmed = true
+        try { RuntimeLogger.log("VISION_STUCK source=$source inFlightMs=${busyNow - visionStartTimeMs} busySkips=$visionBusySkips stage=$visionStage stageMs=${busyNow - visionStageStartedMs} (recreating capture surfaces)", "OVERLAY") } catch (t: Throwable) { try { android.util.Log.w("OverlayService", "VISION_STUCK field log failed ($t)") } catch (_: Throwable) {} }
+        keepAliveHandler.post {
+            try {
+                // N4: cancelChildren() alone cannot stop the wedged
+                // coroutine (zero suspension points in its body), so
+                // abandon it first — generation bump + flag reset — then
+                // recreate. Guarded by the same staleness re-check: if
+                // the old coroutine already returned and a fresh one
+                // started, its visionStartTimeMs is fresh and must NOT be
+                // abandoned.
+                if (visionStartTimeMs > 0L && System.currentTimeMillis() - visionStartTimeMs > VISION_STUCK_HEAL_MS) {
+                    abandonWedgedVision()
+                }
+                recreateCaptureSurfaces()
+            } catch (t: Throwable) {
+                try { android.util.Log.w("OverlayService", "VISION_STUCK heal failed ($t)") } catch (_: Throwable) {}
+            }
+        }
+    }
+
     private fun abandonWedgedVision() {
         if (!visionInFlight.compareAndSet(true, false)) return
         val generation = visionGeneration.incrementAndGet()
