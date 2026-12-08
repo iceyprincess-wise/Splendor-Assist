@@ -123,6 +123,13 @@ object ControlledRingReader {
     /** Same fixed confidence the retired ring branch emitted. */
     const val RING_CONFIDENCE = 0.55f
 
+    // Fix (AI Studio report 4a, 2026-12-08): the native ring scan used to
+    // fail in silence — catch (_: Throwable) { false } with no log, so a
+    // missing .so or OOM left zero diagnostics while the Kotlin fallback
+    // ran. Same once-per-onset cause recording as VisionPreprocessor
+    // (Fix 1): a new failure cause logs once, recovery resets it.
+    private var ringNativeFailureCause: String? = null
+
     private const val SCAN_STEP_PX = 2
     private const val MIN_ROW_SPAN_PX = 14
     private const val MIN_ROW_MATCH = 3
@@ -169,13 +176,28 @@ object ControlledRingReader {
         // before writing anything, so a failed call leaves these
         // arrays pristine for the fallback. The Kotlin path is never
         // removed.
+        var ringFailureCause: String? = null
+        var ringFailureThrowable: Throwable? = null
         val nativeOk = try {
-            NativeBridge.nativeRingScan(
+            val rc = NativeBridge.nativeRingScan(
                 b, w, h, stride, pixelStride,
                 rowMinX, rowMaxX, rowCyan, rowPale, rowCounting
-            ) >= 0
-        } catch (_: Throwable) {
+            )
+            if (rc < 0) ringFailureCause = "rc=$rc"
+            rc >= 0
+        } catch (t: Throwable) {
+            ringFailureCause = t::class.java.simpleName + (t.message?.let { ": $it" } ?: "")
+            ringFailureThrowable = t
             false
+        }
+        if (ringFailureCause != null) {
+            if (ringFailureCause != ringNativeFailureCause) {
+                ringNativeFailureCause = ringFailureCause
+                try { RuntimeLogger.log("RING nativeRingScan failed ($ringFailureCause); Kotlin fallback", "PLAYER_DETECTOR") } catch (_: Throwable) { }
+                try { android.util.Log.e("ControlledRingReader", "nativeRingScan failed: $ringFailureCause", ringFailureThrowable) } catch (_: Throwable) { }
+            }
+        } else {
+            ringNativeFailureCause = null
         }
         var ri = 0
         var y = 0
@@ -237,7 +259,9 @@ object ControlledRingReader {
                     "RING controlled=true state=${it.state} density=${it.density} aspect=${it.aspect} conf=$RING_CONFIDENCE center=(${it.centerX},${it.centerY})",
                     "PLAYER_DETECTOR"
                 )
-            } catch (_: Throwable) { }
+            } catch (_: Throwable) {
+                try { android.util.Log.e("ControlledRingReader", "RING result log failed") } catch (_: Throwable) { }
+            }
         }
         return best
     }
