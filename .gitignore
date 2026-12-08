@@ -25,3 +25,15 @@ elf-verify/
 work/
 work/libart.so
 .kotlin/
+
+# Rust
+app/src/main/rust/target/
+
+# Rust vendor dir: thiserror's build/probe.rs is REQUIRED at build time
+# (build.rs compiles it; it is checksum-listed). The **/build/ rule above
+# would otherwise exclude it from the push, and a fresh clone then fails
+# cargo build --offline with "failed to calculate checksum of ... probe.rs"
+# (PROVEN in piece 2b). Re-include the dir first, then the file — git
+# cannot re-include a file whose parent dir is excluded.
+!app/src/main/rust/vendor/thiserror/build/
+!app/src/main/rust/vendor/thiserror/build/probe.rs

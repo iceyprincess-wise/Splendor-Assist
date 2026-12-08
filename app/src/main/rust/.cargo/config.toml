@@ -1,0 +1,10 @@
+# Vendored crates (offline builds). The vendor/ dir is committed (see
+# TOOLCHAIN.md): sandbox and CI build identically with --offline.
+# The linker/ar are NOT pinned here: CMake passes them via
+# CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER / _AR from the NDK it uses,
+# so the same crate builds on any machine (sandbox, CI, Termux).
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"

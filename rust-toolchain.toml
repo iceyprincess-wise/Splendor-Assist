@@ -1,0 +1,4 @@
+# Pinned Rust toolchain (Phase 0, piece 2). Sandbox and CI use the same compiler.
+# Installed by piece 1: rustc/cargo 1.100.1 (stable), target aarch64-linux-android.
+[toolchain]
+channel = "1.100.1"

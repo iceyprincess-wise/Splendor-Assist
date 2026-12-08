@@ -82,3 +82,59 @@ target_link_libraries(splendor_native PRIVATE
 # SPLENDOR_V31A_SUPPRESS_UNUSED_LINK_PATH_WARNING_BEGIN
 target_compile_options(splendor_native PRIVATE -Wno-unused-command-line-argument)
 # SPLENDOR_V31A_SUPPRESS_UNUSED_LINK_PATH_WARNING_END
+
+# SPLENDOR_RUST_BEGIN (Phase 0, piece 2) — Rust vision layer.
+# Cargo builds the Rust crate to a staticlib; CMake links it into
+# libsplendor_native.so alongside the remaining .c files. The Rust JNI
+# symbols are resolved by the JVM at runtime (name lookup), so the staticlib
+# MUST be linked --whole-archive or the linker drops its objects.
+# Zero behaviour change: the only Rust fn in this piece is nativeHelloRust,
+# which the app never calls (chain proof only).
+find_program(SPLENDOR_CARGO cargo HINTS "$ENV{HOME}/.cargo/bin")
+if(NOT SPLENDOR_CARGO)
+  message(FATAL_ERROR "SPLENDOR_RUST: cargo not found — install rustup (https://sh.rustup.rs) and run: rustup target add aarch64-linux-android")
+endif()
+
+set(SPLENDOR_RUST_CRATE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../rust")
+set(SPLENDOR_RUST_LIB "${SPLENDOR_RUST_CRATE_DIR}/target/aarch64-linux-android/release/libsplendor_rust.a")
+
+# Rust target linker/ar from the same NDK CMake already uses. API level from
+# the Android platform (minSdk 26) so the Rust objects load on every device
+# the app supports; fall back to 26 when the toolchain does not set it.
+if(NOT DEFINED ANDROID_NDK)
+  message(FATAL_ERROR "SPLENDOR_RUST: ANDROID_NDK is not set (build via Gradle externalNativeBuild or pass the Android toolchain file)")
+endif()
+if(DEFINED ANDROID_PLATFORM AND ANDROID_PLATFORM MATCHES "android-([0-9]+)")
+  set(SPLENDOR_RUST_API "${CMAKE_MATCH_1}")
+else()
+  set(SPLENDOR_RUST_API "26")
+endif()
+set(SPLENDOR_RUST_LINKER "${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${SPLENDOR_RUST_API}-clang")
+set(SPLENDOR_RUST_AR "${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar")
+if(NOT EXISTS "${SPLENDOR_RUST_LINKER}")
+  message(FATAL_ERROR "SPLENDOR_RUST: missing linker ${SPLENDOR_RUST_LINKER}")
+endif()
+
+add_custom_command(
+  OUTPUT "${SPLENDOR_RUST_LIB}"
+  COMMAND ${CMAKE_COMMAND} -E env
+    "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${SPLENDOR_RUST_LINKER}"
+    "CARGO_TARGET_AARCH64_LINUX_ANDROID_AR=${SPLENDOR_RUST_AR}"
+    "CARGO_NET_OFFLINE=true"
+    "${SPLENDOR_CARGO}" build --release --target aarch64-linux-android --offline --locked
+  WORKING_DIRECTORY "${SPLENDOR_RUST_CRATE_DIR}"
+  DEPENDS
+    "${SPLENDOR_RUST_CRATE_DIR}/src/lib.rs"
+    "${SPLENDOR_RUST_CRATE_DIR}/Cargo.toml"
+    "${SPLENDOR_RUST_CRATE_DIR}/Cargo.lock"
+  COMMENT "Building Rust vision lib (splendor_rust)"
+  VERBATIM
+)
+add_custom_target(splendor_rust DEPENDS "${SPLENDOR_RUST_LIB}")
+add_dependencies(splendor_native splendor_rust)
+target_link_libraries(splendor_native PRIVATE
+  "-Wl,--whole-archive"
+  "${SPLENDOR_RUST_LIB}"
+  "-Wl,--no-whole-archive"
+)
+# SPLENDOR_RUST_END
