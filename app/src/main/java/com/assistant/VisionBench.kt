@@ -29,7 +29,11 @@ import kotlin.math.min
  *   (first real frame). The frame bytes are copied synchronously (one
  *   memcpy, ~0.5 ms, once per process) so the bench thread never touches
  *   the live buffer; the timed loop runs on a MIN_PRIORITY background
- *   thread on the copy. Zero interference with the live path.
+ *   thread on the copy. MIN_PRIORITY schedules CPU, not mutex acquisition:
+ *   the blob loop yields 2 ms between calls ([yieldForLive]) so the live
+ *   vision pass can win the shared blob mutex (see the benchBlobs note) —
+ *   the old "zero interference" claim was wrong for the mutex, fixed
+ *   2026-12-08 (Gemini report 3).
  * - Results go to the existing log files via RuntimeLogger (tag BENCH) —
  *   the same files Ed already sends. No new file plumbing.
  * - Every native call is wrapped in try/catch: a bench failure is logged
@@ -240,17 +244,46 @@ object VisionBench {
         }
     }
 
+    // Bench-contention fix (Gemini report 3, 2026-12-08): nativeExtractBlobs
+    // is the ONLY bench fn that shares state with the live path — its
+    // globals (g_labels etc.) sit behind g_vision_mutex in
+    // native_vision_blob.c, and the live vision pass takes the same lock
+    // once per frame. A tight 110-call loop re-locks immediately after
+    // each unlock, and a pthread mutex has no fairness, so the live waiter
+    // can starve for the whole loop (~660 ms at the 6 ms budget — the
+    // 838 ms vision tail). MIN_PRIORITY does not help: it schedules CPU,
+    // not mutex acquisition. A 2 ms sleep between calls gives the waiter
+    // time to acquire; it costs nothing in measurement because timing
+    // wraps single calls only, and ~220 ms wall time once per process.
+    // The other pixel fns share no state with the live path (stack locals
+    // + caller buffers only; the post/ring NEON flags are one-time
+    // idempotent checks), so they need no yield. Returns false if the
+    // bench thread is interrupted, and the caller aborts that fn's bench.
+    private fun yieldForLive(): Boolean {
+        return try {
+            Thread.sleep(2)
+            true
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
     private fun benchBlobs(frame: ByteBuffer, w: Int, h: Int, rowStride: Int, pixelStride: Int): BenchResult? {
         // Live size: IntArray(80000) = 8 ints per blob, max 10000 blobs.
         val out = IntArray(80000)
         var ret = 0
         val times = LongArray(TIMED)
         return try {
-            repeat(WARMUP) { NativeBridge.nativeExtractBlobs(frame, w, h, rowStride, pixelStride, 0.5f, out) }
+            for (wi in 0 until WARMUP) {
+                NativeBridge.nativeExtractBlobs(frame, w, h, rowStride, pixelStride, 0.5f, out)
+                if (!yieldForLive()) { log("BENCH ERROR nativeExtractBlobs interrupted in warmup"); return null }
+            }
             for (i in 0 until TIMED) {
                 val t0 = System.nanoTime()
                 ret = NativeBridge.nativeExtractBlobs(frame, w, h, rowStride, pixelStride, 0.5f, out)
                 times[i] = System.nanoTime() - t0
+                if (i + 1 < TIMED && !yieldForLive()) { log("BENCH ERROR nativeExtractBlobs interrupted"); return null }
             }
             // Fingerprint only the blobs actually written (ret blobs x 8 ints).
             val n = if (ret > 0) min(ret, 10000) * 8 else 0
