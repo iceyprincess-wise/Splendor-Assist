@@ -586,8 +586,8 @@ class ActiveGestureController(
         // here — it is not px/s. No opponent → 0f/0f (no motion
         // claimed), exactly as before.
         // leadTimeSec 0.18s / aggressionFactor 1.35 are the V4 defaults —
-        // they must match AgilityContributor's LEAD_TIME_SEC /
-        // AGGRESSION_FACTOR and the C fallbacks in native_agility_physics.c.
+        // read from AgilityContributor (single Kotlin source of truth);
+        // the C fallbacks in native_agility_physics.c must still match.
         val oppVelocityNorm = PlayerMotionProducer.toNormalised(
             agilityOpponent?.velocityXPerSecond ?: 0f,
             agilityOpponent?.velocityYPerSecond ?: 0f
@@ -596,11 +596,16 @@ class ActiveGestureController(
             agilityVelocityUnits, agilityOpponentDistance, movementAngleDegrees,
             safeConfidence, safeAngleRatio,
             agilityPlayerX, agilityPlayerY, agilityOppX, agilityOppY,
-            oppVelocityNorm.first, oppVelocityNorm.second, 0.18f, 1.35f,
+            oppVelocityNorm.first, oppVelocityNorm.second,
+            AgilityContributor.LEAD_TIME_SEC, AgilityContributor.AGGRESSION_FACTOR,
             agilityBuffer,
-            100.0f, 220.0f, 500.0f, 1200.0f,
-            15.0f, 4.0f, 6.0f, 3.0f, 2.0f,
-            45.0f, 0.3f, 0.5f
+            AgilityContributor.NEAR_UNITS, AgilityContributor.PROX_UNITS,
+            AgilityContributor.SOFT_UNITS, AgilityContributor.FAR_UNITS,
+            15.0f,
+            AgilityContributor.SHIELD_BASE, AgilityContributor.SHIELD_PROX,
+            AgilityContributor.SHIELD_SPEED, AgilityContributor.SHIELD_CONF,
+            AgilityContributor.DURATION_BASE, AgilityContributor.CONF_FLOOR,
+            AgilityContributor.DIST_GUARD
         )
         val agility = if (agilityReady) AgilityResult(
             // SPLENDOR_AGILITY_VELOCITY_UNITS_V1 - align with the other caller

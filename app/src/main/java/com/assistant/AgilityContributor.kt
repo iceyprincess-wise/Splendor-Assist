@@ -4,7 +4,7 @@ import com.assistant.runtime.*
 import com.assistant.vision.CameraProfile
 import kotlin.math.*
 
-// No58: AgilityContributor is registered (AppContributorRegistration, 43
+// No58: AgilityContributor is registered (AppContributorRegistration, 65
 // contributors) and reached through GameplayEngineRegistry.collect(), which
 // is called once per assembled frame by RuntimeDecisionLoop.onFrame() on
 // the OverlayService capture coroutine. It does NOT override fastGate, so
@@ -33,17 +33,21 @@ object AgilityContributor : GameplayContributor {
     // diagonal (observed.referenceSpeed) as the velocity ceiling, because
     // its velocity is raw px/s; ActiveGestureController passes 15.0f
     // because its velocity is already normalised into a 0..15 space.
-    private const val NEAR_UNITS = 100.0f
-    private const val PROX_UNITS = 220.0f
-    private const val SOFT_UNITS = 500.0f
-    private const val FAR_UNITS = 1200.0f
-    private const val SHIELD_BASE = 4.0f
-    private const val SHIELD_PROX = 6.0f
-    private const val SHIELD_SPEED = 3.0f
-    private const val SHIELD_CONF = 2.0f
-    private const val DURATION_BASE = 45.0f
-    private const val CONF_FLOOR = 0.3f
-    private const val DIST_GUARD = 0.5f
+    // These consts are PUBLIC on purpose: they are the single Kotlin source
+    // of truth — ActiveGestureController reads them (no literals there).
+    // The C fallbacks in native_agility_physics.c still duplicate 0.18/1.35
+    // (C cannot read Kotlin consts); keep the three in sync by hand.
+    const val NEAR_UNITS = 100.0f
+    const val PROX_UNITS = 220.0f
+    const val SOFT_UNITS = 500.0f
+    const val FAR_UNITS = 1200.0f
+    const val SHIELD_BASE = 4.0f
+    const val SHIELD_PROX = 6.0f
+    const val SHIELD_SPEED = 3.0f
+    const val SHIELD_CONF = 2.0f
+    const val DURATION_BASE = 45.0f
+    const val CONF_FLOOR = 0.3f
+    const val DIST_GUARD = 0.5f
 
     // V4 predictive-kinematics defaults. These MUST match the C fallbacks
     // in native_agility_physics.c (sanitize_finite fallbacks 0.18f / 1.35f)
@@ -58,8 +62,10 @@ object AgilityContributor : GameplayContributor {
     // its documented range because the native clamps are load-bearing
     // (verified: at 1.35 with full inputs shieldBoost raw 25.31 -> clamped
     // 15, controlRetentionBoost 1.35 -> 1, turnAssist 1.485 -> 1).
-    private const val LEAD_TIME_SEC = 0.18f
-    private const val AGGRESSION_FACTOR = 1.35f
+    // Public: ActiveGestureController reads these consts (single Kotlin
+    // source of truth); only the C fallbacks still duplicate them.
+    const val LEAD_TIME_SEC = 0.18f
+    const val AGGRESSION_FACTOR = 1.35f
 
     // ZERO-ALLOCATION JNI BUFFER: 10 floats produced by native C ABI (V4)
     // [0]=stabilityBoost, [1]=controlRetentionBoost, [2]=turnAssist, [3]=shieldAngle,
@@ -83,11 +89,39 @@ object AgilityContributor : GameplayContributor {
     // @Synchronized onFrame path (see the buffer note above).
     private val burstLatch = AgilityBurstLatch()
 
+    // F4: shield-state transition log (same "log on transition, not every
+    // frame" rule as the BURST log below). Plain var, same justification as
+    // the latch: contribute() runs only inside the @Synchronized onFrame path.
+    private var lastShieldActive: Boolean = false
+
+    private fun logShieldTransition(nowActive: Boolean, reason: String) {
+        if (lastShieldActive == nowActive) return
+        lastShieldActive = nowActive
+        try {
+            com.assistant.diagnostic.RuntimeLogger.log(
+                if (nowActive) "Agility shield active ($reason)" else "Agility shield dropped ($reason)",
+                "Agility"
+            )
+        } catch (_: Throwable) { }
+    }
+
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
-        val observed = observeAgility(frame) ?: return null
+        val observed = observeAgility(frame) ?: run {
+            logShieldTransition(false, "no-observation")
+            return null
+        }
         val ballX = observed.x
         val ballY = observed.y
 
+        // F3: zero the shared buffer BEFORE the native call. The JNI contract
+        // (native_contract.h, verified live) THROWS IllegalArgumentException
+        // on a scales/array reject, so a rejected call never returns true
+        // with a stale buffer — there is no live stale-read path. The fill
+        // is cheap insurance only: if a future JNI change ever returns
+        // without writing, the zeros fail the [5] < 0.1f gate below instead
+        // of being read as stale previous-frame data. No behaviour change
+        // on the normal path (every slot is written).
+        nativeAgilityOut.fill(0f)
         val success = com.assistant.NativeBridge.nativeComputeAgilityPhysics(
             observed.speed, observed.distance, observed.directionDegrees, observed.confidence, observed.turnIntensity,
             ballX, ballY, observed.opponentX, observed.opponentY,
@@ -106,6 +140,7 @@ object AgilityContributor : GameplayContributor {
         if (!success || nativeAgilityOut[5] < 0.1f) {
             // Shield dropped: reset the latch so a later re-engagement
             // starts from the shield side, not from a stale burst.
+            logShieldTransition(false, if (!success) "native-not-ready" else "shield-inactive")
             burstLatch.reset()
             return null
         }
@@ -116,6 +151,18 @@ object AgilityContributor : GameplayContributor {
         val shieldDuration = nativeAgilityOut[4]
         val threatLevel = nativeAgilityOut[8].coerceIn(0f, 1f)
         val predictedDist = nativeAgilityOut[9]
+
+        // F6 (defense-in-depth): the C side sanitizes inputs and coerces
+        // every output, and collect() drops non-finite contributions — but
+        // Kotlin safety must not depend on C's internal branches alone.
+        // One scan over the raw buffer: any non-finite slot is a shield
+        // drop (latch reset, null), never a dispatched gesture.
+        if (nativeAgilityOut.any { !it.isFinite() }) {
+            logShieldTransition(false, "native-non-finite")
+            burstLatch.reset()
+            return null
+        }
+        logShieldTransition(true, "threat=$threatLevel predictedDist=$predictedDist")
 
         // V4 burst transition: the latch reads this frame's burstIntensity
         // and holds its state across frames. Escape wins only while latched.
