@@ -592,6 +592,34 @@ class ActiveGestureController(
             agilityOpponent?.velocityXPerSecond ?: 0f,
             agilityOpponent?.velocityYPerSecond ?: 0f
         )
+        // CLOSING-SPEED GATE (aligns with AgilityContributor): the contributor
+        // bursts only when the selected defender is actually closing
+        // (latched && closingSpeed > 0f). AgilityResult carries no closing
+        // speed from native, so AGC burst on burstIntensity alone — a close
+        // but receding defender could burst here while the contributor
+        // refused. Same formula as AgilityObservation.closingOf:
+        // -((relV . d) / |d|), relV = opponent - carrier, d = opponent -
+        // carrier, px/s. Carrier = ball owner (same idiom as the hasBall
+        // check above); no carrier or no opponent -> 0f (no burst — the
+        // safe direction). Carrier/opponent velocities are real px/s
+        // (TrackedPlayer.velocityXPerSecond, measured dt).
+        val agilityClosingSpeed: Float = run {
+            val own = Phase3WorldStateStore.current().ownership
+            val carrier = if (own.hasOwner) scene.trackedPlayers.getOrNull(own.ownerIndex)?.takeIf { it.isUserTeam } else null
+            val opp = agilityOpponent
+            if (carrier == null || opp == null) return@run 0f
+            if (!carrier.x.isFinite() || !carrier.y.isFinite()) return@run 0f
+            val dx = agilityOppX - carrier.x
+            val dy = agilityOppY - carrier.y
+            val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            if (!dist.isFinite() || dist <= 0f) return@run 0f
+            val relVx = (if (opp.velocityXPerSecond.isFinite()) opp.velocityXPerSecond else 0f) -
+                (if (carrier.velocityXPerSecond.isFinite()) carrier.velocityXPerSecond else 0f)
+            val relVy = (if (opp.velocityYPerSecond.isFinite()) opp.velocityYPerSecond else 0f) -
+                (if (carrier.velocityYPerSecond.isFinite()) carrier.velocityYPerSecond else 0f)
+            val cs = -((relVx * dx + relVy * dy) / dist)
+            if (cs.isFinite()) cs else 0f
+        }
         val agilityReady = NativeBridge.nativeAgilityPhysics(
             agilityVelocityUnits, agilityOpponentDistance, movementAngleDegrees,
             safeConfidence, safeAngleRatio,
@@ -621,7 +649,8 @@ class ActiveGestureController(
             escapeAngleDegrees = agilityBuffer[6],
             burstIntensity = agilityBuffer[7],
             threatLevel = agilityBuffer[8],
-            predictedDist = agilityBuffer[9]
+            predictedDist = agilityBuffer[9],
+            closingSpeed = agilityClosingSpeed
         ) else AgilityResult(
             shieldActive = false,
             stabilityBoost = 0f,
@@ -632,7 +661,8 @@ class ActiveGestureController(
             escapeAngleDegrees = 0f,
             burstIntensity = 0f,
             threatLevel = 0f,
-            predictedDist = 0f
+            predictedDist = 0f,
+            closingSpeed = 0f
         )
 
         val agilityShieldRad =
@@ -1109,12 +1139,18 @@ class ActiveGestureController(
         // stands. Letter A item 12: the 0.75f literal is replaced by
         // AgilityBurstLatch.BURST_ON so both paths agree on when a burst
         // is happening — one constant, not a duplicated threshold.
+        // Closing-speed gate: matches AgilityContributor (burst only when
+        // the defender is actually closing, agility.closingSpeed > 0f) —
+        // a close but receding defender must not burst here while the
+        // contributor refuses. closingSpeed is Kotlin-computed above from
+        // TrackedPlayer velocities, same formula as the observation layer.
         val finalDeltaX = finalX - startX
         val finalDeltaY = finalY - startY
         val finalMagnitude =
             kotlin.math.hypot(finalDeltaX.toDouble(), finalDeltaY.toDouble()).toFloat()
         val burstActiveForTarget =
             agility.shieldActive && agility.burstIntensity > AgilityBurstLatch.BURST_ON &&
+                agility.closingSpeed > 0f &&
                 agilityEscapeDirX.isFinite() && agilityEscapeDirY.isFinite()
         val shieldActiveForTarget =
             agility.shieldActive && agilityShieldDirX.isFinite() && agilityShieldDirY.isFinite()
