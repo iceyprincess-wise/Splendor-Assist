@@ -567,6 +567,7 @@ class OverlayService : Service(), ComponentCallbacks2 {
                 // frame silently here, with no log at all. Throttled log so
                 // the stall becomes observable instead of silent.
                 visionBusySkips++
+                try { com.assistant.RuntimePulseEngine.recordBusySkip() } catch (_: Throwable) { }
                 val busyNow = System.currentTimeMillis()
                 if (visionBusySkips == 1L || visionBusySkips % 100L == 0L || busyNow - lastVisionBusyLogMs > 300_000L) {
                     lastVisionBusyLogMs = busyNow
@@ -886,6 +887,9 @@ class OverlayService : Service(), ComponentCallbacks2 {
                 com.assistant.CrashForensics.setEngineStage(5)
                 val frame = com.assistant.FrameAssembler.assemble(opticalVariance, capturedAtNanos)
                 stage("assemble", t0); t0 = System.nanoTime()
+                // PULSE-2: queue + vision legs (measurement only; t0 here
+                // IS the assemble-end timestamp).
+                try { com.assistant.RuntimePulseEngine.recordVision(capturedAtNanos, visionStartedNanos, t0) } catch (_: Throwable) { }
                 // Queue item 7 (F5): end-to-end latency measurement —
                 // queue leg (capture → vision start) + vision leg
                 // (vision start → assemble-end). t0 here IS the
@@ -911,6 +915,7 @@ class OverlayService : Service(), ComponentCallbacks2 {
                 val frameAgeMs = (System.nanoTime() - capturedAtNanos) / 1_000_000L
                 if (frameAgeMs > STALE_DISPATCH_MAX_MS) {
                     staleDispatchSkips++
+                    try { com.assistant.RuntimePulseEngine.recordStaleSkip() } catch (_: Throwable) { }
                     val staleNow = System.currentTimeMillis()
                     if (staleDispatchSkips == 1L || staleDispatchSkips % 100L == 0L || staleNow - lastStaleDispatchLogMs > 300_000L) {
                         lastStaleDispatchLogMs = staleNow
@@ -983,6 +988,7 @@ class OverlayService : Service(), ComponentCallbacks2 {
             // heal arm) — a wedge on backend 3 waited for the 5 s timer.
             // Same throttled log and same stuck-heal arm as the listener.
             visionBusySkips++
+            try { com.assistant.RuntimePulseEngine.recordBusySkip() } catch (_: Throwable) { }
             val busyNow = System.currentTimeMillis()
             if (visionBusySkips == 1L || visionBusySkips % 100L == 0L || busyNow - lastVisionBusyLogMs > 300_000L) {
                 lastVisionBusyLogMs = busyNow
@@ -1901,6 +1907,9 @@ class OverlayService : Service(), ComponentCallbacks2 {
                                 val ocrRequest = pipe.createExecutionRequest(dec)
                                 val ok = com.assistant.execution.HybridExecutionTerminal.route(ocrRequest)
                                 if (ok) GestureTimingFeedbackEngine.recordSubmission(ocrRequest.actionId)
+                                // PULSE-3: OCR submit leg (measurement only;
+                                // no frame timestamp in scope — 0L = unknown).
+                                if (ok) try { com.assistant.RuntimePulseEngine.recordSubmit(ocrRequest.actionId.hashCode(), 0L, System.nanoTime()) } catch (_: Throwable) { }
                                 ok
                             } else {
                                 false

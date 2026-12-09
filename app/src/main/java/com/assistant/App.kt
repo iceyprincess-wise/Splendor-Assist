@@ -44,6 +44,17 @@ class App : Application() {
         }
     }
 
+    // PULSE-OS: available RAM in MB for the trim callback (rare event
+    // only — never on the hot path). -1L when unreadable.
+    private fun memoryAvailMb(): Long {
+        return try {
+            val am = getSystemService(android.app.ActivityManager::class.java)
+            val info = android.app.ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(info)
+            info.availMem / (1024L * 1024L)
+        } catch (_: Throwable) { -1L }
+    }
+
     override fun onCreate() {
         super.onCreate()
         // LOGFOLDER fresh-install reset: retain the application context
@@ -62,8 +73,29 @@ class App : Application() {
         try { com.assistant.ControlMappingTrainer.initialize(this) } catch (_: Throwable) { }
         registerComponentCallbacks(object : ComponentCallbacks2 {
             override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {}
-            override fun onTrimMemory(level: Int) {}
-            override fun onLowMemory() {}
+            // PULSE-OS: free OS memory push (main process only — the
+            // getCurrentProcessName check below; :survival registers its
+            // own copy but the guard drops it there). Zero polling
+            // threads; the trim callback only fires on real OS pressure.
+            // Also re-connects the main copy of MemoryCaptureGateEngine
+            // (its captureThrottle was stuck 0 with no caller in main).
+            override fun onTrimMemory(level: Int) {
+                try {
+                    if (getCurrentProcessName() != packageName) return
+                    RuntimePulseEngine.onMemoryTrim(level)
+                    if (level >= 10) {
+                        val tier = if (level >= 15) "CRITICAL" else "PRESSURE"
+                        MemoryCaptureGateEngine.onTierChange(tier, memoryAvailMb())
+                    }
+                } catch (_: Throwable) { }
+            }
+            override fun onLowMemory() {
+                try {
+                    if (getCurrentProcessName() != packageName) return
+                    RuntimePulseEngine.onLowMemory()
+                    MemoryCaptureGateEngine.onTierChange("CRITICAL", memoryAvailMb())
+                } catch (_: Throwable) { }
+            }
         })
         try { CrashForensics.install() } catch (t: Throwable) { android.util.Log.e("App", "CrashForensics.install failed, no crash forensics this session", t) }
 
@@ -125,6 +157,16 @@ class App : Application() {
         // GlobalCrashHandler must be installed everywhere to catch process-wide crashes
 
         if (isMainProcess) {
+            // PULSE-OS: free OS thermal push (main process only, once).
+            // Zero polling threads — replaces any polling thermal read.
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                try {
+                    val pm = getSystemService(android.os.PowerManager::class.java)
+                    pm?.addThermalStatusListener { status ->
+                        try { RuntimePulseEngine.onThermalStatus(status) } catch (_: Throwable) { }
+                    }
+                } catch (_: Throwable) { }
+            }
             DeathWatch.install(this)
             com.assistant.diagnostic.EngineLogger.start()
             com.assistant.controlroom.ControlRoomBootstrap.initialize()

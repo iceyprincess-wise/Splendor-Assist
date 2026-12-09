@@ -1223,6 +1223,9 @@ class ActiveGestureController(
             HybridExecutionTerminal.route(request)
         // G2 (item 20): timing-feedback submit leg — only when the bus accepts.
         if (accepted) GestureTimingFeedbackEngine.recordSubmission(request.actionId)
+        // PULSE-3: submit leg (measurement only; no frame timestamp in
+        // scope here — 0L = unknown, the dispatch leg still measures).
+        if (accepted) try { com.assistant.RuntimePulseEngine.recordSubmit(request.actionId.hashCode(), 0L, System.nanoTime()) } catch (_: Throwable) { }
 
         RuntimeLogger.log(
             "SmartAssist queued mode=$mode distance=${distance.toInt()} strength=$strength accepted=$accepted panic=${SmartAssistRepository.panicActive()} tickSync=$tickSyncMultiplier stretch=$tickSyncStretch cross=(${crossTargetX.toInt()},${crossTargetY.toInt()}) crossSrc=$crossSource",

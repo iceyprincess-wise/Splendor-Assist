@@ -460,6 +460,8 @@ object RuntimeDecisionLoop {
         val accepted = HybridExecutionTerminal.route(terminalRequest)
         // G2 (item 20): timing-feedback submit leg — only when the bus accepts.
         if (accepted) GestureTimingFeedbackEngine.recordSubmission(terminalRequest.actionId)
+        // PULSE-3: submit leg (measurement only).
+        if (accepted) try { com.assistant.RuntimePulseEngine.recordSubmit(terminalRequest.actionId.hashCode(), frame.capturedAtNanos, System.nanoTime()) } catch (_: Throwable) { }
         if (!accepted) {
             routeRejected.incrementAndGet()
             ActionOutcomeVerifier.cancelDispatch(terminalRequest.actionId)

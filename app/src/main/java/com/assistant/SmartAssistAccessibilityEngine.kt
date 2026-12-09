@@ -515,6 +515,9 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
                 // G2 (item 20): timing-feedback dispatch leg — submit to
                 // consume latency for this actionId.
                 GestureTimingFeedbackEngine.recordDispatch(request.actionId)
+                // PULSE-4: bus->OS dispatch leg (measurement only; runs
+                // alongside GTFE — GTFE is NOT removed in Phase 1).
+                try { com.assistant.RuntimePulseEngine.recordDispatch(request.actionId.hashCode(), System.nanoTime()) } catch (_: Throwable) { }
 
                 val accepted = executeDirectRequest(request)
                 // Bus-reservation release (Ed, 2026-11-23): the

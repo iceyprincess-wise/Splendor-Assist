@@ -145,6 +145,9 @@ object ActionOutcomeVerifier {
         val expired = pending.entries.filter { now - it.value.at > 800_000_000L }
         if (expired.isNotEmpty()) {
             for ((_, item) in expired) {
+                // PULSE-5b: expired effect (measurement only; item.at is
+                // the dispatch time from the 800 ms sweep).
+                try { com.assistant.RuntimePulseEngine.recordEffectExpired(item.at) } catch (_: Throwable) { }
                 val key = (item.request.actionClass ?: item.request.source).toString()
                 expiredUnconfirmed[key] = (expiredUnconfirmed[key] ?: 0L) + 1L
             }
@@ -181,6 +184,9 @@ object ActionOutcomeVerifier {
                 // Queue item 7 (F5): dispatch→effect-observed latency —
                 // the dispatch→on-screen proxy. pre.third is the dispatch
                 // time (Pending.at); only confirmed effects sample.
+                // PULSE-5a: dispatch->confirmed-effect leg (measurement
+                // only; pre.first is the pre-frame, currentFrame the post).
+                if (effectConfirmed) pre?.let { p -> try { com.assistant.RuntimePulseEngine.recordEffectConfirmed(p.third, now, p.first.frameId, currentFrame.frameId) } catch (_: Throwable) { } }
             }
             GestureExecutionAuthority.recordEffectObserved(id, effect)
             // Slice C (target-arrival check, observation only — no

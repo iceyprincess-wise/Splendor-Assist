@@ -480,6 +480,9 @@ object FrameAssembler {
         // passes it, with an acquire-time fallback). The 100 ms cap is a
         // tactical bound: do not re-tune either number silently.
         val leadMs = ((now - capturedAtNanos).coerceAtLeast(0) / 1e6f + PREDICTION_LEAD_MS).coerceAtMost(100f)
+        // PULSE-1: end-to-end saturation leg (measurement only — the cap
+        // and PREDICTION_LEAD_MS above are unchanged).
+        try { com.assistant.RuntimePulseEngine.recordAssemble(capturedAtNanos, now, leadMs) } catch (_: Throwable) { }
         // Queue item 22 (leadMs loophole fix, Ed's decision 2026-11-21):
         // leadMs above stays the 100 ms-capped FRAME lead — it feeds
         // recordAssemble (so the PIPELINE_LATENCY sat rate keeps meaning
