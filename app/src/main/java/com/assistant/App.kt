@@ -79,13 +79,33 @@ class App : Application() {
             // threads; the trim callback only fires on real OS pressure.
             // Also re-connects the main copy of MemoryCaptureGateEngine
             // (its captureThrottle was stuck 0 with no caller in main).
+            // PULSE-FIX P0-1: ONLY the RUNNING levels are memory
+            // pressure — 5 RUNNING_MODERATE, 10 RUNNING_LOW,
+            // 15 RUNNING_CRITICAL. UI_HIDDEN (20) fires every time the
+            // UI goes behind eFootball and is NOT pressure; 40/60/80
+            // are background levels, also not pressure. Ignoring them
+            // is load-bearing: Android never fires a callback to report
+            // recovery, so treating 20 as CRITICAL latched
+            // MEMORY_CRITICAL + captureThrottle=3 (ball-only vision)
+            // for the whole session. Level 5 unlatches the gate with
+            // "HEALTHY" (MemoryCaptureGateEngine maps it to throttle 0).
             override fun onTrimMemory(level: Int) {
                 try {
                     if (getCurrentProcessName() != packageName) return
-                    RuntimePulseEngine.onMemoryTrim(level)
-                    if (level >= 10) {
-                        val tier = if (level >= 15) "CRITICAL" else "PRESSURE"
-                        MemoryCaptureGateEngine.onTierChange(tier, memoryAvailMb())
+                    when (level) {
+                        5 -> {
+                            RuntimePulseEngine.onMemoryTrim(level)
+                            MemoryCaptureGateEngine.onTierChange("HEALTHY", memoryAvailMb())
+                        }
+                        10 -> {
+                            RuntimePulseEngine.onMemoryTrim(level)
+                            MemoryCaptureGateEngine.onTierChange("PRESSURE", memoryAvailMb())
+                        }
+                        15 -> {
+                            RuntimePulseEngine.onMemoryTrim(level)
+                            MemoryCaptureGateEngine.onTierChange("CRITICAL", memoryAvailMb())
+                        }
+                        else -> { /* 20 UI_HIDDEN, 40/60/80: not pressure, ignore */ }
                     }
                 } catch (_: Throwable) { }
             }

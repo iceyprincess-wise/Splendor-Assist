@@ -123,6 +123,9 @@ object RuntimePulseEngine {
     @Volatile private var lastAssembleEndNanos: Long = 0L
     @Volatile private var lastEffectNanos: Long = 0L
     @Volatile private var lastLogNanos: Long = 0L
+    // Frames between the pre-effect frame and the confirming frame of
+    // the most recent confirmed effect (PULSE-FIX P2-7c).
+    @Volatile var lastEffectFrames: Long = 0L; private set
 
     // 64-slot pending ring: submit -> dispatch matching without any
     // HashMap/String allocation on the hot path. Slots are keyed by
@@ -134,6 +137,12 @@ object RuntimePulseEngine {
     private val ringSubmit = LongArray(RING_SIZE)
     @Volatile private var ringCursor: Int = 0
     private val ringLock = Any()
+    // PULSE-FIX P1-5: single lock guarding every counter increment plus
+    // updateRegime/maybeLog check-then-act. The engine is called from
+    // 5 thread families; @Volatile var ++ was a non-atomic
+    // read-modify-write. No new threads, no hot-path allocation
+    // (a monitor enter, re-entrant for nested updateRegime/maybeLog).
+    private val stateLock = Any()
 
     // 11-bucket local-E2E histogram (exact allocation-free p50/p95).
     private val e2eHistogram = LongArray(11)
@@ -159,48 +168,61 @@ object RuntimePulseEngine {
     // ---- Hook 1: FrameAssembler.assemble — saturation leg ----
     // assembleNanos is the nanoTime() taken right after leadMs is computed.
     fun recordAssemble(capturedAtNanos: Long, assembleNanos: Long, leadMs: Float) {
-        val ageMs = msBetween(capturedAtNanos, assembleNanos)
-        if (ageMs < 0L) return
-        assembleCount++
-        if (leadMs >= 100f) saturatedAssembleCount++
+        synchronized(stateLock) {
+            val ageMs = msBetween(capturedAtNanos, assembleNanos)
+            if (ageMs < 0L) return
+            assembleCount++
+            if (leadMs >= 100f) saturatedAssembleCount++
+        }
     }
 
     // ---- Hook 2: OverlayService after FrameAssembler.assemble ----
     fun recordVision(capturedAtNanos: Long, visionStartedNanos: Long, assembleEndNanos: Long) {
-        maybeDecay(assembleEndNanos)
-        val queueMs = msBetween(capturedAtNanos, visionStartedNanos)
-        if (queueMs >= 0L) queueEmaMs = ewma(queueEmaMs, queueMs.toFloat(), 0.2f)
-        val visionMs = msBetween(visionStartedNanos, assembleEndNanos)
-        if (visionMs >= 0L) visionEmaMs = ewma(visionEmaMs, visionMs.toFloat(), 0.2f)
-        if (assembleEndNanos > 0L) lastAssembleEndNanos = assembleEndNanos
-        maybeLog(assembleEndNanos)
+        synchronized(stateLock) {
+            maybeDecay(assembleEndNanos)
+            val queueMs = msBetween(capturedAtNanos, visionStartedNanos)
+            if (queueMs >= 0L) queueEmaMs = ewma(queueEmaMs, queueMs.toFloat(), 0.2f)
+            val visionMs = msBetween(visionStartedNanos, assembleEndNanos)
+            if (visionMs >= 0L) visionEmaMs = ewma(visionEmaMs, visionMs.toFloat(), 0.2f)
+            if (assembleEndNanos > 0L) lastAssembleEndNanos = assembleEndNanos
+            // PULSE-FIX P1-3: visionEmaMs drives decideRegime — classify
+            // here too, so a stalled vision leg enters LOCAL_CPU_VISION
+            // even when no gesture dispatches.
+            updateRegime()
+            maybeLog(assembleEndNanos)
+        }
     }
 
     // ---- Hook 3: bus-accept sites (RDL / AGC / LDIE / OverlayService OCR) ----
     // capturedAtNanos may be 0L (unknown — AGC/LDIE/OCR have no frame
-    // timestamp in scope); the dispatch leg still measures, the
-    // queue/vision/decide legs are simply skipped for that action.
+    // timestamp in scope); the dispatch leg still measures, but the
+    // decide leg is skipped for that action (PULSE-FIX P1-4: without
+    // this guard an async submit measured an unrelated inter-thread
+    // delay against the last assemble end and poisoned decideEmaMs).
     fun recordSubmit(actionIdHash: Int, capturedAtNanos: Long, submitNanos: Long) {
         if (submitNanos <= 0L) return
-        maybeDecay(submitNanos)
-        val assembleEnd = lastAssembleEndNanos
-        if (assembleEnd > 0L) {
-            val decideMs = msBetween(assembleEnd, submitNanos)
-            if (decideMs in 0L..5000L) decideEmaMs = ewma(decideEmaMs, decideMs.toFloat(), 0.2f)
+        synchronized(stateLock) {
+            maybeDecay(submitNanos)
+            val assembleEnd = lastAssembleEndNanos
+            if (capturedAtNanos > 0L && assembleEnd > 0L) {
+                val decideMs = msBetween(assembleEnd, submitNanos)
+                if (decideMs in 0L..5000L) decideEmaMs = ewma(decideEmaMs, decideMs.toFloat(), 0.2f)
+            }
+            synchronized(ringLock) {
+                val idx = ringCursor and RING_MASK
+                ringCursor++
+                ringHash[idx] = actionIdHash
+                ringCaptured[idx] = capturedAtNanos
+                ringSubmit[idx] = submitNanos
+            }
+            maybeLog(submitNanos)
         }
-        synchronized(ringLock) {
-            val idx = ringCursor and RING_MASK
-            ringCursor++
-            ringHash[idx] = actionIdHash
-            ringCaptured[idx] = capturedAtNanos
-            ringSubmit[idx] = submitNanos
-        }
-        maybeLog(submitNanos)
     }
 
     // ---- Hook 4: SAAE busRunnable consume site (alongside GTFE) ----
     fun recordDispatch(actionIdHash: Int, dispatchNanos: Long) {
         if (dispatchNanos <= 0L) return
+        synchronized(stateLock) {
         maybeDecay(dispatchNanos)
         var submitNanos = 0L
         var capturedAtNanos = 0L
@@ -240,6 +262,7 @@ object RuntimePulseEngine {
         }
         updateRegime()
         maybeLog(dispatchNanos)
+        }
     }
 
     private fun recordE2eHistogram(e2eMs: Long) {
@@ -285,49 +308,80 @@ object RuntimePulseEngine {
     fun recordEffectConfirmed(dispatchAtNanos: Long, verifiedNanos: Long, preFrameId: Long, currentFrameId: Long) {
         val effectMs = msBetween(dispatchAtNanos, verifiedNanos)
         if (effectMs < 0L) return
-        effectEmaMs = ewma(effectEmaMs, effectMs.toFloat(), 0.15f)
-        effectSamples++
-        confirmedCount++
-        expiredStreak = 0L
-        lastEffectNanos = verifiedNanos
-        updateRegime()
-        maybeLog(verifiedNanos)
+        synchronized(stateLock) {
+            effectEmaMs = ewma(effectEmaMs, effectMs.toFloat(), 0.15f)
+            effectSamples++
+            confirmedCount++
+            expiredStreak = 0L
+            val frames = currentFrameId - preFrameId
+            if (frames >= 0L) lastEffectFrames = frames
+            lastEffectNanos = verifiedNanos
+            updateRegime()
+            maybeLog(verifiedNanos)
+        }
     }
 
     // ---- Hook 5b: AOV verify() 800 ms expired sweep ----
-    fun recordEffectExpired(dispatchAtNanos: Long) {
-        expiredCount++
-        expiredStreak++
-        lastEffectNanos = if (dispatchAtNanos > 0L) dispatchAtNanos else lastEffectNanos
-        updateRegime()
+    // atNanos is the time the expiry was observed (the AOV sweep's now),
+    // NOT the original dispatch time — the stale-decay clock must track
+    // the last observed activity, not a dispatch already >800 ms old.
+    fun recordEffectExpired(atNanos: Long) {
+        synchronized(stateLock) {
+            expiredCount++
+            expiredStreak++
+            lastEffectNanos = if (atNanos > 0L) atNanos else lastEffectNanos
+            updateRegime()
+        }
     }
 
     // ---- Skip counters (OverlayService private Longs, fed via pass-through) ----
-    fun recordBusySkip() { busySkipCount++ }
-    fun recordStaleSkip() { staleSkipCount++ }
+    fun recordBusySkip() { synchronized(stateLock) { busySkipCount++ } }
+    fun recordStaleSkip() { synchronized(stateLock) { staleSkipCount++ } }
 
     // ---- Free OS signals (App.kt, main process only) ----
-    // level is the raw ComponentCallbacks2 level: >=80 COMPLETE,
-    // >=15 RUNNING_CRITICAL, >=10 RUNNING_LOW, >=5 RUNNING_MODERATE.
+    // level is the raw ComponentCallbacks2 level. PULSE-FIX P0-1: ONLY
+    // the RUNNING levels are memory pressure — 5 RUNNING_MODERATE,
+    // 10 RUNNING_LOW, 15 RUNNING_CRITICAL. UI_HIDDEN (20) fires every
+    // time the UI goes behind eFootball and is NOT pressure; 40/60/80
+    // are background levels, also not pressure. Ignoring them is
+    // load-bearing: Android never fires a callback to report recovery,
+    // so treating 20 as CRITICAL latched MEMORY_CRITICAL forever.
     fun onMemoryTrim(level: Int) {
-        memoryTier = when {
-            level >= 15 -> MEMORY_CRITICAL
-            level >= 10 -> MEMORY_PRESSURE
-            else -> MEMORY_NORMAL
+        val newTier = when (level) {
+            5 -> MEMORY_NORMAL
+            10 -> MEMORY_PRESSURE
+            15 -> MEMORY_CRITICAL
+            else -> return // 20 UI_HIDDEN, 40/60/80 background: not pressure
         }
-        updateRegime()
+        synchronized(stateLock) {
+            val oldTier = memoryTier
+            if (newTier == oldTier) return
+            memoryTier = newTier
+            val prevRegime = regime
+            updateRegime()
+            if (regime == prevRegime) {
+                // Tier changed but the regime did not — still leave a
+                // transition line so the latch/unlatch is visible.
+                try {
+                    logSink("PULSE_REGIME $prevRegime -> $regime memoryTier=$oldTier->$newTier", "PULSE")
+                } catch (_: Throwable) { }
+            }
+        }
     }
 
     fun onLowMemory() {
-        memoryTier = MEMORY_CRITICAL
-        updateRegime()
+        synchronized(stateLock) {
+            memoryTier = MEMORY_CRITICAL
+            updateRegime()
+        }
     }
 
     // status is the raw PowerManager thermal status (0 NONE, 1 LIGHT,
     // 2 MODERATE, 3 SEVERE, 4 CRITICAL, 5 EMERGENCY, 6 SHUTDOWN).
     fun onThermalStatus(status: Int) {
+        // PULSE-FIX P2-7c: decideRegime() never reads thermalStatus, so
+        // classifying here was a noisy no-op — store only.
         thermalStatus = status
-        updateRegime()
     }
 
     // ---- Regime classifier (pure decision math, hysteresis) ----
@@ -370,6 +424,7 @@ object RuntimePulseEngine {
     }
 
     private fun updateRegime() {
+        synchronized(stateLock) {
         val next = decideRegime(
             effectEmaMs, localE2eEmaMs, visionEmaMs,
             effectSamples, expiredStreak, memoryTier, regime
@@ -389,6 +444,7 @@ object RuntimePulseEngine {
         } else {
             congestionFactor = computeCongestionFactor()
         }
+        }
     }
 
     // Smooth linear ramp 0.0 -> 1.0, reaching 1.0 at ~305 ms effect delay;
@@ -401,19 +457,29 @@ object RuntimePulseEngine {
 
     // Anti-stale decay: no confirmed/expired effect for >10 s (menu /
     // pause / cutscene) must never leave congestion latched into the
-    // next kickoff — decay the factor and drop SERVER_CONGESTED.
+    // next kickoff.
     private fun maybeDecay(nowNanos: Long) {
-        val last = lastEffectNanos
-        if (last > 0L && nowNanos - last > STALE_DECAY_MS * 1_000_000L) {
-            if (regime == BottleneckRegime.SERVER_CONGESTED || regime == BottleneckRegime.COMBINED) {
-                regime = BottleneckRegime.NOMINAL
+        synchronized(stateLock) {
+            val last = lastEffectNanos
+            if (last > 0L && nowNanos - last > STALE_DECAY_MS * 1_000_000L) {
+                // PULSE-FIX P0-2: reset the stale measurements themselves,
+                // or the next dispatch re-latches SERVER_CONGESTED from
+                // the old effectEmaMs/samples. Recompute the regime —
+                // never force NOMINAL: a COMBINED regime must fall back
+                // to its surviving local leg (CPU/memory). updateRegime
+                // logs the PULSE_REGIME transition if it changed.
+                effectEmaMs = 0f
+                congestionFactor = 0f
+                effectSamples = 0L
+                expiredStreak = 0L
+                lastEffectNanos = 0L
+                updateRegime()
             }
-            expiredStreak = 0L
-            lastEffectNanos = nowNanos
         }
     }
 
     private fun maybeLog(nowNanos: Long) {
+        synchronized(stateLock) {
         val last = lastLogNanos
         if (last == 0L) {
             lastLogNanos = nowNanos
@@ -421,7 +487,6 @@ object RuntimePulseEngine {
         }
         if (nowNanos - last < LOG_INTERVAL_NANOS) return
         lastLogNanos = nowNanos
-        val total = confirmedCount + expiredCount
         try {
             logSink(
                 "PULSE_LATENCY queueEmaMs=${queueEmaMs.toInt()} visionEmaMs=${visionEmaMs.toInt()} " +
@@ -429,13 +494,20 @@ object RuntimePulseEngine {
                     "effectEmaMs=${effectEmaMs.toInt()} localE2eEmaMs=${localE2eEmaMs.toInt()} " +
                     "e2eP50=${e2eP50Ms()} e2eP95=${e2eP95Ms()} " +
                     "confirmRatio=${"%.2f".format(confirmRatio())} confirmed=$confirmedCount expired=$expiredCount " +
-                    "busySkips=$busySkipCount staleSkips=$staleSkipCount " +
+                    "busySkips=$busySkipCount staleSkips=$staleSkipCount submitExpired=$submitExpiredCount effectFrames=$lastEffectFrames " +
                     "assemble=${assembleCount} saturated=${saturatedAssembleCount} " +
                     "regime=$regime congestionFactor=${"%.2f".format(congestionFactor)} " +
                     "memoryTier=$memoryTier thermal=$thermalStatus",
                 "PULSE"
             )
         } catch (_: Throwable) { }
+        // PULSE-FIX P2-7b: reset the histogram after each 30 s window so
+        // e2eP50/e2eP95 track the current window, not a whole session.
+        synchronized(ringLock) {
+            e2eHistogram.fill(0L)
+            e2eHistogramTotal = 0L
+        }
+        }
     }
 
     // Data model only in Phase 1 (no engine reads it yet).
@@ -459,7 +531,7 @@ object RuntimePulseEngine {
         regime = BottleneckRegime.NOMINAL; memoryTier = MEMORY_NORMAL; thermalStatus = 0
         effectSamples = 0L; confirmedCount = 0L; expiredCount = 0L; expiredStreak = 0L
         busySkipCount = 0L; staleSkipCount = 0L; submitExpiredCount = 0L
-        saturatedAssembleCount = 0L; assembleCount = 0L
+        saturatedAssembleCount = 0L; assembleCount = 0L; lastEffectFrames = 0L
         lastAssembleEndNanos = 0L; lastEffectNanos = 0L; lastLogNanos = 0L
         synchronized(ringLock) {
             ringHash.fill(0); ringCaptured.fill(0L); ringSubmit.fill(0L)

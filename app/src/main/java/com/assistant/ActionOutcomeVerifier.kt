@@ -145,14 +145,20 @@ object ActionOutcomeVerifier {
         val expired = pending.entries.filter { now - it.value.at > 800_000_000L }
         if (expired.isNotEmpty()) {
             for ((_, item) in expired) {
-                // PULSE-5b: expired effect (measurement only; item.at is
-                // the dispatch time from the 800 ms sweep).
-                try { com.assistant.RuntimePulseEngine.recordEffectExpired(item.at) } catch (_: Throwable) { }
+                // PULSE-5b: expired effect (measurement only). Pass the
+                // sweep's `now`, not the dispatch time — the stale-decay
+                // clock must track the last observed activity, not a
+                // dispatch already >800 ms old (PULSE-FIX P2-7c).
+                try { com.assistant.RuntimePulseEngine.recordEffectExpired(now) } catch (_: Throwable) { }
                 val key = (item.request.actionClass ?: item.request.source).toString()
                 expiredUnconfirmed[key] = (expiredUnconfirmed[key] ?: 0L) + 1L
             }
             expiredUnconfirmedCount += expired.size
-            if (now - lastExpiredLogMs >= 5_000L) {
+            // PULSE-FIX P1-6: `now` is System.nanoTime() (proven by the
+            // 800_000_000L expiry above), so the 5 s throttle is
+            // 5_000_000_000L nanos — the old 5_000L was 5 microseconds
+            // and the AOV-EXPIRED line was effectively unthrottled.
+            if (now - lastExpiredLogMs >= 5_000_000_000L) {
                 lastExpiredLogMs = now
                 try {
                     RuntimeLogger.log("AOV-EXPIRED unconfirmed=${expired.size} total=$expiredUnconfirmedCount byClass=${expiredUnconfirmed.entries.joinToString(",") { "${it.key}=${it.value}" }}", "FEEDBACK")

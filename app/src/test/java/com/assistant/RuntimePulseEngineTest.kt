@@ -208,4 +208,64 @@ class RuntimePulseEngineTest {
         assertEquals(3, RuntimePulseEngine.thermalStatus)
         assertEquals(BottleneckRegime.NOMINAL, RuntimePulseEngine.regime)
     }
+
+    // PULSE-FIX P0-1: UI_HIDDEN (20) and the background levels (40/60/80)
+    // are NOT memory pressure — they must not move the tier or regime.
+    @Test fun uiHiddenTrimIsIgnored() {
+        for (level in intArrayOf(20, 40, 60, 80)) {
+            RuntimePulseEngine.onMemoryTrim(level)
+            assertEquals(RuntimePulseEngine.MEMORY_NORMAL, RuntimePulseEngine.memoryTier)
+            assertEquals(BottleneckRegime.NOMINAL, RuntimePulseEngine.regime)
+        }
+        assertTrue(logged.none { it.startsWith("PULSE_REGIME") })
+    }
+
+    // PULSE-FIX P0-1: RUNNING_MODERATE (5) after CRITICAL (15) restores
+    // the NORMAL tier (and the regime), so the latch can never stick.
+    @Test fun moderateTrimUnlatchesCriticalTier() {
+        RuntimePulseEngine.onMemoryTrim(15) // RUNNING_CRITICAL
+        assertEquals(RuntimePulseEngine.MEMORY_CRITICAL, RuntimePulseEngine.memoryTier)
+        assertEquals(BottleneckRegime.LOCAL_MEMORY, RuntimePulseEngine.regime)
+        RuntimePulseEngine.onMemoryTrim(5) // RUNNING_MODERATE
+        assertEquals(RuntimePulseEngine.MEMORY_NORMAL, RuntimePulseEngine.memoryTier)
+        assertEquals(BottleneckRegime.NOMINAL, RuntimePulseEngine.regime)
+    }
+
+    // PULSE-FIX P0-2: after 10 s idle the stale measurements themselves
+    // reset, and the next dispatch does NOT re-latch congestion from
+    // the old effectEmaMs/samples.
+    @Test fun staleDecayResetsMeasurementsAndDoesNotRelatch() {
+        repeat(6) { gesture(idHash = it + 1, effectMs = 250, baseMs = 1_000_000) }
+        assertEquals(BottleneckRegime.SERVER_CONGESTED, RuntimePulseEngine.regime)
+        RuntimePulseEngine.recordVision(t(1_011_000), t(1_011_005), t(1_011_035))
+        assertEquals(0f, RuntimePulseEngine.effectEmaMs)
+        assertEquals(0f, RuntimePulseEngine.congestionFactor)
+        assertEquals(0L, RuntimePulseEngine.effectSamples)
+        assertEquals(BottleneckRegime.NOMINAL, RuntimePulseEngine.regime)
+        // One fresh slow effect after the decay: 1 sample < 4, no re-latch.
+        gesture(idHash = 99, effectMs = 250, baseMs = 1_011_100)
+        assertEquals(1L, RuntimePulseEngine.effectSamples)
+        assertEquals(BottleneckRegime.NOMINAL, RuntimePulseEngine.regime)
+    }
+
+    // PULSE-FIX P1-3: slow vision alone enters LOCAL_CPU_VISION, with
+    // no gesture dispatched at all.
+    @Test fun slowVisionEntersLocalCpuVisionWithoutDispatch() {
+        for (i in 0 until 3) {
+            val t0 = t(1_000_000L + i * 1000)
+            RuntimePulseEngine.recordVision(t0, t0 + t(5), t0 + t(95))
+        }
+        assertTrue(RuntimePulseEngine.visionEmaMs >= 75f)
+        assertEquals(BottleneckRegime.LOCAL_CPU_VISION, RuntimePulseEngine.regime)
+    }
+
+    // PULSE-FIX P1-4: a submit with unknown capture (0L) must not move
+    // decideEmaMs, but its dispatch leg still records.
+    @Test fun submitWithUnknownCaptureDoesNotMoveDecideEma() {
+        RuntimePulseEngine.recordVision(t(1_000_000), t(1_000_005), t(1_000_035))
+        RuntimePulseEngine.recordSubmit(1, 0L, t(1_004_035)) // 4 s later, no frame
+        assertEquals(0f, RuntimePulseEngine.decideEmaMs)
+        RuntimePulseEngine.recordDispatch(1, t(1_004_040))
+        assertTrue(RuntimePulseEngine.dispatchEmaMs > 0f)
+    }
 }

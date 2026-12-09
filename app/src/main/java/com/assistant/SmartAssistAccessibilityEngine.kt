@@ -515,11 +515,17 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
                 // G2 (item 20): timing-feedback dispatch leg — submit to
                 // consume latency for this actionId.
                 GestureTimingFeedbackEngine.recordDispatch(request.actionId)
-                // PULSE-4: bus->OS dispatch leg (measurement only; runs
-                // alongside GTFE — GTFE is NOT removed in Phase 1).
-                try { com.assistant.RuntimePulseEngine.recordDispatch(request.actionId.hashCode(), System.nanoTime()) } catch (_: Throwable) { }
 
                 val accepted = executeDirectRequest(request)
+                // PULSE-4: bus->OS dispatch leg (measurement only; runs
+                // alongside GTFE — GTFE is NOT removed in Phase 1).
+                // PULSE-FIX P2-7a: only OS-accepted gestures enter the
+                // dispatch leg. Recording before executeDirectRequest
+                // polluted dispatchEmaMs/localE2e with rejected requests
+                // and excluded the Accessibility/Shizuku IPC latency.
+                if (accepted) {
+                    try { com.assistant.RuntimePulseEngine.recordDispatch(request.actionId.hashCode(), System.nanoTime()) } catch (_: Throwable) { }
+                }
                 // Bus-reservation release (Ed, 2026-11-23): the
                 // reservation for (source, phase) releases as soon as
                 // the dispatch decision is made — accepted or not —
