@@ -200,24 +200,16 @@ class App : Application() {
             com.assistant.controlroom.AdapterControlRoomSync.start(this)
 
             // SPLENDOR_P7_APP_START_BEGIN
-            // Task 2B: start FilterEngine here, in the main process, not
-            // from the frame-gated BoosterIgnition path. App.onCreate runs
-            // on every process start, so after a restart FilterEngine runs
-            // even when no capture frame ever arrives (the old sole start
-            // path lived inside OverlayService's per-frame block). The
-            // :survival process must NOT start one: App.onCreate runs
-            // there too, and two FilterEngines would interleave writes to
-            // the same report file.
+            // PHASE-3-CUT-1: FilterEngine.start() removed — display-only.
+            // Verified live: sole reader is DashboardInjector.kt:178
+            // (diagnostic line); score hardcoded 100, telemetryMissing
+            // pinned true, multiplier pinned 1.0; SpeedCompensation-
+            // Contributor reads fixed 1.0f. The filter report.txt
+            // stops being written — expected. FilterEngine.kt kept.
             // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted — the
             // registry initialize call is gone with it.
-            try {
-                com.assistant.diagnostic.FilterEngine.start()
-                logSafe("App.onCreate: FilterEngine started (main process)", "BOOT")
-            } catch (t: Throwable) {
-                faultSafe("FilterEngine.start", "${t.javaClass.simpleName}: ${t.message ?: "unknown"}")
-            }
             // D31-5: start the adapter recovery engine here, in the main
-            // process only, next to FilterEngine.start() - same reason:
+            // process only - same reason as the FilterEngine block was:
             // App.onCreate runs on every process start, so recovery runs
             // even when no capture frame ever arrives (the BoosterIgnition
             // path is frame-gated). Main-process-only is load-bearing:
@@ -225,8 +217,8 @@ class App : Application() {
             // which the :survival watchdog cannot do for itself, so the
             // engine must live in a process that outlives :survival.
             // start() is idempotent (started flag) and self-schedules
-            // its 30s scan; the try/catch mirrors the FilterEngine block
-            // above so a recovery-engine failure can never fail boot.
+            // its 30s scan; the try/catch mirrors the pattern above so
+            // a recovery-engine failure can never fail boot.
             try {
                 com.assistant.recovery.AdapterRecoveryEngine.start(this)
                 logSafe("App.onCreate: AdapterRecoveryEngine started (main process)", "BOOT")
@@ -235,7 +227,7 @@ class App : Application() {
             }
             // ComplianceMonitor wire (Ed's call, 2026-11-20): start the
             // 30 s COMPLIANCE heartbeat here, in the main process only,
-            // next to FilterEngine.start() / AdapterRecoveryEngine.start().
+            // next to AdapterRecoveryEngine.start().
             // App.onCreate runs on every process start, so the monitor
             // must NOT start in :survival (it would log a second
             // heartbeat from the headless process). The monitor only
