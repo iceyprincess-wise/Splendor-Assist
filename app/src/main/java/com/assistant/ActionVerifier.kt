@@ -37,6 +37,7 @@ package com.assistant
 
 
 
+import com.assistant.diagnostic.CrashBundleAssembler
 import com.assistant.runtime.*
 
 
@@ -185,6 +186,33 @@ object ActionVerifier {
                 ActionVerification(
                     verified = true,
                     detail = "EXEC_AUDIT: ${action.finding}"
+                )
+            }
+
+            // AGENT PROMOTION (piece 2): verified by reading back the
+            // bundle from the HealLog's in-memory event store
+            // (healEvents is updated synchronously in record() before
+            // the async HealLogIO file write, so a present event proves
+            // the bundle was accepted for write; the file write itself
+            // is async and is NOT claimed here). The match is on
+            // category + signature so an unrelated bundle cannot
+            // verify this action.
+            is AgentAction.InvestigateLastDeath -> {
+                val present = try {
+                    RuntimeSelfHealEngine.healEvents.any {
+                        it.category == CrashBundleAssembler.BUNDLE_CATEGORY &&
+                            it.fix.contains(action.bundle.signature)
+                    }
+                } catch (_: Throwable) {
+                    false
+                }
+                ActionVerification(
+                    verified = present,
+                    detail =
+                        if (present)
+                            "Crash bundle present in HealLog (signature=${action.bundle.signature}, recurrence=${action.bundle.recurrenceCount}); file write async via HealLogIO to /sdcard/Splendor-Assist/SplendorHealLog.txt."
+                        else
+                            "Crash bundle NOT found in HealLog after InvestigateLastDeath — recordAgentHeal did not store the event."
                 )
             }
         }

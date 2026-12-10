@@ -27,6 +27,7 @@ package com.assistant
 
 
 
+import com.assistant.diagnostic.CrashBundleAssembler
 import com.assistant.diagnostic.RuntimeLogger
 
 
@@ -397,6 +398,8 @@ object InAppAgentCore {
             // AGENT PROMOTION (piece 1): executor actions.
             is AgentAction.RepairContributor -> repairContributor(action)
             is AgentAction.AuditExecution -> auditExecution(action)
+            // AGENT PROMOTION (piece 2): crash-bundle investigation.
+            is AgentAction.InvestigateLastDeath -> investigateLastDeath(action)
         }
     }
 
@@ -447,6 +450,30 @@ object InAppAgentCore {
         try {
             RuntimeLogger.log("AGENT ACTION AuditExecution: ${action.finding}", "AGENT")
         } catch (_: Throwable) {}
+    }
+
+    // AGENT PROMOTION (piece 2): one bundled AGENT_CRASH_INVESTIGATION
+    // HealEvent per previous death, via the existing recordAgentHeal()
+    // path (async HealLogIO executor — no new thread, no popup). The
+    // bundle text (already assembled at decision time) carries the
+    // CODE_FIX_NEEDED block for Muse's permanent fix. Severity is
+    // CRITICAL: a process death is the highest-severity agent event.
+    // This records the investigation — it does NOT claim prevention
+    // of a crash that already killed the process.
+    private fun investigateLastDeath(action: AgentAction.InvestigateLastDeath) {
+        try {
+            RuntimeSelfHealEngine.recordAgentHeal(
+                category = CrashBundleAssembler.BUNDLE_CATEGORY,
+                detected = action.bundle.summary,
+                fix = action.bundle.text,
+                severity = "CRITICAL"
+            )
+        } catch (_: Throwable) {}
+        logAgentAction(
+            "InvestigateLastDeath signature=${action.bundle.signature} " +
+                "recurrence=${action.bundle.recurrenceCount} " +
+                "detectedMs=${action.bundle.detectedMs}"
+        )
     }
 }
 

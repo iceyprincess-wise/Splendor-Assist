@@ -37,6 +37,7 @@ package com.assistant
 
 
 
+import com.assistant.diagnostic.CrashBundleAssembler
 import com.assistant.runtime.*
 
 
@@ -115,6 +116,14 @@ sealed class AgentAction {
         val decisionsDelta: Long,
         val routedDelta: Long,
         val acceptedDelta: Long
+    ) : AgentAction()
+
+    // AGENT PROMOTION (piece 2): crash-bundle investigation. Carries
+    // the bundle assembled at decision time (first cycles after App
+    // start, previous death detected) so execute() only records it
+    // and the verifier can judge the write without a signature change.
+    class InvestigateLastDeath(
+        val bundle: CrashBundleAssembler.CrashBundle
     ) : AgentAction()
 }
 

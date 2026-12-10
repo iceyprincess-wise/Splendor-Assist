@@ -37,8 +37,10 @@ package com.assistant
 
 
 
+import com.assistant.diagnostic.CrashBundleAssembler
 import com.assistant.diagnostic.RuntimeLogger
 import com.assistant.runtime.*
+import com.assistant.storage.SplendorStorageRoot
 
 
 
@@ -131,6 +133,18 @@ object AgentDecisionPolicy {
     private const val REPAIR_FULL_COOLDOWN_MS = 300_000L // 5 min
     private const val REPAIR_MAX_ATTEMPTS = 4
     private const val DEAD_MIN_COLLECT_CYCLES = 100L
+
+    // AGENT PROMOTION (piece 2): crash-bundle investigation runs in
+    // the first 3 decide() calls only (first ~6 s after App start),
+    // once per session, and only when DeathWatch reported a previous
+    // death at THIS restart. The 15 min freshness window stops a
+    // stale block (e.g. a death reported at an earlier restart hours
+    // ago) from being re-investigated on a later clean start.
+    // crashInvestigated is set BEFORE assembly: a failed assembly
+    // must not re-fire the branch on the next cycle.
+    @Volatile private var crashInvestigated: Boolean = false
+    private const val CRASH_INVESTIGATION_CYCLES = 3L
+    private const val CRASH_FRESHNESS_MS = 15 * 60 * 1000L
 
     private fun geaReasons(snap: Map<String, Any>): Map<String, Long> {
         @Suppress("UNCHECKED_CAST")
@@ -240,9 +254,149 @@ object AgentDecisionPolicy {
             .maxByOrNull { failures[it] ?: 0L }
     }
 
+    /**
+     * AGENT PROMOTION (piece 2): assemble the crash bundle from the
+     * post-mortem files DeathWatch / GlobalCrashHandler / the native
+     * logger / the field log / the HealLog wrote before the death.
+     * Returns null when there is no previous death, when the death
+     * block is stale (not from this restart), or when any read fails
+     * — a null never blocks the rest of decide(). Every read is
+     * bounded (tails / heads / capped blocks); nothing here writes
+     * an engine parameter or touches the gameplay path. The bundle
+     * itself is the investigation record: the temp mitigation is the
+     * standing policy branch named per trigger condition (registry
+     * empty -> RepairContributor L2, capture wedged -> RunSelfHealCheck
+     * restart), which re-applies automatically whenever its condition
+     * recurs on a later cycle — this function invents no new fix.
+     */
+    private fun assembleCrashBundle(
+        observation: RuntimeObservation
+    ): CrashBundleAssembler.CrashBundle? {
+        val lastDeath = try {
+            DeathWatch.readLastDeath()
+        } catch (_: Throwable) {
+            return null
+        } ?: return null
+        if (lastDeath.detectedMs <= 0L) return null
+        val ageMs = (System.currentTimeMillis() - lastDeath.detectedMs).coerceAtLeast(0L)
+        if (ageMs > CRASH_FRESHNESS_MS) return null
+
+        val fieldTail = try {
+            CrashBundleAssembler.readTail(
+                SplendorStorageRoot.file("Splendor_Field_Logs.txt"),
+                CrashBundleAssembler.MAX_FIELD_LOG_TAIL_BYTES
+            )
+        } catch (_: Throwable) {
+            ""
+        }
+        val healTail = try {
+            CrashBundleAssembler.readTail(
+                SplendorStorageRoot.file("SplendorHealLog.txt"),
+                CrashBundleAssembler.MAX_HEAL_LOG_TAIL_BYTES
+            )
+        } catch (_: Throwable) {
+            ""
+        }
+        val newestCrashLog = try {
+            val dir = SplendorStorageRoot.directory()
+            val files = dir.listFiles()
+                ?.filter { it.name.startsWith("crash_log_") && it.name.endsWith(".txt") }
+                ?.map { it.name to it.lastModified() }
+                ?: emptyList()
+            CrashBundleAssembler.newestCrashLog(files)?.let { name ->
+                val head = try {
+                    CrashBundleAssembler.readHead(
+                        SplendorStorageRoot.file(name),
+                        CrashBundleAssembler.MAX_CRASH_FILE_CHARS
+                    )
+                } catch (_: Throwable) {
+                    ""
+                }
+                name to head
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        // Native crash file: filesDir/native_sig_crash.txt, path set in
+        // App.onCreate. appContext() is null until OverlayService starts
+        // RuntimeSelfHealEngine — null means "unreadable this cycle",
+        // NOT "no native crash" (the assembler prints the distinction).
+        val nativeHead: String? = try {
+            val ctx = RuntimeSelfHealEngine.appContext()
+            if (ctx == null) {
+                null
+            } else {
+                val f = java.io.File(ctx.filesDir, "native_sig_crash.txt")
+                if (!f.exists()) "" else CrashBundleAssembler.readHead(
+                    f,
+                    CrashBundleAssembler.MAX_CRASH_FILE_CHARS
+                )
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        val registryEmpty = try {
+            GameplayEngineRegistry.getRegisteredNames().isEmpty()
+        } catch (_: Throwable) {
+            false
+        }
+        val captureWedged = !observation.health.frameAlive || !observation.health.decisionAlive
+        val pulseLine = try {
+            val s = RuntimePulseEngine.snapshot()
+            "congestionFactor=${s.congestionFactor} shedNonGameplay=${s.shedNonGameplay} " +
+                "forwardLeadMs=${s.forwardLeadMs} localDispatchMs=${s.localDispatchMs}"
+        } catch (_: Throwable) {
+            "unavailable"
+        }
+        val agentLine = try {
+            val s = InAppAgentCore.snapshot()
+            "running=${s.running} cycles=${s.cycles} lastAction=${s.lastAction} " +
+                "lastReason=${s.lastReason} lastVerification=${s.lastVerification} " +
+                "lastVerified=${s.lastVerified}"
+        } catch (_: Throwable) {
+            "unavailable"
+        }
+        return CrashBundleAssembler.assemble(
+            CrashBundleAssembler.BundleInputs(
+                death = lastDeath,
+                javaCrashMarkerPresent = try {
+                    DeathWatch.javaCrashMarkerExists()
+                } catch (_: Throwable) {
+                    false
+                },
+                nativeCrashHead = nativeHead,
+                newestCrashLog = newestCrashLog,
+                lastPulseLatency = CrashBundleAssembler.extractLastPulseLine(fieldTail, "PULSE_LATENCY"),
+                lastPulseRegime = CrashBundleAssembler.extractLastPulseLine(fieldTail, "PULSE_REGIME"),
+                pulseSnapshotLine = pulseLine,
+                agentSnapshotLine = agentLine,
+                lastAgentHealBlock = CrashBundleAssembler.lastAgentHealBlock(healTail),
+                registryEmpty = registryEmpty,
+                captureWedged = captureWedged
+            )
+        )
+    }
+
     fun decide(observation: RuntimeObservation): AgentDecision {
         decideCalls++
         val health = observation.health
+
+        // AGENT PROMOTION (piece 2): crash-bundle investigation is
+        // checked FIRST, before the accessibility guard — it only
+        // reads files and writes the HealLog, so it needs no
+        // accessibility runtime, and it must run before the self-heal
+        // check overwrites the restart state. Priority label 110
+        // keeps the descending-label invariant (checked first).
+        if (decideCalls <= CRASH_INVESTIGATION_CYCLES && !crashInvestigated) {
+            crashInvestigated = true
+            assembleCrashBundle(observation)?.let { bundle ->
+                return AgentDecision(
+                    action = AgentAction.InvestigateLastDeath(bundle),
+                    priority = 110,
+                    reason = "Previous process death at restart (signature=${bundle.signature}, recurrence=${bundle.recurrenceCount}); crash bundle assembled."
+                )
+            }
+        }
 
         if (!health.accessibilityAlive) {
             return AgentDecision(

@@ -1,5 +1,6 @@
 package com.assistant
 
+import com.assistant.diagnostic.CrashBundleAssembler
 import com.assistant.storage.SplendorStorageRoot
 
 import android.app.ActivityManager
@@ -64,6 +65,39 @@ object DeathWatch {
 
     @JvmStatic
     fun lastHeartbeatFailure(): Throwable? = lastHeartbeatFailure
+
+    // AGENT PROMOTION (piece 2): read-back for the in-app agent's
+    // InvestigateLastDeath action. Returns the last death block
+    // written by reportDeath() at this restart, with its verdict
+    // signature and how many death blocks in the report share that
+    // signature (recurrence count). Null when no death block exists.
+    // The report file is rotation-capped at 256KB, so the read is
+    // bounded. The caller (AgentDecisionPolicy) owns the freshness
+    // check — a block detected long before this restart is stale.
+    @JvmStatic
+    fun readLastDeath(): CrashBundleAssembler.LastDeath? {
+        return try {
+            val file = SplendorStorageRoot.file(REPORT_NAME)
+            if (!file.exists()) return null
+            CrashBundleAssembler.parseLastDeath(file.readText())
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    // AGENT PROMOTION (piece 2): a leftover java-crash marker means a
+    // Java crash was recorded but its death report was never consumed
+    // (reportDeath() deletes the marker when it reports a java crash,
+    // so a marker present after install() is stale evidence, not the
+    // current session's). Best-effort boolean for the crash bundle.
+    @JvmStatic
+    fun javaCrashMarkerExists(): Boolean {
+        return try {
+            javaCrashMarkerFile()?.exists() == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     @JvmStatic
     fun install(ctx: Context) {
