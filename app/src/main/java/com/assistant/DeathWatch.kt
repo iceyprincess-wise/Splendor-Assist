@@ -455,6 +455,11 @@ object DeathWatch {
                 var nativeDetails = ""
                 // SPLENDOR_P10_DW_FRESH_FLAG
                 var freshTombstoneWritten = false
+                // CRASH-FIX (2026-12-10): set when the dropbox fallback
+                // below recovers a tombstone after traceInputStream was
+                // null/empty, so the STALE rewrite below does not
+                // overwrite the recovered DROPBOX text.
+                var dropboxRecovered = false
                 if (info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE) {
                     // SPLENDOR_P13_PB_LOUD: a null/empty traceInputStream
                     // used to be skipped silently (?.use with no else) --
@@ -483,6 +488,24 @@ object DeathWatch {
                             availMb = availMb, threshMb = threshMb, lowMem = lowMem,
                             status = info.status, importance = info.importance
                         )
+                        // CRASH-FIX (2026-12-10): acquireNativeTrace
+                        // returned null/empty, so the tombstone is gone
+                        // from this record and background recovery (retry
+                        // + /data/tombstones) is already scheduled above.
+                        // The independent third source is the system
+                        // dropbox, which retains the tombstone text.
+                        // Bounded on purpose: this runs on the recovery
+                        // boot's main thread (install from App.onCreate),
+                        // so there is no sleep/retry loop — a null stream
+                        // minutes after the crash is terminal for that
+                        // record, and the call runs only when the Shizuku
+                        // shell is ALREADY bound (no bind-on-demand
+                        // blocking the boot) with a 3 s command timeout.
+                        val dropboxNote = tryDropboxTombstoneFallback(ctx, if (deadPid != 0) deadPid else info.pid, detectedMs)
+                        if (dropboxNote != null) {
+                            traceNote = dropboxNote
+                            dropboxRecovered = true
+                        }
                     }
                 }
 
@@ -507,7 +530,7 @@ object DeathWatch {
                 // (never deleted -- the old forensics are preserved below
                 // the banner) and the freshness line is mirrored here so
                 // the Crash_Reports.txt death entry carries it too.
-                if (!freshTombstoneWritten) {
+                if (!freshTombstoneWritten && !dropboxRecovered) {
                     val staleNote = markStaleReadable(detectedMs, reasonStr)
                     if (staleNote.isNotEmpty()) traceNote += staleNote
                 }
@@ -520,6 +543,36 @@ object DeathWatch {
         } catch (t: Throwable) {
             Triple("QUERY_FAILED: ${t.javaClass.simpleName}: ${t.message}", "", null) /* SPLENDOR_P9_DW_TRIPLE_QF */
         }
+    }
+
+    // CRASH-FIX (2026-12-10): dropbox fallback for a native crash whose
+    // ApplicationExitInfo.traceInputStream is null/empty (pid 13886, Dec 10).
+    // Bounded on purpose: reportDeath runs on the recovery boot's main
+    // thread (DeathWatch.install from App.onCreate), so there is no
+    // sleep/retry loop here — a null stream minutes after the crash is
+    // terminal for that record. The call runs only when the Shizuku
+    // shell is ALREADY bound (no bind-on-demand blocking the boot) and
+    // carries a 3 s command timeout. Only output mentioning our package
+    // is kept; it is written to the canonical Readable with a DROPBOX
+    // banner (not the .pb — dropbox text is not protobuf) and the
+    // returned note goes into the death entry. Null = nothing recovered.
+    private fun tryDropboxTombstoneFallback(ctx: Context, deadPid: Int, detectedMs: Long): String? {
+        return try {
+            if (!com.assistant.ShizukuShellExecutor.isShellServiceBound()) return null
+            val result = com.assistant.ShizukuShellExecutor.runShellLine(
+                "dumpsys dropbox --print data_app_native_crash", timeoutMs = 3000L)
+            if (!result.ok) return null
+            val out = result.stdout
+            if (out.isBlank()) return null
+            if (!out.contains(ctx.packageName) && !out.contains(deadPid.toString())) return null
+            if (!SplendorStorageRoot.isReady()) return null
+            val df = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+            val txtFile = SplendorStorageRoot.file("Splendor_Native_Crash_Readable.txt")
+            txtFile.writeText("DROPBOX -- recovered from dumpsys dropbox data_app_native_crash " +
+                "for pid=" + deadPid + " (traceInputStream was null; detected " + df.format(java.util.Date(detectedMs)) + "). " +
+                "This is dropbox text, not a tombstone protobuf — treat the backtrace below as the crash evidence.\n" + out)
+            " [Tombstone: recovered from dumpsys dropbox data_app_native_crash (traceInputStream was null); see Splendor_Native_Crash_Readable.txt]"
+        } catch (_: Throwable) { null }
     }
 
     // SPLENDOR_P13_PB_RETRY_DELAY: debuggerd writes the tombstone

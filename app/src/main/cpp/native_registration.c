@@ -1,6 +1,10 @@
 #include "native_breadcrumb.h"
 #include <jni.h>
 
+/* NATIVE-CRASH-LOGGER (Dec 10 crash round): in-process SIGSEGV/SIGABRT
+ * handler in native_crash_logger.c. Installed first inside JNI_OnLoad. */
+extern void splendor_install_native_crash_logger(void);
+
 JNIEXPORT void JNICALL Java_com_assistant_NativeBridge_nativeKickingPostureImpl(
     JNIEnv*, jclass, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloatArray);
 
@@ -35,6 +39,9 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     if ((*vm)->GetEnv(vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK || env == NULL) {
         return JNI_ERR;
     }
+    /* NATIVE-CRASH-LOGGER: install first, before any vision/native work
+     * runs, so a fault anywhere in the session leaves a record. */
+    splendor_install_native_crash_logger();
 #ifdef SPLENDOR_BREADCRUMBS
     splendor_native_breadcrumb("JNI_OnLoad");
     splendor_native_breadcrumb_flush(env);
@@ -45,7 +52,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     
     static const JNINativeMethod methods[] = {
         {"nativeKickingPostureImpl", "(FFFFFFFF[F)V", (void*)Java_com_assistant_NativeBridge_nativeKickingPostureImpl},
-        {"nativeAgilityPhysicsImpl", "(FFFFFFFFFFFFF[FFFFFFFFFFFFF)V", (void*)Java_com_assistant_NativeBridge_nativeAgilityPhysicsImpl},
+        {"nativeAgilityPhysicsImpl", "(FFFFFFFFFFFFF[FFFFFFFFFFFF)V", (void*)Java_com_assistant_NativeBridge_nativeAgilityPhysicsImpl},
         {"nativeShotScan", "(Ljava/nio/ByteBuffer;IIII[FI[F)I", (void*)Java_com_assistant_NativeBridge_nativeShotScan}
     };
     

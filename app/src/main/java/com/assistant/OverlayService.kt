@@ -14,7 +14,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.cancelChildren
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
@@ -490,8 +489,34 @@ class OverlayService : Service(), ComponentCallbacks2 {
     private var currentHeight = 0
     private var currentDpi = 0
 
+    // CRASH-FIX (2026-12-10, pid 13886 SIGSEGV status 11, 414MB free):
+    // the listener reads the old reader's native plane buffer
+    // (buffer.put / copyPixelsFromBuffer) while
+    // recreateCaptureSurfacesInternal() closes that same reader on
+    // another thread — close frees the native buffer under the copy.
+    // Serialize the whole listener against every recreate under
+    // captureLock. Deadlock-free, proven: (1) nothing in the listener's
+    // call chain takes captureLock (CrashForensics, RuntimeLogger,
+    // ForegroundGate, launchVisionFrame = async launch,
+    // armStuckVisionHeal = async post to keepAliveHandler); (2) no code
+    // holding captureLock ever blocks waiting for the OCR-handler
+    // thread — recreate does newInstance/setSurface/close synchronously
+    // under the lock; (3) recreate never runs on the listener thread
+    // (stuck-heal posts to keepAliveHandler, restart runs on the agent
+    // thread, keepalive on keepAliveHandler); (4) ReentrantLock is
+    // re-entrant, and the listener is only ever invoked by ImageReader
+    // via its handler, never synchronously under a lock.
     private val imageAvailableListener = ImageReader.OnImageAvailableListener { reader ->
-        val image = try { reader.acquireLatestImage() } catch (_: Throwable) { null } ?: return@OnImageAvailableListener
+        captureLock.lock()
+        try {
+            onImageAvailableLocked(reader)
+        } finally {
+            captureLock.unlock()
+        }
+    }
+
+    private fun onImageAvailableLocked(reader: ImageReader) {
+        val image = try { reader.acquireLatestImage() } catch (_: Throwable) { null } ?: return
         com.assistant.CrashForensics.mark(2, 1, captureFrameCount)
         com.assistant.CrashForensics.mark(5, 4, captureFrameCount)
         val acquiredAtNanos = System.nanoTime()
@@ -509,7 +534,7 @@ class OverlayService : Service(), ComponentCallbacks2 {
         val captureNow = System.currentTimeMillis()
         if (captureNow - lastFrameProcessedMs < captureFrameIntervalMs) {
             image.close()
-            return@OnImageAvailableListener
+            return
         }
         // Queue item 7 (F3): the admit stamp used to be taken here, before
         // the single-flight check — so a VISION_BUSY_SKIP consumed the
@@ -535,22 +560,22 @@ class OverlayService : Service(), ComponentCallbacks2 {
             // UI-open period.
             lastFrameProcessedMs = captureNow
             image.close()
-            return@OnImageAvailableListener
+            return
         }
 
         // OMEGA FIX: SYNCHRONOUS EXTRACTION prevents "Image is already closed" race conditions
-        val width = try { image.width } catch (_: Throwable) { try { image.close() } catch (_: Throwable) {}; return@OnImageAvailableListener }
-        val height = try { image.height } catch (_: Throwable) { try { image.close() } catch (_: Throwable) {}; return@OnImageAvailableListener }
+        val width = try { image.width } catch (_: Throwable) { try { image.close() } catch (_: Throwable) {}; return }
+        val height = try { image.height } catch (_: Throwable) { try { image.close() } catch (_: Throwable) {}; return }
         com.assistant.CrashForensics.setCaptureSize(width, height)
         com.assistant.CrashForensics.mark(7, 1, (width.toLong() shl 32) or (height.toLong() and 0xffffffffL))
-        val plane = try { image.planes[0] } catch (_: Throwable) { try { image.close() } catch (_: Throwable) {}; return@OnImageAvailableListener }
+        val plane = try { image.planes[0] } catch (_: Throwable) { try { image.close() } catch (_: Throwable) {}; return }
         // SPLENDOR_P9_OS_PLANE_GUARD: same close-and-return guard as
         // width/height/planes[0] above -- an "Image is already closed"
         // fault here would otherwise escape onImageAvailable on the OCR
         // HandlerThread and silently stop all future frames.
-        val rowStride = try { plane.rowStride } catch (_: Throwable) { try { image.close() } catch (_: Throwable) {}; return@OnImageAvailableListener }
-        val pixelStride = try { plane.pixelStride } catch (_: Throwable) { try { image.close() } catch (_: Throwable) {}; return@OnImageAvailableListener }
-        val originalBuffer = try { plane.buffer } catch (_: Throwable) { try { image.close() } catch (_: Throwable) {}; return@OnImageAvailableListener }
+        val rowStride = try { plane.rowStride } catch (_: Throwable) { try { image.close() } catch (_: Throwable) {}; return }
+        val pixelStride = try { plane.pixelStride } catch (_: Throwable) { try { image.close() } catch (_: Throwable) {}; return }
+        val originalBuffer = try { plane.buffer } catch (_: Throwable) { try { image.close() } catch (_: Throwable) {}; return }
         
         // SPLENDOR_V23B_VISION_BUFFER_REUSE_BEGIN
         val startVision = visionInFlight.compareAndSet(false, true)
@@ -1253,6 +1278,16 @@ class OverlayService : Service(), ComponentCallbacks2 {
             }
             try {
                 RuntimeLogger.log("AGENT CAPTURE RESTART: attempting ImageReader replacement", "AGENT")
+                // CRASH-FIX (2026-12-10): abandon BEFORE recreate — the
+                // wedged coroutine reads the app-owned copy of the old
+                // frame; recreating first lets the new reader deliver
+                // while the wedged coroutine still holds the old era.
+                // (The stuck-heal already orders it this way.)
+                // N4: a restart must reset the vision pipeline, not just
+                // the ImageReader — abandon any wedged coroutine so the
+                // next frame can start (previously the flag stayed set and
+                // every later frame was VISION_BUSY_SKIP).
+                abandonWedgedVision()
                 val result = recreateCaptureSurfacesInternal()
                 if (result != CaptureResult.SUCCESS) {
                     RuntimeLogger.log("AGENT CAPTURE RESTART FAILED: $result", "AGENT")
@@ -1260,11 +1295,6 @@ class OverlayService : Service(), ComponentCallbacks2 {
                 }
                 lastFrameProcessedMs = 0L
                 captureFrameCount = 0L
-                // N4: a restart must reset the vision pipeline, not just
-                // the ImageReader — abandon any wedged coroutine so the
-                // next frame can start (previously the flag stayed set and
-                // every later frame was VISION_BUSY_SKIP).
-                abandonWedgedVision()
                 RuntimeLogger.log("AGENT CAPTURE RESTART: ImageReader replaced successfully", "AGENT")
                 return "OK"
             } catch (e: Exception) {
@@ -1682,10 +1712,27 @@ class OverlayService : Service(), ComponentCallbacks2 {
             }
             virtualDisplay?.setSurface(newReader.surface)
             
-            try { oldReader?.close() } catch (_: Throwable) {}
-            
-            // V38 LOOP_FROZEN FIX: Force-kill stuck vision coroutines safely without race condition
-            visionScope.coroutineContext.cancelChildren()
+            // CRASH-FIX (2026-12-10): do NOT close the old reader inline
+            // here — the listener may be mid-copy from its native plane
+            // buffer on the OCR-handler thread. Drain the close onto the
+            // same handler the listener runs on, so it executes only
+            // after every queued listener invocation has finished its
+            // copy; the captureLock in the listener is the primary
+            // serialization, this is the belt-and-braces for the
+            // main-looper fallback path. If the post fails (handler
+            // dead), close inline — under captureLock the listener
+            // cannot be mid-copy, and a dead handler means no listener
+            // can run.
+            val closeHandler = ocrIoHandler ?: ocrIoThread?.looper?.let { Handler(it) } ?: Handler(Looper.getMainLooper())
+            val closePosted = try { closeHandler.post { try { oldReader?.close() } catch (_: Throwable) {} } } catch (_: Throwable) { false }
+            if (!closePosted) { try { oldReader?.close() } catch (_: Throwable) {} }
+
+            // CRASH-FIX (2026-12-10): the V38 cancelChildren() line is
+            // deleted — it cannot stop the wedged coroutine (zero
+            // suspension points; see the comment at abandonWedgedVision),
+            // so it was a no-op masquerading as a force-kill. The
+            // protection is abandonWedgedVision() before recreate plus
+            // the captureLock in the listener, not cancellation.
             // N6: a rotation changes the frame space (288x640 <-> 640x288).
             // The ball-velocity bridge keeps its previous position across
             // publishes with no space tag, so one velocity sample straddles
@@ -1739,6 +1786,9 @@ class OverlayService : Service(), ComponentCallbacks2 {
                             // as fresh; a failure leaves the stale timestamp
                             // so the next 45 s poll (and the 30 s recovery
                             // checker) still see the real stall.
+                            // CRASH-FIX (2026-12-10): abandon BEFORE
+                            // recreate — same order as the stuck-heal.
+                            abandonWedgedVision()
                             val result = recreateCaptureSurfaces()
                             if (result == CaptureResult.SUCCESS) {
                                 lastFrameProcessedMs = System.currentTimeMillis()
@@ -1773,6 +1823,9 @@ class OverlayService : Service(), ComponentCallbacks2 {
                         }
                         if (orientW > 0 && orientH > 0 && (orientW != currentWidth || orientH != currentHeight)) {
                             RuntimeLogger.log("KEEPALIVE: display size changed " + currentWidth + "x" + currentHeight + " -> " + orientW + "x" + orientH + "; recreating capture surfaces (orientation change)", "OVERLAY")
+                            // CRASH-FIX (2026-12-10): abandon BEFORE
+                            // recreate — same order as the stuck-heal.
+                            abandonWedgedVision()
                             recreateCaptureSurfaces()
                         }
                     } catch (e: Exception) {
@@ -2038,14 +2091,18 @@ class OverlayService : Service(), ComponentCallbacks2 {
 
         teardownCaptureResources(CaptureState.IDLE)
 
+        // CRASH-FIX (2026-12-10): quit the OCR thread BEFORE closing
+        // the recognizer — close() while an in-flight recognizer.process()
+        // is still inside ML Kit native code is a native teardown race.
+        // quitSafely() drains already-queued OCR work first; join() is
+        // bounded (2 s) so a wedged thread cannot hang destroy.
+        try { ocrIoThread?.quitSafely(); ocrIoThread?.join(2000L) } catch (_: Throwable) {}
+        ocrIoThread = null
         try { recognizer.close() } catch (_: Throwable) {}
         reusableBitmap?.recycle()
         reusableBitmap = null
 
         ChoreographerRenderLoop.stop()
-
-        ocrIoThread?.quitSafely()
-        ocrIoThread = null
 
         
         // V53: Release hardware locks

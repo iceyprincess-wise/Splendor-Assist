@@ -239,6 +239,16 @@ object NativeBridge {
         scanStride: Int,
         out: FloatArray
     ): Int
+
+    // NATIVE-CRASH-LOGGER (Dec 10 crash round): points the in-process
+    // signal handler (native_crash_logger.c) at the app filesDir path as
+    // the preferred crash-record location. JNI export lives in
+    // native_crash_logger.c (name lookup, not RegisterNatives). Called
+    // once from App.onCreate, guarded — a missing symbol on an old .so
+    // throws UnsatisfiedLinkError, caught there, never blocking boot.
+    @JvmStatic
+    external fun nativeSetCrashLogPath(path: String)
+
     // SPLENDOR_V25_NATIVE_TRUTH_END
 init {
         try {

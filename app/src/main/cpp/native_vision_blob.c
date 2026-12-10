@@ -104,7 +104,12 @@ Java_com_assistant_NativeBridge_nativeExtractBlobs(
     // FIX 1: Validate direct buffer capacity to prevent SIGSEGV OOB read
     jlong capacity = (*env)->GetDirectBufferCapacity(env, byteBuffer);
     jlong requiredBytes = (jlong)(height - 1) * rowStride + (jlong)(width - 1) * pixelStride + 3;
-    if (capacity >= 0 && capacity < requiredBytes) return -4;
+    /* NATIVE-HARDEN (Dec 10 crash round): GetDirectBufferCapacity returns
+     * -1 for a non-direct/invalidated buffer; the old
+     * `capacity >= 0 && capacity < required` guard bypassed the -4 check
+     * exactly then. Match native_shot_scan.c: -2 for < 0, -4 for short. */
+    if (capacity < 0) return -2;
+    if (capacity < requiredBytes) return -4;
 
     int maxBlobs = (*env)->GetArrayLength(env, outputBlobs) / 8;
     if (maxBlobs <= 0) return -5;
@@ -226,6 +231,12 @@ Java_com_assistant_NativeBridge_nativeExtractBlobs(
     if (out) {
         memcpy(out, g_temp_blobs, blobCount * 8 * sizeof(jint));
         (*env)->ReleasePrimitiveArrayCritical(env, outputBlobs, out, 0);
+    } else if ((*env)->ExceptionCheck(env)) {
+        /* NATIVE-HARDEN (Dec 10 crash round): a NULL critical-section
+         * pointer leaves a pending JNI exception (e.g. OOM); clear it so
+         * the -1 return below is what the Kotlin caller sees, matching
+         * native_shot_scan.c. */
+        (*env)->ExceptionClear(env);
     }
     pthread_mutex_unlock(&g_vision_mutex);
     return out ? blobCount : -1;

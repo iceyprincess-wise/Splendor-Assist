@@ -11,6 +11,7 @@ add_library(splendor_native SHARED
   native_kicking_posture.c
   native_agility_physics.c
   native_registration.c
+  native_crash_logger.c
   native_arbitration.c
   native_gameplay_compute.c
   native_vision_blob.c
@@ -43,6 +44,7 @@ add_library(splendor_native SHARED
 
 find_library(log-lib log)
 find_library(android-lib android)
+find_library(dl-lib dl)
 
 
 set_target_properties(splendor_native PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -75,6 +77,7 @@ target_link_options(splendor_native PRIVATE
 target_link_libraries(splendor_native PRIVATE
   ${log-lib}
   ${android-lib}
+  ${dl-lib}
 
 )
 # SPLENDOR_NATIVE_LINK_SHIM_V9_END

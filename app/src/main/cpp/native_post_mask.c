@@ -64,6 +64,7 @@
 
 #include <stdint.h>
 #include <string.h>
+#include <pthread.h>
 
 #ifdef __aarch64__
 #include <arm_neon.h>
@@ -170,8 +171,14 @@ static int neon_self_check(void) {
     return memcmp(ref, got, 64) == 0;
 }
 
-static int neon_checked = 0;
-static int neon_ok = 0;
+/* NATIVE-HARDEN (Dec 10 crash round): the one-time NEON self-check flags
+ * were plain statics raced by VisionBench (background thread) and live
+ * VisionCore on the first frame. pthread_once makes the init atomic. */
+static pthread_once_t g_post_mask_neon_once = PTHREAD_ONCE_INIT;
+static int g_post_mask_neon_ok = 0;
+static void post_mask_neon_init_once(void) {
+    g_post_mask_neon_ok = neon_self_check();
+}
 #endif /* __aarch64__ */
 
 #ifndef POST_MASK_NO_JNI
@@ -209,21 +216,29 @@ Java_com_assistant_NativeBridge_nativePostMask(
     jlong capacity = (*env)->GetDirectBufferCapacity(env, buffer);
     jlong required = (jlong)(height - 1) * (jlong)rowStride +
                      (jlong)(width - 1) * (jlong)pixelStride + 3;
-    if (capacity >= 0 && capacity < required) return -4;
+    /* NATIVE-HARDEN (Dec 10 crash round): GetDirectBufferCapacity returns
+     * -1 for a non-direct/invalidated buffer; the old
+     * `capacity >= 0 && capacity < required` guard bypassed the -4 check
+     * exactly then. Match native_shot_scan.c: -2 for < 0, -4 for short. */
+    if (capacity < 0) return -2;
+    if (capacity < required) return -4;
 
     if ((*env)->GetArrayLength(env, outMask) < width * height) return -5;
 
     jboolean* out = (*env)->GetBooleanArrayElements(env, outMask, NULL);
-    if (!out) return -5;
+    if (!out) {
+        /* NATIVE-HARDEN (Dec 10 crash round): a NULL array lock leaves a
+         * pending JNI exception; clear it so the -5 return is what the
+         * Kotlin caller sees, matching native_shot_scan.c. */
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return -5;
+    }
 
     int count;
 #ifdef __aarch64__
     if (pixelStride == 3 && rowStride == (jlong)width * (jlong)pixelStride) {
-        if (!neon_checked) {
-            neon_ok = neon_self_check();
-            neon_checked = 1;
-        }
-        if (neon_ok) {
+        pthread_once(&g_post_mask_neon_once, post_mask_neon_init_once);
+        if (g_post_mask_neon_ok) {
             count = post_mask_neon(px, width * height, (uint8_t*)out);
         } else {
             count = post_mask_scalar(px, width, height, rowStride, pixelStride,

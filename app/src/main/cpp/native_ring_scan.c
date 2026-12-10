@@ -74,6 +74,7 @@
 
 #include <stdint.h>
 #include <string.h>
+#include <pthread.h>
 
 #ifdef __aarch64__
 #include <arm_neon.h>
@@ -319,8 +320,14 @@ static int ring_neon_self_check(void) {
            memcmp(refCnt, gotCnt, sizeof(refCnt)) == 0;
 }
 
-static int neon_checked = 0;
-static int neon_ok = 0;
+/* NATIVE-HARDEN (Dec 10 crash round): the one-time NEON self-check flags
+ * were plain statics raced by VisionBench (background thread) and live
+ * VisionCore on the first frame. pthread_once makes the init atomic. */
+static pthread_once_t g_ring_neon_once = PTHREAD_ONCE_INIT;
+static int g_ring_neon_ok = 0;
+static void ring_neon_init_once(void) {
+    g_ring_neon_ok = ring_neon_self_check();
+}
 #endif /* __aarch64__ */
 
 #ifndef RING_SCAN_NO_JNI
@@ -362,11 +369,24 @@ Java_com_assistant_NativeBridge_nativeRingScan(
      * SIGSEGV on an out-of-bounds read. The largest sampled pixel is
      * the largest even x < w on the largest even y < h. */
     jlong capacity = (*env)->GetDirectBufferCapacity(env, buffer);
+    /* NATIVE-HARDEN (Dec 10 crash round): GetDirectBufferCapacity returns
+     * -1 for a non-direct/invalidated buffer; the old
+     * `capacity >= 0 && capacity < required` guard bypassed the -4 check
+     * exactly then. Match native_shot_scan.c: -2 for < 0, -4 for short. */
+    if (capacity < 0) return -2;
     int yMax = (height % 2 == 0) ? height - 2 : height - 1;
     int xMax = (width % 2 == 0) ? width - 2 : width - 1;
-    jlong required = (jlong)yMax * (jlong)rowStride +
-                     (jlong)xMax * (jlong)pixelStride + 3;
-    if (capacity >= 0 && capacity < required) return -4;
+    /* NATIVE-HARDEN (Dec 10 crash round): the NEON tight-layout path reads
+     * pixel x = width - 1 on the last sampled row (vld3q at x0+16 loads
+     * 16 pixels from x0+16, so the last block reaches x = width - 1),
+     * i.e. 3 bytes past the xMax-based bound when width is even. In the
+     * tight case (pixelStride == 3, rowStride == width * 3) require the
+     * full last row: yMax * rowStride + width * 3. */
+    jlong required = (pixelStride == 3 && rowStride == (jlong)width * 3)
+        ? (jlong)yMax * (jlong)rowStride + (jlong)width * 3
+        : (jlong)yMax * (jlong)rowStride +
+          (jlong)xMax * (jlong)pixelStride + 3;
+    if (capacity < required) return -4;
 
     int rowCount = (height + 1) / 2;
     if ((*env)->GetArrayLength(env, rowMinX) < rowCount ||
@@ -388,17 +408,18 @@ Java_com_assistant_NativeBridge_nativeRingScan(
         if (cyan) (*env)->ReleaseIntArrayElements(env, rowCyan, cyan, JNI_ABORT);
         if (pale) (*env)->ReleaseIntArrayElements(env, rowPale, pale, JNI_ABORT);
         if (counting) (*env)->ReleaseBooleanArrayElements(env, rowCounting, counting, JNI_ABORT);
+        /* NATIVE-HARDEN (Dec 10 crash round): a NULL array lock leaves a
+         * pending JNI exception; clear it so the -5 return is what the
+         * Kotlin caller sees, matching native_shot_scan.c. */
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
         return -5;
     }
 
     int count;
 #ifdef __aarch64__
     if (pixelStride == 3 && rowStride == (jlong)width * (jlong)pixelStride) {
-        if (!neon_checked) {
-            neon_ok = ring_neon_self_check();
-            neon_checked = 1;
-        }
-        if (neon_ok) {
+        pthread_once(&g_ring_neon_once, ring_neon_init_once);
+        if (g_ring_neon_ok) {
             count = ring_scan_neon(px, width, height, rowStride,
                                    (int*)minX, (int*)maxX, (int*)cyan,
                                    (int*)pale, (uint8_t*)counting);

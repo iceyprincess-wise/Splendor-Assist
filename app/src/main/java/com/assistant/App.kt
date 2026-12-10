@@ -118,6 +118,13 @@ class App : Application() {
             }
         })
         try { CrashForensics.install() } catch (t: Throwable) { android.util.Log.e("App", "CrashForensics.install failed, no crash forensics this session", t) }
+        // NATIVE-CRASH-LOGGER (Dec 10 crash round): point the in-process
+        // signal handler at filesDir/native_sig_crash.txt (preferred over
+        // the /sdcard default). Guarded; a missing symbol on an old .so
+        // throws UnsatisfiedLinkError here and is swallowed — never blocks
+        // boot. Calling NativeBridge also triggers the library load, which
+        // installs the handler via JNI_OnLoad before this setter runs.
+        try { NativeBridge.nativeSetCrashLogPath(java.io.File(filesDir, "native_sig_crash.txt").absolutePath) } catch (_: Throwable) { }
 
         val currentProcess = getCurrentProcessName()
         val isMainProcess = currentProcess == packageName
