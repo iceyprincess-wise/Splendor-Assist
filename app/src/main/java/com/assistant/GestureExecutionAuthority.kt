@@ -115,6 +115,22 @@ object GestureExecutionAuthority {
     private val backend3Accepted = AtomicLong(0L)
     private val backendFallbacks = AtomicLong(0L)
     private val backend1Exceptions = AtomicLong(0L)
+    // AGENT PROMOTION (piece 1): per-reason rejection histogram, ADDITIVE.
+    // Each counter sits beside the existing `rejected` increment at its
+    // gate, so the totals are unchanged — these only name WHICH leg
+    // refused. Keys match the TOUCH_TRACE reason strings exactly.
+    // shell-failed counts both terminal paths (rejected + failed/exception);
+    // it is a reason histogram, not a partition of `rejected`.
+    private val rejectedPackageDeny = AtomicLong(0L)
+    private val rejectedGameNotForeground = AtomicLong(0L)
+    private val rejectedInjectionLocked = AtomicLong(0L)
+    private val rejectedMatchState = AtomicLong(0L)
+    private val rejectedUiGateBlocked = AtomicLong(0L)
+    private val rejectedDesyncGuard = AtomicLong(0L)
+    private val rejectedTouchGate = AtomicLong(0L)
+    private val rejectedOverFinger = AtomicLong(0L)
+    private val rejectedHoldOff = AtomicLong(0L)
+    private val rejectedShellFailed = AtomicLong(0L)
     @Volatile private var lastBackendUsed: String = ShellInputBackend.BACKEND_ACCESSIBILITY
     @Volatile private var lastFallbackReason: String = "none"
 
@@ -334,6 +350,7 @@ object GestureExecutionAuthority {
             com.assistant.diagnostic.RuntimeLogger.log("GestureExecutionAuthority rejected: package deny gate", "SMART_ASSIST")
             // F37-D2: was a silent return — deaths invisible in EXEC.
             rejected.incrementAndGet()
+            rejectedPackageDeny.incrementAndGet()
             emitTouchTrace(actionId = "none", seq = -1L, state = "rejected", reason = "package-deny", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
             return false
         }
@@ -342,6 +359,7 @@ object GestureExecutionAuthority {
             com.assistant.diagnostic.RuntimeLogger.log("GestureExecutionAuthority rejected: game not foreground", "SMART_ASSIST")
             // F37-D2: was a silent return — deaths invisible in EXEC.
             rejected.incrementAndGet()
+            rejectedGameNotForeground.incrementAndGet()
             emitTouchTrace(actionId = "none", seq = -1L, state = "rejected", reason = "game-not-foreground", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
             return false
         }
@@ -350,6 +368,7 @@ object GestureExecutionAuthority {
         // armed would corrupt training / tap menu controls.
         if (isInjectionLocked()) {
             rejected.incrementAndGet()
+            rejectedInjectionLocked.incrementAndGet()
             lastRejectReason = "injection-locked"
             RuntimeLogger.log("GestureExecutionAuthority rejected: injection locked (leg=${injectionLockLeg()}; Mod Menu open or Trainer armed)", "SMART_ASSIST")
             emitTouchTrace(actionId = "none", seq = -1L, state = "rejected", reason = "injection-locked", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
@@ -360,6 +379,7 @@ object GestureExecutionAuthority {
         // score+minute parse and are denied here.
         if (!isLiveMatchPlay(System.currentTimeMillis())) {
             rejected.incrementAndGet()
+            rejectedMatchState.incrementAndGet()
             lastRejectReason = "match-state"
             RuntimeLogger.log("GestureExecutionAuthority rejected: not live match play (no fresh known match state) " + matchStateSnapshot(System.currentTimeMillis()), "SMART_ASSIST")
             emitTouchTrace(actionId = "none", seq = -1L, state = "rejected", reason = "match-state", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
@@ -383,12 +403,14 @@ object GestureExecutionAuthority {
             // but neither accepted nor rejected, so execution counters
             // under-reported rejections.
             rejected.incrementAndGet()
+            rejectedUiGateBlocked.incrementAndGet()
             RuntimeLogger.log("GestureExecutionAuthority rejected: UiExecutionGate blocked", "SMART_ASSIST")
             emitTouchTrace(actionId, traceSeq, state = "rejected", reason = "ui-gate-blocked", backend = "none", evidence = "none", sourceName = traceSource)
             return false
         }
         if (!DispatcherDesyncGuard.mayDispatch(System.currentTimeMillis())) {
             rejected.incrementAndGet()
+            rejectedDesyncGuard.incrementAndGet()
             lastRejectReason = DispatcherDesyncGuard.REJECT_REASON
             RuntimeLogger.log("GestureExecutionAuthority rejected: desync guard", "SMART_ASSIST")
             emitTouchTrace(actionId, traceSeq, state = "rejected", reason = "desync-guard", backend = "none", evidence = "none", sourceName = traceSource)
@@ -468,6 +490,7 @@ object GestureExecutionAuthority {
             )
             // SPLENDOR_F33_GATE_COUNTERS: refusals were invisible in EXEC counters.
             rejected.incrementAndGet()
+            rejectedTouchGate.incrementAndGet()
             // CAPTUREFIX-3: name the refusing gate for the BUS_DISPATCH
             // reason field.
             lastRejectReason = "touch-gate"
@@ -485,6 +508,7 @@ object GestureExecutionAuthority {
         val nowMs = System.currentTimeMillis()
         if (PhysicalTouchState.isDown(nowMs)) {
             rejected.incrementAndGet()
+            rejectedOverFinger.incrementAndGet()
             lastRejectReason = "over-finger"
             RuntimeLogger.log(
                 "Gesture blocked: finger down (source=$effectiveSource "
@@ -504,6 +528,7 @@ object GestureExecutionAuthority {
         if (PhysicalTouchState.state(nowMs) == PhysicalTouchState.Touch.UP
             && PhysicalTouchState.lastLiftMs() != 0L && liftAgeMs in 0..200L) {
             rejected.incrementAndGet()
+            rejectedHoldOff.incrementAndGet()
             lastRejectReason = "hold-off"
             RuntimeLogger.log(
                 "Gesture blocked: hold-off ${liftAgeMs}ms after lift (source=$effectiveSource) "
@@ -685,6 +710,9 @@ object GestureExecutionAuthority {
                 } else {
                     rejected.incrementAndGet()
                 }
+                // AGENT PROMOTION (piece 1): reason histogram counts both
+                // terminal paths (rejected + failed/exception).
+                rejectedShellFailed.incrementAndGet()
                 // Terminal reason: both backends failed. The backend-1
                 // reason is in the BACKEND_FALLBACK line above.
                 lastRejectReason = "shell-failed"
@@ -735,6 +763,20 @@ object GestureExecutionAuthority {
         "backend3Accepted" to backend3Accepted.get(),
         "backendFallbacks" to backendFallbacks.get(),
         "backend1Exceptions" to backend1Exceptions.get(),
+        // AGENT PROMOTION (piece 1): per-reason rejection histogram for
+        // the agent's AuditExecution — which leg refused, not just how many.
+        "rejectedByReason" to mapOf(
+            "package-deny" to rejectedPackageDeny.get(),
+            "game-not-foreground" to rejectedGameNotForeground.get(),
+            "injection-locked" to rejectedInjectionLocked.get(),
+            "match-state" to rejectedMatchState.get(),
+            "ui-gate-blocked" to rejectedUiGateBlocked.get(),
+            "desync-guard" to rejectedDesyncGuard.get(),
+            "touch-gate" to rejectedTouchGate.get(),
+            "over-finger" to rejectedOverFinger.get(),
+            "hold-off" to rejectedHoldOff.get(),
+            "shell-failed" to rejectedShellFailed.get()
+        ),
         "lastBackendUsed" to lastBackendUsed,
         "lastFallbackReason" to lastFallbackReason,
         "lastOrigin" to lastOrigin,
@@ -753,6 +795,16 @@ object GestureExecutionAuthority {
         backend3Accepted.set(0L)
         backendFallbacks.set(0L)
         backend1Exceptions.set(0L)
+        rejectedPackageDeny.set(0L)
+        rejectedGameNotForeground.set(0L)
+        rejectedInjectionLocked.set(0L)
+        rejectedMatchState.set(0L)
+        rejectedUiGateBlocked.set(0L)
+        rejectedDesyncGuard.set(0L)
+        rejectedTouchGate.set(0L)
+        rejectedOverFinger.set(0L)
+        rejectedHoldOff.set(0L)
+        rejectedShellFailed.set(0L)
         lastBackendUsed = ShellInputBackend.BACKEND_ACCESSIBILITY
         lastFallbackReason = "none"
         currentActionTelemetry = null

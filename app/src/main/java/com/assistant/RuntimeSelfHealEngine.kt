@@ -1082,6 +1082,23 @@ object RuntimeSelfHealEngine {
         }
     )
 
+    // AGENT PROMOTION (piece 1): public HealLog entry point for
+    // InAppAgentCore repairs/audits. Same async write path as record()
+    // (HealLogIO executor); deliberately NOT gated by shouldLog() — each
+    // agent repair/audit is a distinct event and must appear exactly
+    // once, not at most once per 5 min per category.
+    fun recordAgentHeal(category: String, detected: String, fix: String, severity: String = "INFO") {
+        val ev = HealEvent(
+            timestamp = fmt.format(Date()),
+            category = category,
+            detected = detected,
+            fix = fix,
+            severity = severity,
+            source = "InAppAgentCore"
+        )
+        record(ev)
+    }
+
     private fun record(ev: HealEvent) {
         // SPLENDOR_P12_T4_SOURCE: writeToFile() used to call currentLocation()
         // itself, so every HealEvent SOURCE pointed at the writer, never the

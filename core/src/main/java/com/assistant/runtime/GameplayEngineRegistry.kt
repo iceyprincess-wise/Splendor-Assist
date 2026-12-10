@@ -173,6 +173,29 @@ object GameplayEngineRegistry {
     fun isExpectedRegistered(expected: Int): Boolean = contributors.size == expected
     // SPLENDOR_V18_REGISTRY_HEALTH_END
 
+    // AGENT PROMOTION (piece 1): per-name diagnostics + repair for
+    // InAppAgentCore.RepairContributor. The snapshots are read-only
+    // copies — callers can never mutate the live maps. reset(name) calls
+    // only that contributor's own reset(); it does NOT clear the
+    // contributed / failures history (the verifier reads before/after
+    // deltas) and does NOT bump the session epoch (no registry-wide
+    // wipe). Returns false when the name is not registered.
+    fun contributedSnapshot(): Map<String, Long> = contributed.toMap()
+
+    fun failuresSnapshot(): Map<String, Long> = failures.toMap()
+
+    fun reset(name: String): Boolean {
+        val target = contributors.firstOrNull { it.engineName == name } ?: return false
+        return try {
+            target.reset()
+            RuntimeLogger.log("REGISTRY RESET name=$name: contributor reset() completed", "RUNTIME")
+            true
+        } catch (t: Throwable) {
+            RuntimeLogger.log("REGISTRY RESET name=$name failed: ${t.message ?: t.javaClass.simpleName}", "RUNTIME")
+            false
+        }
+    }
+
     fun registryRuntimeSnapshot(): Map<String, Any> = mapOf(
         "engines" to contributors.size,
         "collectCycles" to collectCycles.get(),

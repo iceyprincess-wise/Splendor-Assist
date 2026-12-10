@@ -156,6 +156,37 @@ object ActionVerifier {
                         else "Fleet reignition command dispatched; awaiting adapter heartbeat cross-process propagation."
                 )
             }
+
+            // AGENT PROMOTION (piece 1): verified by the contributor's own
+            // output, never by "command invoked". Level 1: contributed
+            // count for that name rising. Level 2 (full re-register, async):
+            // verified when the name is registered again — contribution
+            // recovery is judged on later cycles by the policy's
+            // self-cleaning, not in this tick. A level-1 "not verified"
+            // in-cycle usually means no collect cycle ran between the
+            // repair and this check, not that the repair failed — the
+            // grace window in the policy gives it 10 cycles to recover.
+            is AgentAction.RepairContributor -> {
+                val contributedNow = GameplayEngineRegistry.contributedSnapshot()[action.name] ?: 0L
+                val failuresNow = GameplayEngineRegistry.failuresSnapshot()[action.name] ?: 0L
+                val registeredNow = GameplayEngineRegistry.getRegisteredNames().contains(action.name)
+                val verified = if (action.level == 1) {
+                    contributedNow > action.contributedBefore
+                } else {
+                    registeredNow
+                }
+                ActionVerification(
+                    verified = verified,
+                    detail = "RepairContributor ${action.name} level=${action.level}: contributed ${action.contributedBefore} -> $contributedNow, failures ${action.failuresBefore} -> $failuresNow, registered=$registeredNow."
+                )
+            }
+
+            is AgentAction.AuditExecution -> {
+                ActionVerification(
+                    verified = true,
+                    detail = "EXEC_AUDIT: ${action.finding}"
+                )
+            }
         }
     }
 }

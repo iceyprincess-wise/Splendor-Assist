@@ -319,13 +319,20 @@ object InAppAgentCore {
 
             val cycle = cycles.incrementAndGet()
 
+            // AGENT PROMOTION (piece 1): first production reader of the
+            // Pulse snapshot — diagnostics only. The agent NEVER writes
+            // engine parameters (no performance tuning, rule stands).
+            val pulse = try { RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
+
             RuntimeLogger.log(
                 "Agent cycle=$cycle " +
                     "action=${decision.action.javaClass.simpleName} " +
                     "priority=${decision.priority} " +
                     "verified=${verification.verified} " +
                     "reason=${decision.reason} " +
-                    "degraded=${before.health.degradedReasons}",
+                    "degraded=${before.health.degradedReasons} " +
+                    "pulseCongestion=${pulse?.congestionFactor ?: "n/a"} " +
+                    "pulseShed=${pulse?.shedNonGameplay ?: "n/a"}",
                 "AGENT"
             )
 
@@ -386,7 +393,60 @@ object InAppAgentCore {
                     )
                 }
             }
+
+            // AGENT PROMOTION (piece 1): executor actions.
+            is AgentAction.RepairContributor -> repairContributor(action)
+            is AgentAction.AuditExecution -> auditExecution(action)
         }
+    }
+
+    // AGENT PROMOTION (piece 1): one field-log line per repair performed.
+    private fun logAgentAction(detail: String) {
+        try { RuntimeLogger.log("AGENT ACTION $detail", "AGENT") } catch (_: Throwable) {}
+    }
+
+    private fun repairContributor(action: AgentAction.RepairContributor) {
+        val beforeCycles = try { GameplayEngineRegistry.collectCycleCount() } catch (_: Throwable) { -1L }
+        val outcome = if (action.level == 1) {
+            // Cheapest repair first: only this contributor's own reset().
+            val ok = try { GameplayEngineRegistry.reset(action.name) } catch (_: Throwable) { false }
+            if (ok) "per-name reset() applied" else "per-name reset() failed (name not registered)"
+        } else {
+            // Escalation: full wipe + async re-register. The re-registration
+            // itself is the repair; contribution recovery is judged on
+            // later cycles (see ActionVerifier + policy self-cleaning).
+            try {
+                AppContributorRegistration.reset()
+                AppContributorRegistration.ensureRegistered()
+                "full reset()+ensureRegistered() issued (async re-registration)"
+            } catch (t: Throwable) {
+                "full re-register failed: ${t.javaClass.simpleName}: ${t.message}"
+            }
+        }
+        val afterCycles = try { GameplayEngineRegistry.collectCycleCount() } catch (_: Throwable) { -1L }
+        logAgentAction("RepairContributor name=${action.name} level=${action.level} outcome=$outcome collectCycles=$beforeCycles->$afterCycles")
+        try {
+            RuntimeSelfHealEngine.recordAgentHeal(
+                category = "AGENT_REPAIR",
+                detected = "Contributor ${action.name} dead (failures=${action.failuresBefore}, contributed=${action.contributedBefore} over $beforeCycles collect cycles).",
+                fix = "Level ${action.level}: $outcome. collectCycles $beforeCycles -> $afterCycles. Contribution recovery judged over later cycles.",
+                severity = "WARNING"
+            )
+        } catch (_: Throwable) {}
+    }
+
+    private fun auditExecution(action: AgentAction.AuditExecution) {
+        try {
+            RuntimeSelfHealEngine.recordAgentHeal(
+                category = "EXEC_AUDIT",
+                detected = action.finding,
+                fix = "Counters disagree (decisions +${action.decisionsDelta}, routed +${action.routedDelta}, accepted +${action.acceptedDelta}). No automatic fix — the named exit counter / GEA leg is the permanent-fix lead.",
+                severity = "WARNING"
+            )
+        } catch (_: Throwable) {}
+        try {
+            RuntimeLogger.log("AGENT ACTION AuditExecution: ${action.finding}", "AGENT")
+        } catch (_: Throwable) {}
     }
 }
 
