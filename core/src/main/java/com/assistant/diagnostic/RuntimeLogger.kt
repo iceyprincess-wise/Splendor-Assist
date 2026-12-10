@@ -405,7 +405,6 @@ object RuntimeLogger {
     // @Synchronized monitor, except mainGrouper.reset() from the
     // rotation check on the RuntimeLogIO thread (see rotateFieldLogIfOversize).
     private val mainGrouper = LogFormat.Grouper()
-    private val executionGrouper = LogFormat.Grouper()
     private val telemetryGrouper = LogFormat.Grouper()
     private val heartbeatGrouper = LogFormat.Grouper()
 
