@@ -1,9 +1,13 @@
 package com.assistant
 
 import android.os.Build
+import android.os.Process
 import android.view.InputDevice
 import android.view.MotionEvent
 import java.io.ByteArrayOutputStream
+import java.io.FileInputStream
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.math.roundToInt
 
 /**
@@ -35,6 +39,19 @@ class ShellUserService : IShellService.Stub {
         private const val EXIT_TIMED_OUT = -2
         // Phase 1 piece 4 — backend 3 inject protocol (see injectMotion).
         private const val INJECT_ARGV0 = "__inject_motion__"
+        // Touch-gate permanent fix — in-process evdev touch watcher (see watchTouch).
+        internal const val TOUCH_WATCH_ARGV0 = "__touch_watch__"
+        internal const val EV_SYN = 0x00
+        internal const val EV_KEY = 0x01
+        internal const val EV_ABS = 0x03
+        internal const val SYN_REPORT = 0x00
+        internal const val SYN_DROPPED = 0x03
+        internal const val BTN_TOUCH = 0x14a
+        internal const val ABS_MT_SLOT = 0x2f
+        internal const val ABS_MT_POSITION_X = 0x35
+        internal const val ABS_MT_POSITION_Y = 0x36
+        internal const val ABS_MT_TRACKING_ID = 0x39
+        private const val DOWN_HEARTBEAT_MS = 2_000L
         private const val INPUT_SERVICE_NAME = "input"
         private const val INPUT_MANAGER_DESCRIPTOR = "android.hardware.input.IInputManager"
         // android.hardware.input.InputManager.INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT.
@@ -43,6 +60,89 @@ class ShellUserService : IShellService.Stub {
         private const val TAP_UP_DELAY_MS = 10L
         private const val SWIPE_STEPS = 8
     }
+
+    /**
+     * Pure multi-touch evdev packet tracker (testable on the JVM). Tracks
+     * active MT slots and BTN_TOUCH and commits DOWN/UP only on SYN_REPORT
+     * so a second finger lifting never reports global UP while the first
+     * finger is still held on screen.
+     */
+    internal class EvdevTouchTracker {
+        private var currentSlot = 0
+        private val activeSlots = HashSet<Int>()
+        private var btnTouchDown = false
+        private var sawTrackingId = false
+        private var sawBtnTouch = false
+        private var sawPosInFrame = false
+        private var reportedDown: Boolean? = null
+
+        fun onEvent(type: Int, code: Int, value: Int): Boolean? {
+            when (type) {
+                EV_KEY -> {
+                    if (code == BTN_TOUCH) {
+                        sawBtnTouch = true
+                        if (value != 0) {
+                            btnTouchDown = true
+                        } else {
+                            btnTouchDown = false
+                            activeSlots.clear()
+                        }
+                    }
+                }
+                EV_ABS -> {
+                    when (code) {
+                        ABS_MT_SLOT -> currentSlot = value
+                        ABS_MT_TRACKING_ID -> {
+                            sawTrackingId = true
+                            if (value == -1) {
+                                activeSlots.remove(currentSlot)
+                                if (activeSlots.isEmpty()) btnTouchDown = false
+                            } else {
+                                activeSlots.add(currentSlot)
+                            }
+                        }
+                        ABS_MT_POSITION_X, ABS_MT_POSITION_Y -> {
+                            sawPosInFrame = true
+                            activeSlots.add(currentSlot)
+                        }
+                    }
+                }
+                EV_SYN -> {
+                    if (code == SYN_DROPPED) {
+                        activeSlots.clear()
+                        btnTouchDown = false
+                        sawPosInFrame = false
+                        return null
+                    }
+                    if (code == SYN_REPORT) {
+                        if (!sawTrackingId && !sawBtnTouch && !sawPosInFrame) {
+                            activeSlots.clear()
+                        }
+                        sawPosInFrame = false
+                        val nowDown = btnTouchDown || activeSlots.isNotEmpty()
+                        reportedDown = nowDown
+                        return nowDown
+                    }
+                }
+            }
+            return null
+        }
+
+        fun isDown(): Boolean = reportedDown == true
+    }
+
+    private val touchLock = ReentrantLock()
+    private val touchCond = touchLock.newCondition()
+    private var touchReaderDevice: String? = null
+    private var touchReaderRunning = false
+    private var touchReaderInitializing = false
+    private var touchReaderError: String? = null
+    private var touchReaderStream: FileInputStream? = null
+    private var touchSeq = 0L
+    private var touchState = "UNKNOWN"
+    private var touchDownCount = 0L
+    private var touchUpCount = 0L
+    private var lastTouchNotifyMs = 0L
 
     override fun runCommand(
         argv: Array<String>?,
@@ -58,8 +158,11 @@ class ShellUserService : IShellService.Stub {
         // command at all; it is an in-process binder injection request.
         // It never reaches ProcessBuilder (no fork per gesture).
         if (argv[0] == INJECT_ARGV0) return injectMotion(argv, stdout, stderr)
+        // Touch-gate permanent fix: reserved argv[0] for continuous in-process
+        // kernel evdev touch watching (no subprocess fork, no -c 200 stall).
+        if (argv[0] == TOUCH_WATCH_ARGV0) return watchTouch(argv, timeoutMs, stdout, stderr)
         val safeTimeoutMs = timeoutMs.coerceIn(100L, 120_000L)
-        var process: Process? = null
+        var process: java.lang.Process? = null
         return try {
             process = ProcessBuilder(argv.toList()).start()
             val proc = process
@@ -285,6 +388,206 @@ class ShellUserService : IShellService.Stub {
             Build.VERSION_CODES.VANILLA_ICE_CREAM, Build.VERSION_CODES.BAKLAVA -> 11
             else -> 11
         }
+    }
+
+    /**
+     * Touch-gate permanent fix: persistent in-process Linux evdev touch reader.
+     * Reached only via the reserved argv[0] [TOUCH_WATCH_ARGV0] intercepted in
+     * [runCommand]; never reaches ProcessBuilder.
+     *
+     * Protocol: `["__touch_watch__", devicePath, lastSeq, waitMs]`.
+     * Opens [devicePath] once in a daemon thread reading raw Linux
+     * `struct input_event` records directly from the kernel fd (zero forks,
+     * zero respawn gaps, zero stdio buffering, multi-touch slot accurate) and
+     * wakes waiting callers immediately (<1 ms) on any DOWN/UP transition or
+     * 2 s continuous-hold heartbeat. Passing `lastSeq < 0` performs an
+     * immediate initial baseline sync without waiting for [waitMs].
+     * Returns exit 0 with stdout `"<seq> <state> <downCount> <upCount>"`, or
+     * exit 1 with stderr on reader failure (caller falls back to getevent).
+     */
+    private fun watchTouch(
+        argv: Array<String>,
+        timeoutMs: Long,
+        stdout: Array<String>?,
+        stderr: Array<String>?
+    ): Int {
+        if (argv.size < 4) {
+            if (stderr != null && stderr.isNotEmpty()) stderr[0] = "bad touch_watch argv"
+            return EXIT_SERVICE_FAILURE
+        }
+        val devicePath = argv[1]
+        if (!devicePath.startsWith("/dev/input/")) {
+            if (stderr != null && stderr.isNotEmpty()) stderr[0] = "invalid evdev path"
+            return EXIT_SERVICE_FAILURE
+        }
+        val lastSeq = argv[2].toLongOrNull() ?: run {
+            if (stderr != null && stderr.isNotEmpty()) stderr[0] = "bad lastSeq"
+            return EXIT_SERVICE_FAILURE
+        }
+        val waitMs = (argv[3].toLongOrNull() ?: timeoutMs).coerceIn(50L, 10_000L)
+        return try {
+            touchLock.lock()
+            try {
+                ensureTouchReaderLocked(devicePath)
+                val initDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500L)
+                while (touchReaderInitializing) {
+                    val remNs = initDeadlineNs - System.nanoTime()
+                    if (remNs <= 0L) break
+                    touchCond.awaitNanos(remNs)
+                }
+                if (!touchReaderRunning) {
+                    if (stderr != null && stderr.isNotEmpty()) {
+                        stderr[0] = touchReaderError ?: "evdev reader failed to start"
+                    }
+                    return 1
+                }
+                if (lastSeq >= 0L) {
+                    val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
+                    while (touchReaderRunning && touchSeq == lastSeq) {
+                        val remNs = deadlineNs - System.nanoTime()
+                        if (remNs <= 0L) break
+                        touchCond.awaitNanos(remNs)
+                    }
+                }
+                if (!touchReaderRunning) {
+                    if (stderr != null && stderr.isNotEmpty()) {
+                        stderr[0] = touchReaderError ?: "evdev reader stopped"
+                    }
+                    return 1
+                }
+                if (stdout != null && stdout.isNotEmpty()) {
+                    stdout[0] = "$touchSeq $touchState $touchDownCount $touchUpCount"
+                }
+                0
+            } finally {
+                touchLock.unlock()
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            1
+        } catch (e: Throwable) {
+            try {
+                if (stderr != null && stderr.isNotEmpty()) stderr[0] = e.toString()
+            } catch (_: Throwable) {
+            }
+            EXIT_SERVICE_FAILURE
+        }
+    }
+
+    private fun ensureTouchReaderLocked(devicePath: String) {
+        if (touchReaderDevice == devicePath && (touchReaderRunning || touchReaderInitializing)) {
+            return
+        }
+        try {
+            touchReaderStream?.close()
+        } catch (_: Throwable) {
+        }
+        touchReaderStream = null
+        touchReaderDevice = devicePath
+        touchReaderRunning = false
+        touchReaderInitializing = true
+        touchReaderError = null
+        touchState = "UNKNOWN"
+        Thread({
+            val is64Bit = Process.is64Bit()
+            val eventSize = if (is64Bit) 24 else 16
+            val headerOffset = if (is64Bit) 16 else 8
+            val buf = ByteArray(eventSize * 64)
+            val tracker = EvdevTouchTracker()
+            var stream: FileInputStream? = null
+            try {
+                stream = FileInputStream(devicePath)
+                touchLock.lock()
+                try {
+                    if (touchReaderDevice != devicePath) {
+                        try { stream.close() } catch (_: Throwable) {}
+                        return@Thread
+                    }
+                    touchReaderStream = stream
+                    touchReaderRunning = true
+                    touchReaderInitializing = false
+                    touchReaderError = null
+                    touchCond.signalAll()
+                } finally {
+                    touchLock.unlock()
+                }
+                while (true) {
+                    val readBytes = stream.read(buf)
+                    if (readBytes < 0) {
+                        touchLock.lock()
+                        try {
+                            if (touchReaderDevice == devicePath) {
+                                touchReaderError = "evdev EOF"
+                            }
+                        } finally {
+                            touchLock.unlock()
+                        }
+                        break
+                    }
+                    var pos = 0
+                    while (pos + eventSize <= readBytes) {
+                        val base = pos + headerOffset
+                        val type = (buf[base].toInt() and 0xFF) or
+                            ((buf[base + 1].toInt() and 0xFF) shl 8)
+                        val code = (buf[base + 2].toInt() and 0xFF) or
+                            ((buf[base + 3].toInt() and 0xFF) shl 8)
+                        val value = (buf[base + 4].toInt() and 0xFF) or
+                            ((buf[base + 5].toInt() and 0xFF) shl 8) or
+                            ((buf[base + 6].toInt() and 0xFF) shl 16) or
+                            ((buf[base + 7].toInt() and 0xFF) shl 24)
+                        val nowDown = tracker.onEvent(type, code, value)
+                        if (nowDown != null) {
+                            val nowMs = System.currentTimeMillis()
+                            touchLock.lock()
+                            try {
+                                if (touchReaderDevice != devicePath) return@Thread
+                                val prevState = touchState
+                                val changed = (nowDown && prevState != "DOWN") ||
+                                    (!nowDown && prevState == "DOWN")
+                                val heartbeat = nowDown && (nowMs - lastTouchNotifyMs >= DOWN_HEARTBEAT_MS)
+                                if (changed || heartbeat) {
+                                    if (nowDown) {
+                                        touchState = "DOWN"
+                                        touchDownCount++
+                                    } else {
+                                        touchState = "UP"
+                                        touchUpCount++
+                                    }
+                                    touchSeq++
+                                    lastTouchNotifyMs = nowMs
+                                    touchCond.signalAll()
+                                }
+                            } finally {
+                                touchLock.unlock()
+                            }
+                        }
+                        pos += eventSize
+                    }
+                }
+            } catch (e: Throwable) {
+                touchLock.lock()
+                try {
+                    if (touchReaderDevice == devicePath) {
+                        touchReaderError = e.toString()
+                    }
+                } finally {
+                    touchLock.unlock()
+                }
+            } finally {
+                try { stream?.close() } catch (_: Throwable) {}
+                touchLock.lock()
+                try {
+                    if (touchReaderDevice == devicePath) {
+                        if (touchReaderStream === stream) touchReaderStream = null
+                        touchReaderRunning = false
+                        touchReaderInitializing = false
+                        touchCond.signalAll()
+                    }
+                } finally {
+                    touchLock.unlock()
+                }
+            }
+        }, "ShellTouchEvdevReader").apply { isDaemon = true }.start()
     }
 
     private fun copyCapped(input: java.io.InputStream, out: ByteArrayOutputStream) {

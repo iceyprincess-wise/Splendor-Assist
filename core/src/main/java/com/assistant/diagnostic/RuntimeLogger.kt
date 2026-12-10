@@ -500,10 +500,7 @@ object RuntimeLogger {
             // The Grouper header is kept (first row of a location run still
             // gets it), so the file header survives.
             val ts = now()
-            appendSync(
-                executionChainLog,
-                executionGrouper.format(ts, callerLocation(), "$ts: [$stage] $details\n")
-            )
+            appendSync(executionChainLog, "$ts: [$stage] $details\n")
         }
     }
 

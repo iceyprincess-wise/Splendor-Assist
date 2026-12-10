@@ -218,6 +218,59 @@ object PhysicalTouchGeteventPoller {
         return null
     }
 
+    /** Parsed reply from `ShellUserService`'s `__touch_watch__` handler. */
+    internal data class WatchReply(
+        val seq: Long,
+        val state: String,
+        val downCount: Long,
+        val upCount: Long
+    )
+
+    internal fun parseWatchReply(stdout: String): WatchReply? {
+        val parts = stdout.trim().split(Regex("\\s+"))
+        if (parts.size < 4) return null
+        val seq = parts[0].toLongOrNull() ?: return null
+        val state = parts[1]
+        if (state != "DOWN" && state != "UP" && state != "UNKNOWN") return null
+        val downCount = parts[2].toLongOrNull() ?: return null
+        val upCount = parts[3].toLongOrNull() ?: return null
+        return WatchReply(seq, state, downCount, upCount)
+    }
+
+    /**
+     * Apply one `__touch_watch__` reply into [PhysicalTouchState].
+     * On initial sync (`prevDownCount < 0`), only a currently-held DOWN is
+     * recorded — an old pre-connect UP must not fabricate a fresh post-lift
+     * authorization window. Thereafter, if both `downCount` and `upCount`
+     * advanced before an UP reply (fast tap between polls), emit DOWN then UP
+     * so the paired lift is preserved cleanly.
+     */
+    internal fun applyWatchReply(
+        reply: WatchReply,
+        prevDownCount: Long,
+        prevUpCount: Long,
+        now: Long = System.currentTimeMillis()
+    ) {
+        if (prevDownCount < 0L) {
+            if (reply.state == "DOWN") PhysicalTouchState.onGeteventDown(now)
+            return
+        }
+        val newDowns = reply.downCount > prevDownCount
+        val newUps = reply.upCount > prevUpCount
+        when (reply.state) {
+            // Refresh lastDownMs on every DOWN reply (including 5 s idle
+            // keepalives while a finger is held motionless) so a genuine
+            // continuous hold never decays to UNKNOWN past STALE_DOWN_MS.
+            "DOWN" -> PhysicalTouchState.onGeteventDown(now)
+            // Gate UP strictly on newUps so idle keepalives while hands-off
+            // never re-stamp lastUpMs or re-open the 200..2000 ms post-lift window.
+            "UP" -> if (newUps) {
+                if (newDowns) PhysicalTouchState.onGeteventDown(now)
+                PhysicalTouchState.onGeteventUp(now)
+            }
+        }
+    }
+
     private fun runLoop() {
         device = discoverDevice()
         if (device == null) {
@@ -226,27 +279,61 @@ object PhysicalTouchGeteventPoller {
         }
         try { com.assistant.diagnostic.RuntimeLogger.log("GETEVENT device=$device poller started", "SMART_ASSIST") } catch (_: Throwable) {}
         PhysicalTouchState.setGeteventAlive(true)
+        var useEvdevWatch = true
+        var evdevFallbackLogged = false
+        var lastSeq = -1L
+        var lastDownCount = -1L
+        var lastUpCount = -1L
+        consecutiveFailures = 0
         while (running.get() && ShizukuShellExecutor.isShellServiceBound()) {
             try {
-                // Blocks until events arrive or 5 s idle. -c 200 (was -c 1,
-                // old HEAD line 131) captures WHOLE bursts per invocation: a finger DOWN is
-                // ~6-12 input_events and BTN_TOUCH sits near the end of
-                // the burst, so -c 1 could only ever see the burst's first
-                // event (SLOT/TRACKING_ID, ignored by the old parser) and
-                // the rest — BTN_TOUCH included — was dropped in the
-                // respawn gap, because evdev only buffers events for a
-                // process that has the device open when the event fires.
-                // 200 lines is ~14 KB, well within a single runCommand
-                // result, so no truncation is expected; the 5 s `timeout`
-                // still bounds idle.
+                if (useEvdevWatch) {
+                    val r = ShizukuShellExecutor.runCommand(
+                        arrayOf(ShellUserService.TOUCH_WATCH_ARGV0, device!!, lastSeq.toString(), "5000"),
+                        6_000L
+                    )
+                    val reply = if (r.ok) parseWatchReply(r.stdout) else null
+                    if (reply != null) {
+                        consecutiveFailures = 0
+                        PhysicalTouchState.setGeteventAlive(true)
+                        if (!firstRawLogged) {
+                            firstRawLogged = true
+                            try {
+                                com.assistant.diagnostic.RuntimeLogger.log(
+                                    "GETEVENT first-raw device=$device mode=evdev-watch line=[${r.stdout.trim()}]",
+                                    "SMART_ASSIST"
+                                )
+                            } catch (_: Throwable) { }
+                        }
+                        applyWatchReply(reply, lastDownCount, lastUpCount)
+                        lastSeq = reply.seq
+                        lastDownCount = reply.downCount
+                        lastUpCount = reply.upCount
+                        continue
+                    }
+                    if (!running.get() || !ShizukuShellExecutor.isShellServiceBound()) break
+                    if (!evdevFallbackLogged) {
+                        evdevFallbackLogged = true
+                        try {
+                            com.assistant.diagnostic.RuntimeLogger.log(
+                                "GETEVENT evdev-watch unavailable exit=${r.exitCode} err=${r.error ?: r.stderr.trim()}; falling back to getevent subprocess",
+                                "SMART_ASSIST"
+                            )
+                        } catch (_: Throwable) { }
+                    }
+                    useEvdevWatch = false
+                    continue
+                }
+
+                // Fallback path when in-process evdev watch is unavailable:
+                // shorter timeout (1 s) and burst (-c 32) so lifts are not
+                // stalled for 5 s, and stdout is parsed on BOTH exit 0 and
+                // timeout exit 124 (previously exit 124 discarded stdout).
                 val r = ShizukuShellExecutor.runCommand(
-                    arrayOf("timeout", "5", "getevent", "-lt", "-c", "200", device!!), 6_000L
+                    arrayOf("timeout", "1", "getevent", "-lt", "-c", "32", device!!), 2_000L
                 )
-                if (!r.ok) {
-                    // timeout(124) on idle expiry is EXPECTED, not failure:
-                    // `timeout` exits 124 when it kills getevent. Anything
-                    // else is a real failure.
-                    if (r.exitCode == 124) { consecutiveFailures = 0; continue }
+                val timedOutIdle = !r.ok && r.exitCode == 124
+                if (!r.ok && !timedOutIdle) {
                     consecutiveFailures++
                     if (consecutiveFailures >= 3) {
                         try { com.assistant.diagnostic.RuntimeLogger.log("GETEVENT poll failed x3 exit=${r.exitCode} err=${r.error}; physical touch UNKNOWN", "SMART_ASSIST") } catch (_: Throwable) {}
@@ -257,6 +344,7 @@ object PhysicalTouchGeteventPoller {
                 }
                 consecutiveFailures = 0
                 PhysicalTouchState.setGeteventAlive(true)
+                if (r.stdout.isBlank()) continue
                 // First-raw-line log (once per run): the next on-device log
                 // then shows the exact getevent line format on this phone,
                 // settling device-vs-format without guessing. Only the

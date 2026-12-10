@@ -1,7 +1,5 @@
 package com.assistant
 
-import java.util.concurrent.atomic.AtomicLong
-
 /**
  * G1 — the ONE "finger is down" signal. Tri-state on purpose: a boolean
  * cannot distinguish "no finger" from "we have no idea", and that
@@ -10,8 +8,8 @@ import java.util.concurrent.atomic.AtomicLong
  * Sources, in authority order (first healthy source that speaks wins for
  * its direction; no source may invent the opposite direction):
  *  1. getevent (PhysicalTouchGeteventPoller) — AUTHORITATIVE, UP-capable:
- *     BTN_TOUCH DOWN/UP from the touchscreen device. UP trusted only
- *     while the poller thread is alive (geteventAlive).
+ *     BTN_TOUCH / MT evdev DOWN/UP from the touchscreen device. UP trusted
+ *     only while the poller thread is alive (geteventAlive).
  *  2. Accessibility (SmartAssistAccessibilityEngine) — UP-capable but
  *     STARVED on this device (touchEventAgeMs=-1, fx0x): a START/END pair
  *     is believed when it arrives (paired only — an END with no preceding
@@ -26,6 +24,17 @@ import java.util.concurrent.atomic.AtomicLong
  * decays to UNKNOWN, never to UP (a lost UP event must not become a
  * false "finger up"). 10 s is longer than any real hold that matters
  * here and shorter than a stuck-forever leak; device-unproven.
+ *
+ * Explicit transition state (touch-gate permanent fix): state() and
+ * lastLiftMs() previously inferred DOWN vs UP from strict wall-clock
+ * inequalities (lastDownMs > lastUpMs vs lastUpMs > lastDownMs). When a
+ * batch replay or fast tap delivered DOWN and UP inside the same wall-clock
+ * millisecond, lastDownMs == lastUpMs fell through both branches to
+ * Touch.UNKNOWN and lastLiftMs() returned 0L — destroying Leg 3
+ * ("post-lift") authorization in PerSourceTouchPolicy. Tracking the latest
+ * event explicitly under this object's monitor eliminates same-millisecond
+ * ties and cross-field torn reads while preserving all pairing and
+ * staleness invariants.
  */
 object PhysicalTouchState {
 
@@ -37,23 +46,35 @@ object PhysicalTouchState {
     @Volatile private var lastUpMs: Long = 0L
     @Volatile private var lastDownSource: String = "none"
     @Volatile private var lastUpSource: String = "none"
-    @Volatile private var lastA11yStartMs: Long = 0L
+    @Volatile private var a11yDownActive: Boolean = false
+    @Volatile private var lastEvent: Touch = Touch.UNKNOWN
     @Volatile private var geteventAlive: Boolean = false
 
     /** getevent poller only. */
+    @Synchronized
     fun onGeteventDown(now: Long = System.currentTimeMillis()) {
-        lastDownMs = now; lastDownSource = "getevent"; geteventAlive = true
+        lastDownMs = now
+        lastDownSource = "getevent"
+        geteventAlive = true
+        lastEvent = Touch.DOWN
     }
 
     /** getevent poller only. Paired only: an UP with no preceding DOWN
      * (e.g. poller started mid-touch) is ignored — it must not open a
      * post-lift authorisation window for a lift that never happened. */
+    @Synchronized
     fun onGeteventUp(now: Long = System.currentTimeMillis()) {
         geteventAlive = true
-        if (lastDownMs > lastUpMs) { lastUpMs = now; lastUpSource = "getevent" }
+        if (lastEvent == Touch.DOWN) {
+            lastUpMs = now
+            lastUpSource = "getevent"
+            a11yDownActive = false
+            lastEvent = Touch.UP
+        }
     }
 
     /** getevent poller heartbeat: false when the poller thread died / stopped. */
+    @Synchronized
     fun setGeteventAlive(alive: Boolean) { geteventAlive = alive }
 
     fun isGeteventAlive(): Boolean = geteventAlive
@@ -66,45 +87,65 @@ object PhysicalTouchState {
      * that may still be down (our own gesture's END is already filtered
      * upstream by the discriminator guard).
      */
+    @Synchronized
     fun onAccessibilityTouch(down: Boolean, now: Long = System.currentTimeMillis()) {
         if (down) {
-            lastDownMs = now; lastDownSource = "a11y"; lastA11yStartMs = now
-        } else if (lastA11yStartMs > lastUpMs) {
-            lastUpMs = now; lastUpSource = "a11y"
+            lastDownMs = now
+            lastDownSource = "a11y"
+            a11yDownActive = true
+            lastEvent = Touch.DOWN
+        } else if (a11yDownActive) {
+            a11yDownActive = false
+            lastUpMs = now
+            lastUpSource = "a11y"
+            lastEvent = Touch.UP
         }
     }
 
     /** Overlay outside-touch fallback — DOWN ONLY, never asserts UP. */
+    @Synchronized
     fun onOutsideTouchDown(now: Long = System.currentTimeMillis()) {
-        lastDownMs = now; lastDownSource = "overlay-outside"
+        lastDownMs = now
+        lastDownSource = "overlay-outside"
+        lastEvent = Touch.DOWN
     }
 
+    @Synchronized
     fun state(now: Long = System.currentTimeMillis()): Touch {
-        if (lastDownMs > lastUpMs) {
-            return if (now - lastDownMs in 0..STALE_DOWN_MS) Touch.DOWN else Touch.UNKNOWN
+        return when (lastEvent) {
+            Touch.DOWN -> if (now - lastDownMs in 0..STALE_DOWN_MS) Touch.DOWN else Touch.UNKNOWN
+            Touch.UP -> {
+                // UP is believed only from a source that can report UP and is
+                // currently healthy. getevent: poller alive. a11y: the UP came
+                // from a paired START->END, which by construction means the
+                // stream delivered both halves. Anything else: UNKNOWN.
+                if ((lastUpSource == "getevent" && geteventAlive) || lastUpSource == "a11y") Touch.UP
+                else Touch.UNKNOWN
+            }
+            Touch.UNKNOWN -> Touch.UNKNOWN
         }
-        if (lastUpMs > lastDownMs) {
-            // UP is believed only from a source that can report UP and is
-            // currently healthy. getevent: poller alive. a11y: the UP came
-            // from a paired START->END, which by construction means the
-            // stream delivered both halves. Anything else: UNKNOWN.
-            return if (lastUpSource == "getevent" && geteventAlive) Touch.UP
-            else if (lastUpSource == "a11y") Touch.UP
-            else Touch.UNKNOWN
-        }
-        return Touch.UNKNOWN
     }
 
     fun isDown(now: Long = System.currentTimeMillis()): Boolean = state(now) == Touch.DOWN
 
-    /** ms of the most recent lift (UP), or 0 when none ever seen. G2 hold-off reads this. */
-    fun lastLiftMs(): Long = if (lastUpMs > lastDownMs) lastUpMs else 0L
+    /** ms of the most recent lift (UP), or 0 when none ever seen or source unhealthy. G2 hold-off and G3 post-lift read this. */
+    @Synchronized
+    fun lastLiftMs(): Long =
+        if (lastEvent == Touch.UP && ((lastUpSource == "getevent" && geteventAlive) || lastUpSource == "a11y")) lastUpMs
+        else 0L
 
+    @Synchronized
     fun snapshot(now: Long = System.currentTimeMillis()): String =
         "physical=${state(now)} downSrc=$lastDownSource upSrc=$lastUpSource geteventAlive=$geteventAlive"
 
+    @Synchronized
     fun reset() {
-        lastDownMs = 0L; lastUpMs = 0L; lastDownSource = "none"; lastUpSource = "none"
-        lastA11yStartMs = 0L; geteventAlive = false
+        lastDownMs = 0L
+        lastUpMs = 0L
+        lastDownSource = "none"
+        lastUpSource = "none"
+        a11yDownActive = false
+        lastEvent = Touch.UNKNOWN
+        geteventAlive = false
     }
 }
