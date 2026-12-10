@@ -204,8 +204,9 @@ object AdapterRecoveryEngine {
                                 // happened within the logged 67 s: OFFLINE needs
                                 // a 120 s-stale heartbeat, so the first launch
                                 // could only fire ~17:03:10, past log end, and
-                                // the filter telemetry (perf_device.txt, read
-                                // by FilterEngine) stayed frozen meanwhile.
+                                // the filter telemetry (perf_device.txt,
+                                // formerly read by the deleted FilterEngine)
+                                // stayed frozen meanwhile.
                                 // An adapter whose last heartbeat PREDATES this
                                 // engine's start died before this process did —
                                 // it is not a slow heartbeat, it is a known-dead

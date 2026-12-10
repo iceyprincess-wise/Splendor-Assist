@@ -169,13 +169,13 @@ object DashboardInjector {
                         .append(" visible=").append(ballScene.trackedBallVisible)
                         .append(" updatedMs=").append(ballScene.timestamp).append("\n")
                     val diagSnap = com.assistant.RuntimeDiagnosticsRegistry.current()
-                    // F3 (Letter F): first live readers for three
-                    // previously write-only outputs — ForegroundGate
-                    // stats, FilterEngine score.
+                    // F3 (Letter F): first live reader for a
+                    // previously write-only output — ForegroundGate
+                    // stats. (FilterEngine score read deleted with
+                    // the engine, Dec 10.)
                     // Point-in-time reads on the background refresh
                     // thread, like the registries above.
                     append("Foreground gate: ").append(com.assistant.vision.ForegroundGate.stats()).append("\n")
-                    append("Filter: active=").append(com.assistant.diagnostic.FilterEngine.isActive).append(" score=").append(com.assistant.diagnostic.FilterEngine.effectivenessScore).append(" aggression=").append(com.assistant.diagnostic.FilterEngine.aggressionMultiplier).append("x\n")
                     append("Vision config: enabled=").append(diagSnap.visionConfiguration.enabled)
                         .append(" blob=").append(diagSnap.visionConfiguration.blobThreshold)
                         .append(" trackingEnabled=").append(diagSnap.trackingConfiguration.enabled).append("\n")

@@ -377,7 +377,7 @@ object RuntimeLogger {
      * RuntimeLogger.log and were given app/ paths for core files.
      * Note the remaining approximation: com.assistant.diagnostic.*,
      * com.assistant.controlroom.* and com.assistant.survival.* exist in
-     * BOTH modules (e.g. app TruthLogcatEngine vs core FilterEngine), so
+     * BOTH modules (e.g. app TruthLogcatEngine vs core diagnostic classes), so
      * no package-prefix map can place those exactly; diagnostic keeps its
      * core mapping (the majority of its classes are core) and the other
      * two keep the app mapping.
@@ -412,8 +412,8 @@ object RuntimeLogger {
     // no59 ITEM 4 (file-logging load): Splendor_Field_Logs.txt used to
     // grow WITHOUT BOUND — every RuntimeLogger.log() appended forever
     // (88 caller files repo-wide) and nothing ever rotated it.
-    // FilterEngine (1MB) already rotates; the field log is now
-    // capped the same way. TruthLogcatEngine's tailer already handles a
+    // The deleted filter report (1MB) already rotated; the field log is
+    // now capped the same way. TruthLogcatEngine's tailer already handles a
     // shrunk/rotated source file (it resets its pointer to 0), so a
     // rotation mid-session does not freeze Truth_logcat.txt.
     private const val FIELD_LOG_MAX_BYTES = 8L * 1024L * 1024L

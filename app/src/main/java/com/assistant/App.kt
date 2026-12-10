@@ -201,15 +201,16 @@ class App : Application() {
 
             // SPLENDOR_P7_APP_START_BEGIN
             // PHASE-3-CUT-1: FilterEngine.start() removed — display-only.
-            // Verified live: sole reader is DashboardInjector.kt:178
-            // (diagnostic line); score hardcoded 100, telemetryMissing
+            // FILTERENGINE TOTAL REMOVAL (Dec 10): the engine file is
+            // deleted and its sole reader (DashboardInjector.kt:178)
+            // removed with it. Score was hardcoded 100, telemetryMissing
             // pinned true, multiplier pinned 1.0; SpeedCompensation-
             // Contributor reads fixed 1.0f. The filter report.txt
-            // stops being written — expected. FilterEngine.kt kept.
+            // stops being written — expected.
             // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted — the
             // registry initialize call is gone with it.
             // D31-5: start the adapter recovery engine here, in the main
-            // process only - same reason as the FilterEngine block was:
+            // process only - same reason as the deleted FilterEngine block was:
             // App.onCreate runs on every process start, so recovery runs
             // even when no capture frame ever arrives (the BoosterIgnition
             // path is frame-gated). Main-process-only is load-bearing:

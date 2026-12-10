@@ -48,12 +48,11 @@ object SpeedCompensationContributor : GameplayContributor {
             durationHintMs = run {
                 // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted —
                 // the cross-process aggression channel died with it.
-                // FilterEngine runs in the main process, SpeedComp in
-                // :survival, and a direct field read is impossible
-                // (FilterEngine.start refuses non-main processes).
-                // Fixed 1.0f: the gameplay push is inert at 1.0x until a
-                // gameplay-side signal drives it. The registry's own
-                // no-file default was also 1.0f.
+                // FilterEngine deleted Dec 10 — no live aggression
+                // signal exists anywhere. Fixed 1.0f: the gameplay
+                // push is inert at 1.0x until a gameplay-side signal
+                // drives it. The registry's own no-file default was
+                // also 1.0f.
                 val aggro = 1.0f
                 val p = when {
                     // #138: the verdict/tier shortening branches are deleted

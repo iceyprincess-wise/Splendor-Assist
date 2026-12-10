@@ -128,8 +128,8 @@ object GameCoexistenceGovernor {
         // BurstForensicsEngine.record() publishes them into the device
         // snapshot (stutterState) but wires no mitigation to them — only
         // SEIZURE gets a brake (execution brake 2 + fast-brake latch).
-        // Their only other consumers are a log line and the FilterEngine
-        // report string ("UNDER STRAIN"). A repeated burst pattern
+        // Their only other consumers are a log line and the deleted
+        // FilterEngine's report string ("UNDER STRAIN"). A repeated burst pattern
         // (OSCILLATION: 2+ bursts in 10 s) or a single real burst
         // (HICCUP: >=3 frames >4x vsync budget in a 1 s slice) is the
         // earliest sign the device is stuttering; shed non-gameplay work
@@ -151,9 +151,9 @@ object GameCoexistenceGovernor {
         // MODERATE/SEVERE/CRITICAL/EMERGENCY/SHUTDOWN publish
         // THERMAL_THROTTLE_ACTIVE), LagVerdict maps neither LIGHT nor
         // MODERATE directly (severeThermalPeek starts at SEVERE), and the
-        // only other LIGHT readers are the FilterEngine score (-5 per
-        // status, a score input not a mitigation) and report/death-report
-        // lines. MODERATE+ already feeds CHOKING via
+        // only other LIGHT readers were the deleted FilterEngine's score
+        // (-5 per status, a score input not a mitigation) and
+        // report/death-report lines. MODERATE+ already feeds CHOKING via
         // THERMAL_THROTTLE_ACTIVE, which is stronger than a YELLOW shed,
         // so only status 1 needs hands. Same shape as #120/#123/#126:
         // GREEN -> YELLOW only, never lowers a worse pressure, stale

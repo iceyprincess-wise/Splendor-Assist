@@ -50,7 +50,7 @@ object AdapterSignalBus {
         val inputLatencyMs: Long = 0L,
         // 0=NONE 1=LIGHT 2=MODERATE 3=SEVERE 4=CRITICAL 5=EMERGENCY 6=SHUTDOWN, -1=UNKNOWN
         // (PerformanceScheduler publishes -1 when PowerManager is null;
-        // FilterEngine treats thermalStatus < 0 as missing telemetry).
+        // the deleted FilterEngine treated thermalStatus < 0 as missing telemetry).
         val thermalStatus: Int = 0,
         val batteryLevel: Int = -1,
         val batteryCharging: Boolean = false,
@@ -63,14 +63,14 @@ object AdapterSignalBus {
         val crowdingLevel: Float = 0f,
         // Letter A item 39: the filterAggression field is DELETED (was
         // here, default 1.0f, with its getter + publishFilterAggression
-        // below). FilterEngine published it, but the getter had zero
-        // readers anywhere — not even through snapshot() — because the
-        // cross-process consumers (LagVerdictEngine, BurstForensicsEngine,
-        // SpeedCompensationContributor) read the registry file via
-        // PerformanceTelemetryRegistry.currentFilterAggression(), and the
-        // bus is in-process only (see the class KDoc). The registry mirror
-        // (FilterEngine.publishAggressionThrottled) is the live channel
-        // and is untouched.
+        // below). The deleted FilterEngine published it, but the getter
+        // had zero readers anywhere — not even through snapshot() —
+        // because the cross-process consumers (LagVerdictEngine,
+        // BurstForensicsEngine, SpeedCompensationContributor) read the
+        // registry file via PerformanceTelemetryRegistry.currentFilterAggression(),
+        // and the bus is in-process only (see the class KDoc). The
+        // registry mirror went with PerformanceTelemetryRegistry, deleted
+        // earlier in LIGHTWEIGHT-2D (not with this engine).
         // Batch 6b: wall-clock ms of the last publish (0 = never).
         // The liveness signal — see the class KDoc.
         val updatedMs: Long = 0L
@@ -155,9 +155,10 @@ object AdapterSignalBus {
         commit(state.copy(crowdingZone = zone, crowdingLevel = level.coerceIn(0f, 1f)))
     }
 
-    // FILTER ENGINE: Extremist push multiplier — Letter A item 39: the
-    // bus filterAggression getter + publishFilterAggression are DELETED
-    // (were here). The value was write-only on this bus; the live channel
-    // is PerformanceTelemetryRegistry (see the note on the snapshot field
-    // above and FilterEngine.publishAggressionThrottled).
+    // FILTER ENGINE (deleted Dec 10): Extremist push multiplier —
+    // Letter A item 39: the bus filterAggression getter +
+    // publishFilterAggression are DELETED (were here). The value was
+    // write-only on this bus; the live channel was
+    // PerformanceTelemetryRegistry, deleted earlier in LIGHTWEIGHT-2D
+    // (see the note on the snapshot field above).
 }
