@@ -44,7 +44,7 @@ object RuntimeDecisionLoop {
 
     private fun writeAgentBeat() {
         val now = System.currentTimeMillis()
-        if (now - lastAgentBeatMs < 1000L) return
+        if (now - lastAgentBeatMs < 5_000L) return
         lastAgentBeatMs = now
         try {
             if (!agentBeatResolved) {
@@ -248,38 +248,28 @@ object RuntimeDecisionLoop {
         // default; factor 1.0, behaviour unchanged). RuntimePerformanceCoordinator
         // was NOT deleted — it still exists with live callers; only the Mod Menu
         // authority write path was removed in Piece 1.
-        val authorityFactor = 1f
-        // #142 fix 6 (fused RDL loop): this was collect().filter{}.map{}
-        // .filter{} (+ a conditional second .map{}) — four intermediate
-        // lists per frame. One pass now: same predicates in the same
-        // order, same copies (one confidence copy per cooling survivor,
-        // one authority copy per survivor iff authorityFactor < 1f).
-        // requiredControlSlot is pure (controlSlot/actionClass only),
-        // so per-element interleaving cannot change any verdict.
+        val authorityFactor = try {
+            (SmartAssistRepository.configuration().authority / 100f).coerceIn(0.1f, 1f)
+        } catch (_: Throwable) { 1f }
+        val matchReadyForSlots = ControlMappingTrainer.matchActive ||
+            (MatchStateEngine.current().known &&
+                ControlMappingTrainer.uiMode != ControlMappingTrainer.UiMode.SETTINGS)
         val contributions = ArrayList<EngineContribution>()
         idleFgSinceCollect.set(0L)
         for (c in GameplayEngineRegistry.collect(frame)) {
             if (ActionOutcomeVerifier.cooling(c.actionClass)) continue
             val scaled = c.copy(confidence = c.confidence * ActionOutcomeVerifier.confidenceFactor(c.actionClass) * EngineCreditStore.credit(c.engine))
-            if (requiredControlSlot(scaled) == 0 || (ControlMappingTrainer.matchActive && ControlMappingTrainer.isSlotTrained(requiredControlSlot(scaled)))) {
+            val reqSlot = requiredControlSlot(scaled)
+            if (reqSlot == 0 || (matchReadyForSlots && ControlMappingTrainer.isSlotTrained(reqSlot))) {
                 contributions.add(if (authorityFactor >= 1f) scaled else scaled.copy(authority = (scaled.authority * authorityFactor).coerceIn(0f, 1f)))
             } else {
-                // FOLLOW-UP (2026-11-29): the slot pre-filter used to
-                // drop contributions silently — a TACKLE/PRESSURE_CALL
-                // offer on an untrained slot vanished with no reason
-                // recorded (v328: zero dispatched, no rejection
-                // anywhere in the logs; the trap firing count itself
-                // is unlogged, so no count is claimed). Log TACKLE /
-                // PRESSURE_CALL drops only, throttled to one line per
-                // 5 s. The gate itself is unchanged: an untrained slot
-                // must never fire.
                 if (scaled.actionClass == ActionClass.TACKLE || scaled.actionClass == ActionClass.PRESSURE_CALL) {
                     val nowDrop = System.currentTimeMillis()
                     if (nowDrop - lastSlotDropLogMs >= 5_000L) {
                         lastSlotDropLogMs = nowDrop
                         try {
                             com.assistant.diagnostic.RuntimeLogger.log(
-                                "SLOT-DROP action=${scaled.actionClass} slot=${requiredControlSlot(scaled)} engine=${scaled.engine} matchActive=${ControlMappingTrainer.matchActive}",
+                                "SLOT-DROP action=${scaled.actionClass} slot=$reqSlot engine=${scaled.engine} matchActive=${ControlMappingTrainer.matchActive} matchKnown=${MatchStateEngine.current().known}",
                                 "SLOT"
                             )
                         } catch (_: Throwable) { }
@@ -287,49 +277,25 @@ object RuntimeDecisionLoop {
                 }
             }
         }
-        // LIGHTWEIGHT-2A: AdapterSignalBus.netIsHold deleted — the net window
-        // (ActionWindowEngine) no longer publishes HOLD from a probe; the bus
-        // default is UNKNOWN, which reads as "not hold", and the rewired
-        // ActionWindow defaults to GO. Constant false preserves that default.
         val netHold = false
         
         // ConAI Meta-Arbiter decision loop
         val best = ConAIEngine.arbitrate(frame, contributions, netHold)
 
-        // PARKED-LANE WIRING (D11): first live caller of
-        // SmartAssistAccessibilityEngine.triggerInstantExecution (it had
-        // zero call sites, so the sole parked offerer AutoEvade, inside
-        // ActiveGestureController.injectWinningVector, never ran and
-        // ContributionRegistry.pending never filled). Live chain:
-        // OverlayService capture loop -> onFrame(frame) -> here ->
-        // SmartAssistAccessibilityEngine.globalInstance (set in
-        // onServiceConnected, SmartAssistAccessibilityEngine.kt:343) ->
-        // triggerInstantExecution -> injectWinningVector ->
-        // AutoEvadeEngine.monitorAttackingSpace parks (SMART_ASSIST ph7)
-        // -> drainBest() below returns it in this same frame.
-        // Fired only when best == null: a parked entry is fallback-only
-        // (f23 precedence — it never outranks a live best), and the legacy
-        // direct request the trigger also routes must never compete with
-        // one. The threat + rate gates live in maybeTriggerParkedLane.
         if (best == null) maybeTriggerParkedLane(frame)
 
-        // Queue item 7 (F4): drain the parked lane LAZILY — only when the
-        // fallback is actually needed (best == null). drainBest() used to
-        // run on every frame and destroy the parked entry even when ConAI
-        // had a best (chooseRequest ignores a parked entry unless best is
-        // null), so a fallback offered on one frame never survived to a
-        // frame that needed it, and a route rejection left nothing parked
-        // for the next frame. Skipping the drain when best != null costs
-        // nothing: parked is useless on those frames.
         val parked = if (best == null) ContributionRegistry.drainBest() else null
 
+        val chooseNullBefore = chooseNull.get()
         val rawRequest = chooseRequest(best, parked, frame)
         val request = rawRequest?.copy(gestureEnvelope = mintOrRefreshGestureEnvelope(android.os.SystemClock.elapsedRealtime()))
         if (request == null) {
-            idleNoContribution.incrementAndGet()
-
-            lastAction = "idle-no-contribution"
-
+            if (chooseNull.get() == chooseNullBefore) {
+                idleNoContribution.incrementAndGet()
+                lastAction = "idle-no-contribution"
+            } else {
+                lastAction = "idle-choose-null"
+            }
             return false
         }
 
@@ -735,14 +701,21 @@ object RuntimeDecisionLoop {
         // continuity (see BeatenPresserTracker.noteAttempt).
         if (best.actionClass == ActionClass.PRESSURE_CALL) {
             val pressureSlot = requiredControlSlot(best)
-            if (!ControlMappingTrainer.matchActive || !ControlMappingTrainer.isSlotTrained(pressureSlot)) { chooseNull.incrementAndGet(); return null }
+            val matchReadyForSlots = ControlMappingTrainer.matchActive ||
+                (MatchStateEngine.current().known &&
+                    ControlMappingTrainer.uiMode != ControlMappingTrainer.UiMode.SETTINGS)
+            if (!matchReadyForSlots || !ControlMappingTrainer.isSlotTrained(pressureSlot)) { chooseNull.incrementAndGet(); return null }
             val center = ControlMappingTrainer.slotCenter(pressureSlot)
             val flickStartX = center.first * frameWidth()
             val flickStartY = center.second * frameHeight()
             val flickRadius = minOf(frameWidth(), frameHeight()) * 0.08f
+            val pulse = try { RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
+            val forwardLatencyNanos = (pulse?.forwardLeadMs?.coerceIn(0L, 120L) ?: 0L) * 1_000_000L
+            val congestionStretchMs = ((pulse?.holdStretchMs ?: 0f) * 0.10f).toLong().coerceIn(0L, 15L)
             val flickMotion = com.assistant.execution.AimMotion(
                 flickStartX, flickStartY, best.targetX, best.targetY,
-                0f, 0f, frame.predictedAtNanos, flickRadius, frameWidth(), frameHeight()
+                0f, 0f, frame.predictedAtNanos, flickRadius, frameWidth(), frameHeight(),
+                forwardLatencyNanos = forwardLatencyNanos
             )
             return ExecutionRequest(
                 aimMotion = flickMotion,
@@ -756,7 +729,7 @@ object RuntimeDecisionLoop {
                 startY = flickStartY,
                 endX = flickStartX,
                 endY = (flickStartY - flickRadius).coerceIn(0f, frameHeight() - 1f),
-                duration = (ControlMappingTrainer.personalDuration(best.actionClass, best.durationHintMs) * executionBias(best.actionClass)).toLong().coerceIn(15L, 85L)
+                duration = ((ControlMappingTrainer.personalDuration(best.actionClass, best.durationHintMs) * executionBias(best.actionClass)).toLong() + congestionStretchMs).coerceIn(15L, 85L)
             )
         }
 
@@ -766,18 +739,30 @@ object RuntimeDecisionLoop {
         var startX = com.assistant.vision.CameraProfile.captureWidthOrFallback() * ControlMappingTrainer.joystickCenterX()
         var startY = com.assistant.vision.CameraProfile.captureHeightOrFallback() * ControlMappingTrainer.joystickCenterY()
         val controlSlot = requiredControlSlot(best)
-        val mover = frame.entities.firstOrNull { it.id == (if (frame.hasBall) frame.ownerId else frame.defenderId) && it.teammate }
+        val mover = if (frame.hasBall) {
+            frame.entities.firstOrNull { it.id == frame.ownerId && it.teammate }
+                ?: frame.entities.firstOrNull { it.id == frame.cursorId && it.teammate }
+                ?: frame.entities.filter { it.teammate && !it.isGoalkeeper }
+                    .minByOrNull { hypot(it.x - frame.ballX, it.y - frame.ballY) }
+        } else if (best.actionClass == ActionClass.KEEPER) {
+            frame.entities.firstOrNull { it.teammate && it.isGoalkeeper }
+                ?: frame.entities.firstOrNull { it.id == frame.defenderId && it.teammate }
+                ?: frame.entities.firstOrNull { it.id == frame.cursorId && it.teammate }
+        } else {
+            frame.entities.firstOrNull { it.id == frame.defenderId && it.teammate }
+                ?: frame.entities.firstOrNull { it.id == frame.cursorId && it.teammate }
+                ?: frame.entities.filter { it.teammate && !it.isGoalkeeper }
+                    .minByOrNull { hypot(it.x - frame.ballX, it.y - frame.ballY) }
+        }
         val aimOriginX = best.aimOriginX ?: if (controlSlot != 0) frame.ballX else mover?.x
         val aimOriginY = best.aimOriginY ?: if (controlSlot != 0) frame.ballY else mover?.y
-        // Deflection radius for this request. Default is the legacy fixed
-        // factor; the aim-origin branch below overwrites it with the
-        // intent-scaled radius. Hoisted so AimMotion (below) uses the
-        // same radius as the direct endpoint — the compensation path
-        // must not recompute a different deflection.
         var deflectionRadius = minOf(frameWidth(), frameHeight()) * 0.08f
         if (aimOriginX != null && aimOriginY != null) {
             if (controlSlot != 0) {
-                if (!ControlMappingTrainer.matchActive || !ControlMappingTrainer.isSlotTrained(controlSlot)) { chooseNull.incrementAndGet(); return null }
+                val matchReadyForSlots = ControlMappingTrainer.matchActive ||
+                    (MatchStateEngine.current().known &&
+                        ControlMappingTrainer.uiMode != ControlMappingTrainer.UiMode.SETTINGS)
+                if (!matchReadyForSlots || !ControlMappingTrainer.isSlotTrained(controlSlot)) { chooseNull.incrementAndGet(); return null }
                 val center = ControlMappingTrainer.slotCenter(controlSlot)
                 startX = center.first * frameWidth()
                 startY = center.second * frameHeight()
@@ -786,26 +771,12 @@ object RuntimeDecisionLoop {
             val dy = best.targetY - aimOriginY
             val distance = hypot(dx, dy)
             if (!distance.isFinite() || distance <= 0f) { chooseNull.incrementAndGet(); return null }
-            // OUTPUT STAGE — slew then deflect, in this order:
-            // 1. SlewLimiter smooths the winner's direction (unit vector).
-            // 2. AnalogDeflection scales the radius by contributor intent
-            //    (distance), bounded by the measured max drag.
             val dirX = dx / distance
             val dirY = dy / distance
             val (slewX, slewY) = slewLimitDirection(dirX, dirY, frame.hasBall, isUrgentTurn(best.actionClass))
             deflectionRadius = analogDeflectionRadius(distance)
             leadX = (startX + slewX * deflectionRadius).coerceIn(0f, frameWidth() - 1f)
             leadY = (startY + slewY * deflectionRadius).coerceIn(0f, frameHeight() - 1f)
-            // FOLLOW-UP (2026-11-29): drop zero-length joystick drags.
-            // When the intent distance is tiny (defender already on the
-            // ball) the deflection collapses to <2 px and the dispatch
-            // is a centred no-op — 113 of ThreatPriority's 201 DEFEND
-            // dispatches in the v328 match were exactly (115,207) ->
-            // (115,207). 2 px is the smallest displacement that
-            // survives int truncation. Slot-0 only: slot actions
-            // (TACKLE slot 2, PRESSURE_CALL slot 4) are taps/flicks
-            // whose intent distance is legitimately ~0 and must never
-            // be dropped by this guard.
             if (controlSlot == 0 && hypot(leadX - startX, leadY - startY) < 2f) {
                 chooseNull.incrementAndGet(); return null
             }
@@ -818,16 +789,12 @@ object RuntimeDecisionLoop {
         val origin = frame.entities.firstOrNull { it.id == best.aimEntityId } ?: if (controlSlot == 0) mover else null
         val originVx = origin?.velocityXPerSecond ?: frame.ballVelocityXPerSecond
         val originVy = origin?.velocityYPerSecond ?: frame.ballVelocityYPerSecond
-        // LatencyBudgetLead: pass the measured forward latency
-        // (dispatch → on-screen effect) into AimMotion so endpoint()
-        // leads by prediction age PLUS real pipeline delay. The monitor
-        // returns -1 when no effect has been confirmed in the window —
-        // that contributes zero (age term alone, as before). The read is
-        // a single synchronized Long, no allocation.
-        // LIGHTWEIGHT-1: PipelineLatencyMonitor deleted — forwardLatencyMs
-        // is now a per-engine parameter, default 0L (age term alone, as
-        // when the monitor returned -1). No separate latency engine.
-        val forwardLatencyNanos = 0L
+        // Embedded per-engine latency & congestion adaptation (no separate perf service):
+        // forwardLeadMs feeds AimMotion's velocity lead (capped 0..120ms); holdStretchMs
+        // extends duration modestly under server congestion (capped 0..15ms).
+        val pulse = try { RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
+        val forwardLatencyNanos = (pulse?.forwardLeadMs?.coerceIn(0L, 120L) ?: 0L) * 1_000_000L
+        val congestionStretchMs = ((pulse?.holdStretchMs ?: 0f) * 0.10f).toLong().coerceIn(0L, 15L)
         val motion = com.assistant.execution.AimMotion(aimOriginX, aimOriginY, best.targetX, best.targetY,
             (target?.velocityXPerSecond ?: 0f) - originVx, (target?.velocityYPerSecond ?: 0f) - originVy,
             frame.predictedAtNanos, deflectionRadius, frameWidth(), frameHeight(),
@@ -837,76 +804,20 @@ object RuntimeDecisionLoop {
             actionClass = best.actionClass,
             source = ExecutionSource.SMART_ASSIST,
             phase = best.actionClass.ordinal,
-            // Hybrid PassMode (slice C): carry the winning contribution's
-            // mode + target identity onto the request. DIRECT_TO_TARGET
-            // identity now reaches AimMotion (the target entity is looked
-            // up from targetId above, so its velocity is real instead of
-            // null) while the game still owns the final receiver pick.
             passMode = best.mode,
             targetEntityId = targetId,
-            // no59 ITEM 1: carry the winning engine's name through the
-            // terminal. Without this the dispatch log at route() could only
-            // say SMART_ASSIST — the engine name lives on the contribution
-            // (best.engine) and dies here if it is not copied onto the
-            // request.
             engine = best.engine,
-            // SPLENDOR_CONTROL_MAP_V1 - derive the joystick origin from the
-            // trainer's live normalised control map instead of a fixed point.
-            // All request coordinates live in the capture frame's space, so the
-            // normalised centre is scaled by the capture dimensions.
             startX = startX,
             startY = startY,
             endX = leadX.coerceAtLeast(0f),
             endY = leadY.coerceAtLeast(0f),
             duration = run {
-                val base = (ControlMappingTrainer.personalDuration(best.actionClass, best.durationHintMs) * executionBias(best.actionClass)).toLong().coerceIn(15L, 85L)
-                // G-M (batch 4, Q68-31): a barge contribution renders as a
-                // SHORT, HARD swipe — duration clamped to <= 20 ms. The
-                // barge flag + this clamp ARE the terminal support for
-                // the barge channel; the terminal dispatches swipes, and
-                // a barge is a short hard swipe, not an ordinary DEFEND
-                // drag. A non-barge contribution is unchanged.
+                val base = ((ControlMappingTrainer.personalDuration(best.actionClass, best.durationHintMs) * executionBias(best.actionClass)).toLong() + congestionStretchMs).coerceIn(15L, 85L)
                 if (best.barge) base.coerceAtMost(20L) else base
             }
         )
     }
 
-    /*
-     * PARKED-LANE WIRING (D11) — the trigger hook.
-     *
-     * Gates, cheapest first (onFrame runs per assembled frame; the trigger
-     * itself is heavy — full legacy arbitration incl. native agility — and
-     * routes a direct legacy request, so it must stay rare):
-     *  1. Rate: at most one trigger per 250ms while the loop is idle.
-     *  2. Service: globalInstance is null until the accessibility service
-     *     connects (onServiceConnected sets it); skip silently until then.
-     *  3. Threat: the nearest opponent must be closing on the joystick
-     *     inside AutoEvade's threat radius (evadeTriggerPlausible — a
-     *     superset filter; the monitor inside the trigger is the authority).
-     *
-     * Coordinates passed to the trigger mirror the legacy call's meaning:
-     * start = joystick centre (same derivation chooseRequest uses for its
-     * startX/startY), end = ball position (the carrier the vector acts on).
-     *
-     * Known consequences of firing (not hidden):
-     *  - The trigger ALSO routes injectWinningVector's own SMART_ASSIST
-     *    request straight to the bus, and revives AntiCutback's INT offer
-     *    (emergency lane, direct route) — both ride the same call. On a
-     *    trigger frame the bus can therefore receive two submissions (the
-     *    legacy direct one, then the drained parked evade via chooseRequest
-     *    below); both are short joystick drags from the same origin and the
-     *    bus serialises them through the dispatch latch.
-     *  - AutoEvade's 132ms cooldown DOES gate re-parking: the timestamp
-     *    IS set on the park (AutoEvadeEngine stamps lastEvadeTimestamp
-     *    when it parks, No67-D3 — offer() returns false for non-emergency,
-     *    so the park, not a success, is what stamps it). Re-parking while
-     *    a threat persists is throttled by that cooldown plus the
-     *    registry's latest-per-(source, phase) replacement and this
-     *    hook's 250ms floor.
-     *  - The trigger re-checks UiExecutionGate / enabled / foreground
-     *    itself; onFrame's own gates above already passed, so this is
-     *    defence-in-depth, not the live gate.
-     */
     private fun maybeTriggerParkedLane(frame: RuntimeFrame) {
         val now = SystemClock.elapsedRealtime()
         if (now - lastParkedTriggerMs < PARKED_TRIGGER_MIN_INTERVAL_MS) return
@@ -917,13 +828,15 @@ object RuntimeDecisionLoop {
         val joystickY =
             com.assistant.vision.CameraProfile.captureHeightOrFallback() *
                 ControlMappingTrainer.joystickCenterY()
+        // Measure opponent proximity to the BALL/CARRIER in pitch coordinates,
+        // never to the HUD joystick pixel on the bottom-left overlay!
         val nearestOpp = frame.entities.filter { !it.teammate }.minByOrNull { e ->
-            val dx = e.x - joystickX
-            val dy = e.y - joystickY
+            val dx = e.x - frame.ballX
+            val dy = e.y - frame.ballY
             dx * dx + dy * dy
         } ?: return
         if (!evadeTriggerPlausible(
-                joystickX, joystickY,
+                frame.ballX, frame.ballY,
                 nearestOpp.x, nearestOpp.y,
                 frameHeight()
             )
@@ -932,32 +845,6 @@ object RuntimeDecisionLoop {
         service.triggerInstantExecution(joystickX, joystickY, frame.ballX, frame.ballY)
     }
 
-    /*
-     * Threat pre-gate for the parked-lane trigger: a cheap mirror of
-     * AutoEvadeEngine.monitorAttackingSpace's threat test, so the trigger
-     * only fires when the monitor inside it plausibly would park.
-     *
-     * Velocity source matters: the monitor is fed
-     * BallTrajectoryPredictor.current().velocityX/Y (px per FRAME —
-     * MotionTracker.kt: ball.x - previousX, no dt division), NOT
-     * frame.ballVelocityXPerSecond (px per SECOND). Reading the predictor
-     * here keeps the gate on the same velocity the monitor sees; using
-     * the frame velocity would project the opponent ~fps-times too far.
-     *
-     * Projection (queue item 6): the gate projects the same 2 frames as
-     * the monitor — `traj.velocityX * 2f`. At the 20 fps processed rate
-     * that is 100 ms, a superset of the monitor's 66.7 ms wall-time
-     * horizon, so the gate never rejects a threat the monitor would
-     * take. The old 0.0667 scale under-projected 30x: it treated a
-     * px/frame velocity as px/second.
-     *
-     * Superset radius: the monitor scales its 8.5%-of-height radius by
-     * 1.0 + (|v| * 0.0025 capped at 0.4) on per-second magnitudes; the gate uses the 1.4 maximum, so
-     * it never rejects a threat the monitor would take. The constants
-     * 0.085f / 1.4f are duplicated from AutoEvadeEngine (its consts are
-     * private); the monitor stays the authority and this gate is only a
-     * filter — a borderline miss re-evaluates on the next frame.
-     */
     internal fun evadeTriggerPlausible(
         joystickX: Float,
         joystickY: Float,
@@ -978,51 +865,13 @@ object RuntimeDecisionLoop {
         if (contribution.controlSlot != 0) contribution.controlSlot else when (contribution.actionClass) {
             ActionClass.PASS, ActionClass.CROSS -> 3
             ActionClass.SHOT -> 2
-            // TACKLE (2026-11-29): the Tackle button is slot 2 — the
-            // same physical button as Shoot in attack (trainer SlotDef
-            // 2 defend label "Tackle", ButtonMappingEngine
-            // TACKLE_SHOOT). A TACKLE offer therefore starts its swipe
-            // on the Tackle button and is gated on slot 2 trained,
-            // exactly like SHOT. DEFEND stays slot 0 (joystick drag).
             ActionClass.TACKLE -> 2
-            // PRESSURE_CALL (2026-11-29, NEXT-FIX): Call for Pressure
-            // flicks the Pressure button UP — slot 4, the Dash &
-            // Pressure button (trainer SlotDef 4 defend label "Dash &
-            // Pressure"; ButtonMappingEngine DASH defend label "Dash &
-            // Pressure"; Ed's correction 2026-11-29; settled 2026-11-24
-            // Patricia PASS 6/6 + Ed's screenshots). The old slot-1
-            // routing (Match-up) came from the Pressure-Style reading
-            // where Match-up was a slide on the Pressure button — in
-            // Standard defending (Ed's layout) Match-up is its own
-            // jockey button and Pressure lives on the Dash button.
-            // TACKLE stays slot 2, THROUGH stays slot 1, SWITCH slot 3.
             ActionClass.PRESSURE_CALL -> 4
-            // D13: a through pass is pressed on slot 1 (Through). A
-            // THROUGH contribution therefore routes from the Through
-            // button and is gated on slot 1 being trained, like every
-            // other slot-routed action.
             ActionClass.THROUGH -> 1
-            // SWITCH (Phase 5, step 2): the cursor-switch flick is
-            // pressed on slot 3 (Switch/Pass) — the same physical
-            // button as PASS, a new request type, never a repurposed
-            // PASS. Gated on slot 3 trained, like every other
-            // slot-routed action.
             ActionClass.SWITCH -> 3
             else -> 0
         }
 
-    /*
-     * UserIntentVision slot for a routed request's action class, or -1
-     * when the class has no user control (DEFEND/KEEPER/NONE). Mirrors
-     * requiredControlSlot's mapping; MOVE/EVADE are the joystick (0);
-     * SWITCH is slot 3, so a switch request is held while the user
-     * holds the Switch button — the user's own switch press wins.
-     * TACKLE is slot 2 and PRESSURE_CALL slot 4 (Dash & Pressure —
-     * NEXT-FIX 2026-11-29, was slot 1 Match-up on the old
-     * Pressure-Style reading), so a user holding the Tackle/Pressure
-     * button suppresses the assist tap/flick on that button — the
-     * user's own press wins, like SHOT.
-     */
     private fun slotForRequest(actionClass: ActionClass?): Int = when (actionClass) {
         ActionClass.THROUGH -> 1
         ActionClass.PRESSURE_CALL -> 4
@@ -1048,9 +897,6 @@ object RuntimeDecisionLoop {
 
     private fun describe(best: EngineContribution?, parked: ExecutionRequest?): String =
         when {
-            // no59 ITEM 1: a drained parked request now carries its
-            // engine (offer sites set it); show the engine when claimed,
-            // the source when not — never a guessed name.
             parked != null && best == null -> "parked:${parked.engine.ifBlank { parked.source.toString() }}"
             best != null -> "${best.engine}:${best.actionClass}"
             else -> "none"
@@ -1071,7 +917,7 @@ object RuntimeDecisionLoop {
         idleFgOwnUi.set(0L); idleFgForceOff.set(0L); idleFgNotGame.set(0L); idleFgDisabled.set(0L)
         rampFramesRemaining = 0; rampFrameIndex = 0; idleFgSinceCollect.set(0L); lastFgBlockLogMs = 0L
         gateBlocked.set(0L); staleFrame.set(0L); settingsExit.set(0L); routeRejected.set(0L); chooseNull.set(0L)
-        moveHeldNoTouch.set(0L); intentHeld.set(0L)
+        moveHeldNoTouch.set(0L); intentHeld.set(0L); intentDirectionHeld.set(0L)
         lastAction = "none"; lastWeight = 0f; lastUpdatedMs = 0L
     }
 
@@ -1095,6 +941,7 @@ object RuntimeDecisionLoop {
         "chooseNull" to chooseNull.get(),
         "moveHeldNoTouch" to moveHeldNoTouch.get(),
         "intentHeld" to intentHeld.get(),
+        "intentDirectionHeld" to intentDirectionHeld.get(),
         "lastAction" to lastAction,
         "lastWeight" to lastWeight,
         "lastUpdatedMs" to lastUpdatedMs,

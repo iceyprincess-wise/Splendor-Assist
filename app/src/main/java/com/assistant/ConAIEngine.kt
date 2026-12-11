@@ -131,7 +131,8 @@ object ConAIEngine {
                 // exactly like a DEFEND drag, or the new classes could
                 // never dispatch.
                 !(netHold && c.actionClass != ActionClass.MOVE && c.actionClass != ActionClass.DEFEND &&
-                    c.actionClass != ActionClass.TACKLE && c.actionClass != ActionClass.PRESSURE_CALL)
+                    c.actionClass != ActionClass.TACKLE && c.actionClass != ActionClass.PRESSURE_CALL &&
+                    c.actionClass != ActionClass.SWITCH)
         }
         if (validCandidates.isEmpty()) return null
 
@@ -148,15 +149,13 @@ object ConAIEngine {
         }
 
         if (!frame.hasBall) {
-            // TACKLE / PRESSURE_CALL (2026-11-29) are defensive
-            // actions: they belong in defCandidates, or the off-ball
-            // branch would return a DEFEND offer whenever one exists
-            // and a 0.90 tackle tap could never win arbitration — the
-            // new classes would have no consumer. They are not COVER
-            // offers (the cover filter below still requires DEFEND).
+            // TACKLE / PRESSURE_CALL / SWITCH are defensive actions: they belong
+            // in defCandidates, or the off-ball branch returns a DEFEND offer
+            // whenever one exists and SWITCH can never win arbitration.
             val defCandidates = validCandidates.filter {
                 it.actionClass == ActionClass.DEFEND || it.actionClass == ActionClass.KEEPER ||
-                    it.actionClass == ActionClass.TACKLE || it.actionClass == ActionClass.PRESSURE_CALL
+                    it.actionClass == ActionClass.TACKLE || it.actionClass == ActionClass.PRESSURE_CALL ||
+                    it.actionClass == ActionClass.SWITCH
             }
             // DEFECT 8 — cover ladder (off-ball DEFEND arm only). While
             // the line is broken (frame.dragOutHeld) a COVER-mode offer

@@ -11,16 +11,18 @@ enum class OwnGoalSafety {
 
 object OwnGoalAvoidanceEngine {
 
+    @JvmOverloads
     fun evaluate(
         direction: ShotDirection,
-        zone: ThreatZone
+        zone: ThreatZone,
+        isKeeper: Boolean = false
     ): OwnGoalSafety {
 
         return when {
 
             zone == ThreatZone.GOAL_AREA &&
             direction == ShotDirection.CENTER ->
-                OwnGoalSafety.BLOCKED
+                if (isKeeper) OwnGoalSafety.RISKY else OwnGoalSafety.BLOCKED
 
             zone == ThreatZone.GOAL_AREA ->
                 OwnGoalSafety.RISKY

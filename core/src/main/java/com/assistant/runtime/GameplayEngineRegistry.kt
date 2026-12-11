@@ -11,8 +11,8 @@ object GameplayEngineRegistry {
     private val contributors = CopyOnWriteArrayList<GameplayContributor>()
     private val registeredNames = ConcurrentHashMap<String, Boolean>()
     private val lastContribution = ConcurrentHashMap<String, EngineContribution>()
-    private val contributed = ConcurrentHashMap<String, Long>()
-    private val failures = ConcurrentHashMap<String, Long>()
+    private val contributed = ConcurrentHashMap<String, AtomicLong>()
+    private val failures = ConcurrentHashMap<String, AtomicLong>()
     private val collectCycles = AtomicLong(0L)
     // SPLENDOR_F31_TRUST_VISIBILITY: count frames rejected before contributors ever run.
     private val untrustedSkipped = AtomicLong(0L)
@@ -25,11 +25,22 @@ object GameplayEngineRegistry {
 
     fun getRegisteredNames(): Set<String> = registeredNames.keys.toSet()
 
+    /**
+     * Records a live emission from a contributor that routes directly to the
+     * emergency lane (ContributionRegistry.offer) without returning a duplicate
+     * ConAI EngineContribution. Keeps registry health metrics accurate without
+     * double-dispatching.
+     */
+    fun recordDirectContribution(engineName: String) {
+        if (!registeredNames.containsKey(engineName)) return
+        contributed.computeIfAbsent(engineName) { AtomicLong(0L) }.incrementAndGet()
+    }
+
     // GER-D6 (batch 5): lastContribution was write-only — collect() stored
     // the latest accepted contribution per engine and nothing ever read it.
     // Read-only snapshot for the dashboard (DashboardInjector renders it);
     // a copy, so callers can never mutate the registry's live map.
-    fun lastContributionSnapshot(): Map<String, EngineContribution> = lastContribution.toMap()
+    fun lastContributionSnapshot(): Map<String, EngineContribution> = HashMap(lastContribution)
 
     fun register(contributor: GameplayContributor): Boolean {
         synchronized(registrationLock) {
@@ -127,16 +138,11 @@ object GameplayEngineRegistry {
                     contribution.aimOriginY?.isFinite() == false) continue
                 if (sessionEpoch.get() == epochAtStart) {
                     lastContribution[c.engineName] = contribution
-                    contributed.compute(c.engineName) { _, v -> (v ?: 0L) + 1L }
+                    contributed.computeIfAbsent(c.engineName) { AtomicLong(0L) }.incrementAndGet()
                 }
                 results.add(contribution)
             } catch (t: Throwable) {
-                var currentFailures = 1L
-                failures.compute(c.engineName) { _, v ->
-                    val next = (v ?: 0L) + 1L
-                    currentFailures = next
-                    next
-                }
+                val currentFailures = failures.computeIfAbsent(c.engineName) { AtomicLong(0L) }.incrementAndGet()
                 if (currentFailures == 1L || currentFailures % 50L == 0L) {
                     RuntimeLogger.log("ENGINE FAILURE ${c.engineName} x$currentFailures: ${t.message ?: t.javaClass.simpleName}", "RUNTIME")
                 }
@@ -174,15 +180,24 @@ object GameplayEngineRegistry {
     // SPLENDOR_V18_REGISTRY_HEALTH_END
 
     // AGENT PROMOTION (piece 1): per-name diagnostics + repair for
-    // InAppAgentCore.RepairContributor. The snapshots are read-only
-    // copies — callers can never mutate the live maps. reset(name) calls
-    // only that contributor's own reset(); it does NOT clear the
-    // contributed / failures history (the verifier reads before/after
-    // deltas) and does NOT bump the session epoch (no registry-wide
-    // wipe). Returns false when the name is not registered.
-    fun contributedSnapshot(): Map<String, Long> = contributed.toMap()
+    // InAppAgentCore.RepairContributor. The snapshots are isolated copies
+    // (backed by HashMap, never Collections.EmptyMap, so callers never hit
+    // UnsupportedOperationException / ClassCastException and can never mutate
+    // the live registry maps). reset(name) calls only that contributor's own
+    // reset(); it does NOT clear the contributed / failures history (the
+    // verifier reads before/after deltas) and does NOT bump the session epoch
+    // (no registry-wide wipe). Returns false when the name is not registered.
+    fun contributedSnapshot(): Map<String, Long> {
+        val out = HashMap<String, Long>(contributed.size)
+        for ((k, v) in contributed) out[k] = v.get()
+        return out
+    }
 
-    fun failuresSnapshot(): Map<String, Long> = failures.toMap()
+    fun failuresSnapshot(): Map<String, Long> {
+        val out = HashMap<String, Long>(failures.size)
+        for ((k, v) in failures) out[k] = v.get()
+        return out
+    }
 
     fun reset(name: String): Boolean {
         val target = contributors.firstOrNull { it.engineName == name } ?: return false
@@ -203,7 +218,7 @@ object GameplayEngineRegistry {
         // GlobalCrashHandler and SmartAssistControlRoomActivity both read
         // snap["contributed"] and printed null. Total accepted contributions
         // since the last reset.
-        "contributed" to contributed.values.sum(),
+        "contributed" to contributed.values.sumOf { it.get() },
         "names" to contributors.joinToString(",") { it.engineName },
         "generation" to registrationGeneration.get(),
         "collisions" to collisions.get(),

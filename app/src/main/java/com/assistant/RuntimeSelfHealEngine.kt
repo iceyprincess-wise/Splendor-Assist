@@ -314,6 +314,7 @@ object RuntimeSelfHealEngine {
         }
     }
 
+    @Synchronized
     private fun checkCaptureThread() {
         try {
             val f = FrameAssembler.current()
@@ -477,9 +478,12 @@ object RuntimeSelfHealEngine {
 
             val staleMs = now - f.timestampMs
             // CAPTUREAUTHORITY: per-backend staleness — 5 s on
-            // MediaProjection, 15 s on screencap (~1 fps). A hardcoded
-            // 5 s would declare every screencap session dead.
-            if (staleMs < com.assistant.CaptureAuthority.staleThresholdMs()) return  // not stale yet
+            // MediaProjection, 15 s on screencap (~1 fps).
+            val thresholdMs = com.assistant.CaptureAuthority.staleThresholdMs()
+            if (staleMs < thresholdMs) return  // not stale yet
+            // Static screens / DEDUP_SKIP / ForegroundGate stamp SplendorCaptureRecovery
+            // without advancing FrameAssembler.frameId — ImageReader IS alive.
+            if (com.assistant.SplendorCaptureRecovery.lastFrameAgeMs() < thresholdMs) return
 
             // Capture IS stale
 

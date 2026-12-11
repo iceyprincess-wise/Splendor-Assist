@@ -229,15 +229,14 @@ object GestureExecutionAuthority {
     // MATCH_STATE_MAX_AGE_MS now bounds FRAME freshness only.
     private const val MATCH_STATE_MAX_AGE_MS = 10_000L
 
-    private fun isLiveMatchPlay(nowMs: Long): Boolean {
-        // OCR-ONLY GATE (Manual Match switch removed 2026-12-06, Ed):
-        // the engine is pre-warmed before the match; the full engine
-        // is active when OCR detects the match. A live KNOWN state
-        // with a live phase (EARLY/MID/LATE) plus a fresh TRUSTED
-        // frame is live play — no manual bypass exists any more.
-        // FULLTIME is denied on this path (minute >= 90 maps to
-        // FULLTIME, so live stoppage-time play is denied too — known
-        // v1 cost).
+    internal fun isLiveMatchPlay(nowMs: Long): Boolean {
+        // Deny immediately while the user is still sitting on the Game Plan menu
+        // (eliminates false-positive menu swipes while adjusting squad/tactics).
+        val gateState = try { GamePlanGate.currentState() } catch (_: Throwable) { GamePlanGate.GateState.IDLE }
+        if (gateState == GamePlanGate.GateState.ARMED) {
+            logGateDeny("on-game-plan", nowMs)
+            return false
+        }
         val frame = try { FrameAssembler.current() } catch (_: Throwable) { null }
         val state = try { MatchStateEngine.current() } catch (_: Throwable) { return false }
         if (!state.known) return false
@@ -246,8 +245,6 @@ object GestureExecutionAuthority {
         if (frame == null) return false
         if (!frame.trusted) return false
         if (nowMs - frame.timestampMs > MATCH_STATE_MAX_AGE_MS) return false
-        // OCR page-gate (Ed 2026-12-06, FULL gate): the game plan page must
-        // have armed the gate after the last FULLTIME flip.
         val gateDeny = try { GamePlanGate.denyReason(MatchStateEngine.lastFulltimeMs()) }
             catch (_: Throwable) { "not-armed" }
         if (gateDeny != null) {
@@ -259,11 +256,7 @@ object GestureExecutionAuthority {
 
     // G5: hard injection lock. Mod Menu open OR a manual Train session
     // armed. Null OverlayService instance reads "menu closed": the menu
-    // can only exist while the service instance exists. This is the ONE
-    // lock — the Trainer agent's separate "trainer-armed" reject was a
-    // duplicate of this and is NOT added separately. injectionLockLeg()
-    // names the leg for the reject line: the v342 log's 151 locks carry
-    // no leg, so the next session can tell menu from trainer.
+    // can only exist while the service instance exists.
     private fun injectionLockLeg(): String {
         try { if (OverlayService.isModMenuOpen()) return "mod-menu" } catch (_: Throwable) { }
         try { if (ControlMappingTrainer.isManualTrainArmed()) return "trainer-armed" } catch (_: Throwable) { }
@@ -272,16 +265,10 @@ object GestureExecutionAuthority {
 
     private fun isInjectionLocked(): Boolean = injectionLockLeg() != "none"
 
-    // EXEC-0 FIX (piece #159): the G4 gate was a black box — its computed
-    // state was never logged anywhere (MatchStateEngine named 0 times in
-    // the v341 logs). Every TOUCH_TRACE now carries the gate inputs, and
-    // the G4 rejection line carries them too. Fail-safe: any read failure
-    // yields "matchState=unavailable", never a throw on the dispatch path.
-    // OCR page-gate (Ed 2026-12-06): throttled GATE_DENY log + the last
-    // deny reason for the snapshot leg. At most one line per 5 s per
-    // reason; the reason var itself always tracks the latest denial.
     @Volatile private var lastGateDenyLogMs = 0L
     private var lastGateDenyReason: String? = null
+    @Volatile private var lastRejectTraceMs = 0L
+    @Volatile private var lastRejectTraceReason: String? = null
 
     private fun logGateDeny(reason: String, nowMs: Long) {
         val sameReason = reason == lastGateDenyReason
@@ -296,26 +283,25 @@ object GestureExecutionAuthority {
             val s = MatchStateEngine.current()
             val upd = try { MatchStateEngine.lastUpdateMs() } catch (_: Throwable) { 0L }
             val f = try { FrameAssembler.current() } catch (_: Throwable) { null }
+            val gateState = try { GamePlanGate.currentState().name } catch (_: Throwable) { "?" }
             val gateArmed = try { GamePlanGate.armedSince(MatchStateEngine.lastFulltimeMs()) } catch (_: Throwable) { false }
             val gateArmedAt = try { GamePlanGate.armedAtMs() } catch (_: Throwable) { -1L }
             "matchKnown=${s.known} matchPhase=${s.phase} matchMinute=${s.minute} " +
                 "matchScore=${s.scoreFor}-${s.scoreAgainst} matchAgeMs=${if (upd > 0L) nowMs - upd else -1} " +
                 "frameTrusted=${f?.trusted ?: false} frameAgeMs=${if (f != null) nowMs - f.timestampMs else -1} " +
-                "gateArmed=$gateArmed gateArmedAtMs=$gateArmedAt gateDeny=${lastGateDenyReason ?: "none"}"
+                "gateState=$gateState gateArmed=$gateArmed gateArmedAtMs=$gateArmedAt gateDeny=${lastGateDenyReason ?: "none"}"
         } catch (_: Throwable) { "matchState=unavailable" }
     }
 
-    // Logger trace: one TOUCH_TRACE record per gesture, on the existing
-    // RuntimeLogger SMART_ASSIST sink (no new logger). Emitted exactly
-    // once per gesture: a refusal return, the wrapped-callback outcome,
-    // or the terminal all-backends-failed branch. touchOverlap is the
-    // physical finger: PhysicalTouchState at emit time; appGestureActive
-    // is whether OUR dispatch window is live (the ghost-touch
-    // discriminator's own signal). uptimeMs is the call-site clock for
-    // correlating against the input-dispatcher timeline. seq reuses the
-    // requested counter (one per execute() call); actionId is the join key.
     private fun emitTouchTrace(actionId: String, seq: Long, state: String, reason: String, backend: String, evidence: String, sourceName: String) {
         val now = System.currentTimeMillis()
+        // Always log accepts/completions/cancellations immediately; throttle
+        // repeated identical rejections to 1/s so menu/holdoff loops cannot flood logs.
+        if (state == "rejected") {
+            if (reason == lastRejectTraceReason && now - lastRejectTraceMs < 1_000L) return
+            lastRejectTraceReason = reason
+            lastRejectTraceMs = now
+        }
         try {
             RuntimeLogger.log(
                 "TOUCH_TRACE actionId=$actionId seq=$seq state=$state reason=$reason " +
@@ -336,10 +322,6 @@ object GestureExecutionAuthority {
         callback: AccessibilityService.GestureResultCallback? = null,
         handler: Handler? = null,
         origin: String = "unattributed",
-        // Phase 0 #3 (PerSourceTouchPolicy): the dispatch source, for the
-        // per-source touch gate. Null = undeclared (fail-closed: treated as
-        // SMART_ASSIST, which requires touch). SAAE passes request.source;
-        // legacy callers that don't pass it get the fail-closed default.
         source: ExecutionSource? = null,
         actionIdParam: String? = null,
         busAcceptedParam: Boolean = false,
@@ -347,8 +329,6 @@ object GestureExecutionAuthority {
     ): Boolean {
         // F49 hard package deny: FORCE_ON cannot authorize gestures outside the game package.
         if (!com.assistant.VisionTrust.isExecutionPackageAllowed()) {
-            com.assistant.diagnostic.RuntimeLogger.log("GestureExecutionAuthority rejected: package deny gate", "SMART_ASSIST")
-            // F37-D2: was a silent return — deaths invisible in EXEC.
             rejected.incrementAndGet()
             rejectedPackageDeny.incrementAndGet()
             emitTouchTrace(actionId = "none", seq = -1L, state = "rejected", reason = "package-deny", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
@@ -356,32 +336,24 @@ object GestureExecutionAuthority {
         }
         // FINAL EXECUTION GATE: preserve own-UI and central foreground policy checks.
         if (!com.assistant.VisionTrust.isGameForeground()) {
-            com.assistant.diagnostic.RuntimeLogger.log("GestureExecutionAuthority rejected: game not foreground", "SMART_ASSIST")
-            // F37-D2: was a silent return — deaths invisible in EXEC.
             rejected.incrementAndGet()
             rejectedGameNotForeground.incrementAndGet()
             emitTouchTrace(actionId = "none", seq = -1L, state = "rejected", reason = "game-not-foreground", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
             return false
         }
-        // G5: injection lock BEFORE every backend (accessibility, binder,
-        // shell) — a ghost tap while the menu is open or the Trainer is
-        // armed would corrupt training / tap menu controls.
+        // G5: injection lock BEFORE every backend (accessibility, binder, shell).
         if (isInjectionLocked()) {
             rejected.incrementAndGet()
             rejectedInjectionLocked.incrementAndGet()
             lastRejectReason = "injection-locked"
-            RuntimeLogger.log("GestureExecutionAuthority rejected: injection locked (leg=${injectionLockLeg()}; Mod Menu open or Trainer armed)", "SMART_ASSIST")
-            emitTouchTrace(actionId = "none", seq = -1L, state = "rejected", reason = "injection-locked", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
+            emitTouchTrace(actionId = "none", seq = -1L, state = "rejected", reason = "injection-locked:${injectionLockLeg()}", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
             return false
         }
-        // G4: match-state allowlist, deny-by-default. Menus, Settings,
-        // Button Config, loading and pre-HUD kickoff have no fresh
-        // score+minute parse and are denied here.
+        // G4: match-state allowlist, deny-by-default.
         if (!isLiveMatchPlay(System.currentTimeMillis())) {
             rejected.incrementAndGet()
             rejectedMatchState.incrementAndGet()
             lastRejectReason = "match-state"
-            RuntimeLogger.log("GestureExecutionAuthority rejected: not live match play (no fresh known match state) " + matchStateSnapshot(System.currentTimeMillis()), "SMART_ASSIST")
             emitTouchTrace(actionId = "none", seq = -1L, state = "rejected", reason = "match-state", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
             return false
         }

@@ -61,11 +61,32 @@ object MatchStateEngine {
     // score is dash-separated ("4 - 5"); a colon is always a clock.
     // Dash-only scores: the colon fallback is deleted, not deprecated.
     private val SCORE_DASH_REGEX = Regex("(\\d{1,2})\\s*-\\s*(\\d{1,2})")
-    private val MINUTE_REGEX = Regex("(\\d{1,3})\\s*['’]")
+    // eFootball v6.2.0 scoreboard OCR formats:
+    //   "BVB O o FUL 3:29" / "BVB 0 0 FUL" (space-separated, 0 often OCR'd as O/o)
+    //   "BVB 00 FUL 7:48" (two single-digit scores joined between team codes)
+    private val SCORE_EF6_SPACE_REGEX = Regex("\\b[A-Z]{2,4}\\s+([0-9Oo])\\s+([0-9Oo])\\s+[A-Z]{2,4}\\b")
+    private val SCORE_EF6_JOINED_REGEX = Regex("\\b[A-Z]{2,4}\\s+([0-9Oo])([0-9Oo])\\s+[A-Z]{2,4}\\b")
+    // Stoppage-time safe: matches "67'", "45+2'", "90+3'" and captures the base
+    // minute (67/45/90) in group 1 so stoppage time never reads as minute 2 or 3
+    // and halftime 45+2' never advances past 45 before 2nd-half kickoff at 45:00.
+    private val MINUTE_REGEX = Regex("(\\d{1,3})(?:\\s*\\+\\s*(\\d{1,2}))?\\s*['’]")
     // EXEC-0 FIX (piece #159): eFootball's scoreboard clock is MM:SS
     // ("67:23"), never "67'" — the old conjunction could never fire.
     private val CLOCK_REGEX = Regex("(\\d{1,3}):([0-5]\\d)")
     private val FULLTIME_REGEX = Regex("(?i)\\bft\\b|full[- ]?time")
+    // eFootball v6.2.0 live-match on-screen action controls (appear ONLY during live play,
+    // never on menus/Game Plan/Full Time). Requiring >= 2 distinct tokens alongside MM:SS
+    // enables safe post-LMK / mid-match live re-acquisition.
+    private val LIVE_HUD_PATTERNS = arrayOf(
+        Regex("(?i)through\\s*pass"),
+        Regex("(?i)dash\\s*&\\s*pressure"),
+        Regex("(?i)match[- ]?up"),
+        Regex("(?i)\\btackle\\b"),
+        Regex("(?i)\\bclear\\b"),
+        Regex("(?i)\\bswitch\\b"),
+        Regex("(?i)\\bsh[o0][oa]t\\b")
+    )
+    private val MENU_VETO_REGEX = Regex("(?i)to\\s*match|collective\\s*strength|game\\s*plan|match\\s*history|full[- ]?time")
     // LIGHTWEIGHT-2E5 (7): card/foul keywords. Parse-only — the same
     // OCR text observe() already receives; a 1.5 s tick can miss a
     // short banner, and a card/foul is recorded only with a minute.
@@ -85,11 +106,9 @@ object MatchStateEngine {
     // 51-62 for the rest of the match (matchAgeMs grew to 249-311 s).
     // A real full-time screen persists across ticks; a transient
     // misread / menu flash does not. The text trigger now needs TWO
-    // CONSECUTIVE ticks with fulltime text. The minute>=90 branch is
-    // unchanged (genuine end of regulation still flips immediately).
-    // The flip is also logged with the triggering text — observe()
-    // previously logged nothing, which is why the trigger text was
-    // unverifiable from the logs.
+    // CONSECUTIVE ticks with fulltime text.
+    // Stoppage-time fix: minute >= 90 stays LATE until explicit FT/Full Time
+    // streak confirms FULLTIME, so 90+1'..90+6' live play is never locked out.
     @Volatile private var fulltimeStreak = 0
     private const val FULLTIME_TEXT_MIN_STREAK = 2
 
@@ -108,54 +127,80 @@ object MatchStateEngine {
 
     fun lastFulltimeMs(): Long = lastFulltimeMs
 
-    // EXEC FIX (v342: score+clock fired 2x in a 90-min match, all 1312
-    // known-state gate rejects stale >10 s, median 173 s): the score and
-    // the clock almost never share one OCR tick — the HUD clock DOES reach
-    // OCR ("0:12") but without a score beside it, so the old per-tick
-    // conjunction starved the gate. Latch a valid dash-score across ticks
-    // (60 s) so a clock-only tick can move the minute. The latch is
-    // score-only (dash-separated, <=15, never overlapping a clock span —
-    // the same scoreOk discipline); the clock is never latched, so a bare
-    // wall clock can never acquire a match on its own. Initial acquisition
-    // is unchanged: same-tick score+clock, or an apostrophe minute alone.
+    // EXEC FIX (v342): latch a valid score across ticks (60 s) so a
+    // clock-only tick can move the minute.
     @Volatile private var lastScoreFor = 0
     @Volatile private var lastScoreAgainst = 0
     @Volatile private var lastScoreMs = 0L
     private const val SCORE_LATCH_MAX_AGE_MS = 60_000L
-    // Latched-clock minute may only creep: clock ticks arrive ~1.5 s
-    // apart, so a genuine advance is +1. +2 admits one OCR misread.
-    // A wall clock (22:08) can only slip in when the stored minute is
-    // 20-22; it then freezes the minute for <=2 min and never changes
-    // the phase — documented residual, gate stays open either way.
     private const val LATCHED_CLOCK_MAX_JUMP_MIN = 2
 
     fun current(): MatchState = state
 
     fun lastUpdateMs(): Long = lastUpdatedMs
 
-    /** OCR page-gate arm (Ed 2026-12-07, EXEC fix): the game plan page
-     * proves a match is live, but it carries no clock/score, so observe()
-     * can never mark the match known from it — isLiveMatchPlay then dies
-     * at its first check (state.known) before the gate is even consulted
-     * (v363: 802 samples, minute 0, phase UNKNOWN, 418 authority rejects
-     * with gateArmed=true). Arming the gate therefore marks the match
-     * known: minute 0 / EARLY when nothing is known yet, never clobbering
-     * a parsed minute/score. FULLTIME protection stays with the gate:
-     * armedSince(lastFulltimeMs) still denies after a FULLTIME flip, and
-     * observe() still overwrites minute/phase when real clock text
-     * arrives. This also resolves the gate's own close-watch: watchClose
-     * waits for known (HUD followed the page) and otherwise clears the
-     * arm as a backout after 60 s. */
+    /** OCR page-gate arm (Ed 2026-12-07, EXEC fix + Match 2 FULLTIME fix):
+     * transitions UNKNOWN OR stale FULLTIME from Match 1 into a fresh EARLY
+     * 0-0 state when the Game Plan page transitions into a live match. Never
+     * clobbers an already-live EARLY/MID/LATE match (e.g. halftime tactics). */
     fun markKnownFromGamePlan(nowMs: Long) {
-        if (state.known) return
+        if (state.known && state.phase != MatchPhase.FULLTIME) return
         state = MatchState(minute = 0, scoreFor = 0, scoreAgainst = 0, phase = MatchPhase.EARLY, known = true)
         lastUpdatedMs = nowMs
+        lastScoreFor = 0
+        lastScoreAgainst = 0
+        lastScoreMs = 0L
+        fulltimeStreak = 0
+    }
+
+    private fun parseDigitOrO(token: String): Int? = when (token) {
+        "O", "o" -> 0
+        else -> token.toIntOrNull()
+    }
+
+    private data class ParsedScore(val forGoals: Int, val againstGoals: Int, val range: IntRange)
+
+    private fun findScore(text: String, clocks: List<MatchResult>): ParsedScore? {
+        val dash = SCORE_DASH_REGEX.findAll(text).firstOrNull { m -> scoreOk(text, m, clocks) }
+        if (dash != null) {
+            val f = dash.groupValues[1].toIntOrNull()
+            val a = dash.groupValues[2].toIntOrNull()
+            if (f != null && a != null) return ParsedScore(f, a, dash.range)
+        }
+        val efSpace = SCORE_EF6_SPACE_REGEX.findAll(text).firstOrNull { m ->
+            clocks.none { c -> m.range.first <= c.range.last && c.range.first <= m.range.last }
+        }
+        if (efSpace != null) {
+            val f = parseDigitOrO(efSpace.groupValues[1])
+            val a = parseDigitOrO(efSpace.groupValues[2])
+            if (f != null && a != null && f <= 15 && a <= 15) return ParsedScore(f, a, efSpace.range)
+        }
+        val efJoined = SCORE_EF6_JOINED_REGEX.findAll(text).firstOrNull { m ->
+            clocks.none { c -> m.range.first <= c.range.last && c.range.first <= m.range.last }
+        }
+        if (efJoined != null) {
+            val f = parseDigitOrO(efJoined.groupValues[1])
+            val a = parseDigitOrO(efJoined.groupValues[2])
+            if (f != null && a != null && f <= 15 && a <= 15) return ParsedScore(f, a, efJoined.range)
+        }
+        return null
+    }
+
+    private fun liveHudControlCount(text: String): Int {
+        var count = 0
+        for (p in LIVE_HUD_PATTERNS) {
+            if (p.containsMatchIn(text)) count++
+        }
+        return count
+    }
+
+    private fun logWarn(msg: String) {
+        try { android.util.Log.w("MatchState", msg) } catch (_: Throwable) { }
     }
 
     /** Parse already-OCR'd text. Pure regex over the given string; no I/O. */
-    fun observe(text: String): MatchState {
+    fun observe(text: String, nowMs: Long = System.currentTimeMillis()): MatchState {
         if (text.isBlank()) return state
-        val nowMs = System.currentTimeMillis()
         // LIGHTWEIGHT-2E5 (7): card/foul keywords in this tick's text.
         val cardKind = CARD_REGEX.find(text)?.groupValues?.get(1)?.uppercase() ?: ""
         val foulSeen = FOUL_REGEX.containsMatchIn(text)
@@ -164,127 +209,119 @@ object MatchStateEngine {
         val fulltimeConfirmed = fulltimeStreak >= FULLTIME_TEXT_MIN_STREAK
         val minuteMatch = MINUTE_REGEX.find(text)
         val clockMatches = CLOCK_REGEX.findAll(text).toList()
-        // Score: prefer a dash-separated score ("0 - 0"). The general
-        // pattern also matches a clock ("67:23" reads as 67-23), so any
-        // candidate overlapping a clock span is skipped, and the >15
-        // guard still applies. A bare wall clock ("17:19") can therefore
-        // never pose as a score.
-        val scoreMatch = SCORE_DASH_REGEX.findAll(text).firstOrNull { m ->
-            scoreOk(text, m, clockMatches)
-        }
+        val scoreMatch = findScore(text, clockMatches)
+        val menuVeto = MENU_VETO_REGEX.containsMatchIn(text)
+        val hudControls = if (menuVeto) 0 else liveHudControlCount(text)
+
         // Latch a valid score for the clock-only ticks that follow it.
         if (scoreMatch != null) {
-            lastScoreFor = scoreMatch.groupValues[1].toIntOrNull() ?: lastScoreFor
-            lastScoreAgainst = scoreMatch.groupValues[2].toIntOrNull() ?: lastScoreAgainst
+            lastScoreFor = scoreMatch.forGoals
+            lastScoreAgainst = scoreMatch.againstGoals
             lastScoreMs = nowMs
         }
-        // Clock: the scoreboard clock sits next to the score; the
-        // status-bar wall clock sits far from it — pick the clock span
-        // closest to the score span, not the first MM:SS in the text.
+        // Clock: pick the clock span closest to the score span, not the first MM:SS.
         val clockMatch = scoreMatch?.let { s ->
             clockMatches.minByOrNull { c ->
-                // Distance to the score span, doubled so the tie-break
-                // below cannot reorder it; on a tie prefer the clock
-                // AFTER the score — the scoreboard clock follows the score
-                // in OCR text order, the status-bar wall clock precedes it.
                 val d = if (c.range.last < s.range.first) s.range.first - c.range.last
                 else if (s.range.last < c.range.first) c.range.first - s.range.last
                 else 0
                 d * 2 + if (c.range.last < s.range.first) 1 else 0
             }
         } ?: clockMatches.firstOrNull()
-        // Minute: an apostrophe minute ("67'") is self-authenticating and
-        // is accepted alone. A colon clock ("67:23") shares its shape with
-        // the status-bar wall clock, so it counts only with a score in the
-        // same text (second factor).
+
+        // Strong live-HUD evidence: either scoreboard + clock, OR >= 2 live gameplay
+        // HUD button labels (Through Pass / Match-up / Dash & Pressure / Tackle / Clear)
+        // alongside a valid MM:SS clock with no menu/FT veto.
+        val strongLiveHud = !fulltime && !menuVeto && (
+            (scoreMatch != null && clockMatch != null) ||
+            (hudControls >= 2 && clockMatch != null)
+        )
+
         val minute = minuteMatch?.groupValues?.get(1)?.toIntOrNull()
-            ?: if (clockMatch != null && scoreMatch != null) {
+            ?: if (strongLiveHud) {
                 clockMatch.groupValues[1].toIntOrNull()
-            } else if (state.known && clockMatch != null && lastScoreMs > 0L &&
-                nowMs - lastScoreMs <= SCORE_LATCH_MAX_AGE_MS
+            } else if (state.known && state.phase != MatchPhase.FULLTIME && clockMatch != null &&
+                lastScoreMs > 0L && nowMs - lastScoreMs <= SCORE_LATCH_MAX_AGE_MS
             ) {
-                // Latched-score clock tick (see latch comment above):
-                // the minute may only creep forward from the stored one.
                 clockMatch.groupValues[1].toIntOrNull()?.takeIf {
                     it in state.minute..state.minute + LATCHED_CLOCK_MAX_JUMP_MIN
                 }
             } else null
+
         if (minute == null) {
             if (fulltimeConfirmed && state.known) {
                 val wasFulltime = state.phase == MatchPhase.FULLTIME
                 val done = state.copy(phase = MatchPhase.FULLTIME)
                 state = done
-                lastUpdatedMs = System.currentTimeMillis()
+                lastUpdatedMs = nowMs
                 if (!wasFulltime) {
-                    android.util.Log.w("MatchState",
-                        "FULLTIME via text streak=$fulltimeStreak text=${text.take(200)}")
-                    lastFulltimeMs = System.currentTimeMillis()
+                    logWarn("FULLTIME via text streak=$fulltimeStreak text=${text.take(200)}")
+                    lastFulltimeMs = nowMs
                 }
                 return done
             }
-            // LIGHTWEIGHT-2E5 (7): no minute this tick, but a card/foul
-            // was seen and the match is known — record it against the
-            // stored minute; a card without a minute is not recorded.
             if ((cardKind.isNotEmpty() || foulSeen) && state.known) {
                 state = state.copy(
                     lastCardKind = if (cardKind.isNotEmpty()) cardKind else state.lastCardKind,
                     lastCardMinute = if (cardKind.isNotEmpty()) state.minute else state.lastCardMinute,
                     lastFoulMinute = if (foulSeen) state.minute else state.lastFoulMinute
                 )
-                lastUpdatedMs = System.currentTimeMillis()
+                lastUpdatedMs = nowMs
             }
             return state
         }
         if (minute < 0 || minute > 120) return state
-        // No score in this tick: keep the previous scoreline (an
-        // apostrophe minute alone still proves live play) — or the
-        // latched score when it is fresh (a goal seen in a score-only
-        // tick is recorded when the next clock tick moves the minute).
-        val forGoals = scoreMatch?.groupValues?.get(1)?.toIntOrNull()
+
+        val forGoals = scoreMatch?.forGoals
             ?: if (lastScoreMs > 0L && nowMs - lastScoreMs <= SCORE_LATCH_MAX_AGE_MS) lastScoreFor else state.scoreFor
-        val againstGoals = scoreMatch?.groupValues?.get(2)?.toIntOrNull()
+        val againstGoals = scoreMatch?.againstGoals
             ?: if (lastScoreMs > 0L && nowMs - lastScoreMs <= SCORE_LATCH_MAX_AGE_MS) lastScoreAgainst else state.scoreAgainst
         val prev = state
-        // Minute must not run backwards within the same scoreline —
-        // OCR misreads a digit far more often than the clock rewinds.
-        if (prev.known && minute < prev.minute &&
+
+        // New match transition out of stale FULLTIME: if the prior match ended in
+        // FULLTIME and OCR now sees a live scoreboard/HUD at minute < 85 (without FT text),
+        // allow the clock to restart for Match 2 even if the score is 0-0 again.
+        val restartingFromFulltime =
+            prev.phase == MatchPhase.FULLTIME && !fulltimeConfirmed && strongLiveHud && minute < 85
+
+        // Minute must not run backwards within the same live match and scoreline.
+        if (prev.known && !restartingFromFulltime && minute < prev.minute &&
             forGoals == prev.scoreFor && againstGoals == prev.scoreAgainst
         ) return prev
+
         val phase = when {
-            fulltimeConfirmed || minute >= 90 -> MatchPhase.FULLTIME
+            fulltimeConfirmed -> MatchPhase.FULLTIME
             minute >= 61 -> MatchPhase.LATE
             minute >= 31 -> MatchPhase.MID
             else -> MatchPhase.EARLY
         }
         val next = MatchState(
             minute = minute,
-            scoreFor = forGoals,
-            scoreAgainst = againstGoals,
+            scoreFor = if (restartingFromFulltime && scoreMatch == null) 0 else forGoals,
+            scoreAgainst = if (restartingFromFulltime && scoreMatch == null) 0 else againstGoals,
             phase = phase,
             known = true,
-            // LIGHTWEIGHT-2E5 (7): card/foul recorded against this
-            // tick's minute; otherwise the previous values are kept.
-            lastCardKind = if (cardKind.isNotEmpty()) cardKind else prev.lastCardKind,
-            lastCardMinute = if (cardKind.isNotEmpty()) minute else prev.lastCardMinute,
-            lastFoulMinute = if (foulSeen) minute else prev.lastFoulMinute
+            lastCardKind = if (cardKind.isNotEmpty()) cardKind else if (restartingFromFulltime) "" else prev.lastCardKind,
+            lastCardMinute = if (cardKind.isNotEmpty()) minute else if (restartingFromFulltime) 0 else prev.lastCardMinute,
+            lastFoulMinute = if (foulSeen) minute else if (restartingFromFulltime) 0 else prev.lastFoulMinute
         )
-        if (next.phase == MatchPhase.FULLTIME && prev.phase != MatchPhase.FULLTIME && minute < 90) {
-            android.util.Log.w("MatchState",
-                "FULLTIME via text streak=$fulltimeStreak minute=$minute text=${text.take(200)}")
-            lastFulltimeMs = System.currentTimeMillis()
+        if (next.phase == MatchPhase.FULLTIME && prev.phase != MatchPhase.FULLTIME) {
+            logWarn("FULLTIME via text streak=$fulltimeStreak minute=$minute text=${text.take(200)}")
+            lastFulltimeMs = nowMs
         }
         state = next
-        lastUpdatedMs = System.currentTimeMillis()
+        lastUpdatedMs = nowMs
+        // Post-LMK / mid-match recovery: strong live-HUD evidence (scoreboard+clock or
+        // >=2 live control buttons+clock) arms GamePlanGate cleanly in CLOSED state if
+        // not already armed since the last FULLTIME.
+        if (strongLiveHud && next.phase != MatchPhase.FULLTIME) {
+            try { GamePlanGate.armFromLiveHud(nowMs) } catch (_: Throwable) { }
+        }
         return next
     }
 
     /** A score candidate is usable when it does not overlap any clock span,
-     * is not a formation fragment, and both goal counts pass the >15 guard.
-     * GRACE STALE-SCORE FIX: "5-2-3" (formation, log line 7423 "Player to
-     * Watch 104 5-2-3") used to latch as score 5-2, and the next clock-only
-     * tick ("3:43") then applied the latched 5-2 at minute 3. A dash-score
-     * immediately followed by "-<digit>" is a formation chain, never a
-     * scoreline, so it is rejected here — before it can reach the latch. */
+     * is not a formation fragment, and both goal counts pass the >15 guard. */
     private fun scoreOk(text: String, m: MatchResult, clocks: List<MatchResult>): Boolean {
         val after = m.range.last + 1
         if (after + 1 < text.length && text[after] == '-' && text[after + 1].isDigit()) return false
@@ -297,12 +334,6 @@ object MatchStateEngine {
         return f <= 15 && a <= 15
     }
 
-    // GRACE STALE-SCORE FIX: reset() previously had ZERO callers in the
-    // whole tree, so a latched score/minute lived in this process singleton
-    // until the next acquisition overwrote it. App.onCreate now calls it
-    // before RuntimeLogger.initialize() writes SESSION START: a new session
-    // starts unknown / 0-0 until OCR proves otherwise. The 60 s in-session
-    // latch itself is unchanged.
     fun reset() {
         state = MatchState()
         lastUpdatedMs = 0L
@@ -310,5 +341,10 @@ object MatchStateEngine {
         lastScoreAgainst = 0
         lastScoreMs = 0L
         fulltimeStreak = 0
+    }
+
+    internal fun resetForTest() {
+        reset()
+        lastFulltimeMs = 0L
     }
 }

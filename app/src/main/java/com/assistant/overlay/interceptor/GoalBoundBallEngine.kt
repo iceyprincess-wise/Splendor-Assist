@@ -148,8 +148,50 @@ object GoalBoundBallEngine {
         captureWidth: Float,
         captureHeight: Float,
         accelerationX: Float = 0f,
-        accelerationY: Float = 0f
+        accelerationY: Float = 0f,
+        goalTopY: Float = 0f,
+        attackDirection: Int = 0
     ): GoalBoundResult {
+        val isLandscape = captureWidth > captureHeight && captureWidth > 0f && captureHeight > 0f
+        if (isLandscape) {
+            // Landscape eFootball (e.g. 640x288): goals lie on the left/right X ends.
+            val hasGoalBox = goalDetected && goalRightX > goalLeftX
+            val goalOnLeft = when {
+                hasGoalBox -> ((goalLeftX + goalRightX) * 0.5f) < captureWidth * 0.5f
+                attackDirection > 0 -> true
+                attackDirection < 0 -> false
+                else -> currentX < captureWidth * 0.5f
+            }
+            val lineX = when {
+                hasGoalBox -> if (goalOnLeft) goalRightX else goalLeftX
+                goalOnLeft -> 0f
+                else -> captureWidth
+            }
+            val topY = if (hasGoalBox && goalBottomY > goalTopY && goalTopY >= 0f) goalTopY
+                else captureHeight * 0.30f
+            val botY = if (hasGoalBox && goalBottomY > goalTopY && goalBottomY <= captureHeight) goalBottomY
+                else captureHeight * 0.70f
+            if (!predictionValid) return GoalBoundResult(false, lineX, currentY, -1f, "invalid-pred")
+            if (!currentX.isFinite() || !currentY.isFinite() ||
+                !velocityX.isFinite() || !velocityY.isFinite()
+            ) return GoalBoundResult(false, lineX, currentY, -1f, "non-finite")
+            val movingTowardGoal = if (goalOnLeft) velocityX < 0f else velocityX > 0f
+            if (!movingTowardGoal) return GoalBoundResult(false, lineX, currentY, -1f, "not-moving-toward-goal")
+            val timeToLine = (lineX - currentX) / velocityX
+            val crossY = curvedXAt(currentY, velocityY, accelerationY, timeToLine.coerceAtLeast(0f))
+            if (timeToLine < 0f) {
+                return if (crossY in topY..botY) GoalBoundResult(true, lineX, crossY, timeToLine, "")
+                else GoalBoundResult(false, lineX, crossY, timeToLine, "past-line-outside")
+            }
+            if (timeToLine > KEEPER_GOALBOUND_MAX_FRAMES) {
+                return GoalBoundResult(false, lineX, crossY, timeToLine, "beyond-horizon")
+            }
+            if (crossY < topY || crossY > botY) {
+                return GoalBoundResult(false, lineX, crossY, timeToLine, "outside-posts")
+            }
+            return GoalBoundResult(true, lineX, crossY, timeToLine, "")
+        }
+
         val lineY =
             if (goalDetected && goalBottomY > 0f && goalBottomY <= captureHeight) goalBottomY
             else captureHeight
@@ -179,9 +221,8 @@ object GoalBoundBallEngine {
     }
 
     /**
-     * @param velocityY ball velocity toward the goal line. Only the SIGN
-     *   is read (positive = moving down the portrait frame, toward our
-     *   goal), so the unit does not matter — per-frame or per-second.
+     * Portrait: velocityY > 0 toward bottom goal line.
+     * Landscape (captureWidth > captureHeight): velocityX toward our left/right X-end goal.
      */
     fun isGoalBound(
         predictedX: Float,
@@ -193,22 +234,46 @@ object GoalBoundBallEngine {
         goalDetected: Boolean,
         goalLineY: Float,
         captureWidth: Float,
-        captureHeight: Float
+        captureHeight: Float,
+        velocityX: Float = 0f,
+        goalTopY: Float = 0f,
+        attackDirection: Int = 0
     ): Boolean {
         if (!predictionValid) return false
         if (!predictedX.isFinite() || !predictedY.isFinite() ||
-            !velocityY.isFinite()
+            !velocityY.isFinite() || !velocityX.isFinite()
         ) return false
-        // Must be moving toward our goal (down the portrait frame).
-        if (velocityY <= 0f) return false
         if (captureWidth <= 0f || captureHeight <= 0f) return false
+        if (captureWidth > captureHeight && velocityX != 0f) {
+            val hasGoalBox = goalDetected && goalRightX > goalLeftX
+            val goalOnLeft = when {
+                hasGoalBox -> ((goalLeftX + goalRightX) * 0.5f) < captureWidth * 0.5f
+                attackDirection > 0 -> true
+                attackDirection < 0 -> false
+                else -> predictedX < captureWidth * 0.5f
+            }
+            if (goalOnLeft && velocityX >= 0f) return false
+            if (!goalOnLeft && velocityX <= 0f) return false
+            val topY = if (hasGoalBox && goalLineY > goalTopY && goalTopY >= 0f) goalTopY
+                else captureHeight * 0.30f
+            val botY = if (hasGoalBox && goalLineY > goalTopY && goalLineY <= captureHeight) goalLineY
+                else captureHeight * 0.70f
+            if (predictedY < topY || predictedY > botY) return false
+            val lineX = when {
+                hasGoalBox -> if (goalOnLeft) goalRightX else goalLeftX
+                goalOnLeft -> 0f
+                else -> captureWidth
+            }
+            return if (goalOnLeft) predictedX <= lineX else predictedX >= lineX
+        }
+        // Portrait path: moving down the frame toward bottom goal.
+        if (velocityY <= 0f) return false
         val left = if (goalDetected && goalRightX > goalLeftX) goalLeftX
             else captureWidth * GOAL_AREA_LEFT_FRACTION
         val right = if (goalDetected && goalRightX > goalLeftX) goalRightX
             else captureWidth * GOAL_AREA_RIGHT_FRACTION
         if (predictedX < left || predictedX > right) return false
         val lineY = if (goalDetected && goalLineY > 0f) goalLineY else captureHeight
-        // The predicted point reaches (or passes) the goal line.
         return predictedY >= lineY
     }
 }

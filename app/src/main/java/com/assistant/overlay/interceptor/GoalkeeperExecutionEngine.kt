@@ -162,9 +162,17 @@ object GoalkeeperExecutionEngine {
             GoalkeeperAction.REBOUND_SAVE -> {
                 val joyX = com.assistant.ControlMappingTrainer.joystickCenterX()
                 val joyY = com.assistant.ControlMappingTrainer.joystickCenterY()
-                if (joyX > 0f && joyY > 0f) {
-                    vector[0] = width * joyX
-                    vector[1] = height * joyY
+                if (joyX > 0f && joyY > 0f && width > 0f && height > 0f) {
+                    val oldStartX = vector[0]
+                    val oldStartY = vector[1]
+                    val newStartX = (width * joyX).coerceIn(0f, width - 1f)
+                    val newStartY = (height * joyY).coerceIn(0f, height - 1f)
+                    val dx = vector[2] - oldStartX
+                    val dy = vector[3] - oldStartY
+                    vector[0] = newStartX
+                    vector[1] = newStartY
+                    vector[2] = (newStartX + dx).coerceIn(0f, width - 1f)
+                    vector[3] = (newStartY + dy).coerceIn(0f, height - 1f)
                 }
                 vector
             }

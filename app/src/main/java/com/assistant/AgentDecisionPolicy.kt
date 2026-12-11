@@ -200,12 +200,14 @@ object AgentDecisionPolicy {
         val context = "gate=$gateState known=$known armed=$armed"
         val (cause, finding) = when {
             dDecisions > 0L && dRouted == 0L -> {
+                val exitName = exitDelta?.first ?: "no-exit-delta"
                 val exit = exitDelta?.let { "${it.first} +${it.second}" } ?: "no-exit-delta"
-                "rdl-exit:$exit" to "decisions +$dDecisions but routed +0 in this cycle; largest RDL exit delta: $exit. $context"
+                "rdl-exit:$exitName" to "decisions +$dDecisions but routed +0 in this cycle; largest RDL exit delta: $exit. $context"
             }
             dRouted > 0L && dAccepted == 0L -> {
+                val legName = reasonDelta?.first ?: "no-reason-delta"
                 val leg = reasonDelta?.let { "${it.first} +${it.second}" } ?: "no-reason-delta"
-                "gea-leg:$leg" to "routed +$dRouted but accepted +0 in this cycle; largest GEA rejection delta: $leg. $context"
+                "gea-leg:$legName" to "routed +$dRouted but accepted +0 in this cycle; largest GEA rejection delta: $leg. $context"
             }
             else -> return null
         }

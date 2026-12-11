@@ -511,8 +511,11 @@ recordReader("sceneTracker", tSceneTracker)
   recordReader("enginesLanes", tEnginesLanes)
 
   val tEnginesTactical = System.nanoTime()
+  val pulseProfile = try { RuntimePulseEngine.snapshot() } catch (_: Throwable) { EngineLatencyProfile() }
+  val runAnalytics = GameCoexistenceGovernor.shouldRunAnalytics() && !pulseProfile.shedNonGameplay
+  val prevWorld = Phase3WorldStateStore.current()
   val tacticalAnalyticsResult =
-      if (GameCoexistenceGovernor.shouldRunAnalytics()) {
+      if (runAnalytics) {
           TacticalAnalyticsEngine.analyze(
               tacticalMapResult,
               defensiveCompactnessResult,
@@ -524,105 +527,110 @@ recordReader("sceneTracker", tSceneTracker)
               possessionStyleRecognitionResult
           )
       } else {
-          // Letter G: under RED pressure the non-critical analytics pass is
-          // skipped; the default zero-confidence result keeps the downstream
-          // behaviour/tactics chain (and the world-state store) well-formed.
+          // Under RED / CPU / memory pressure skip non-critical analytics pass;
+          // retain previous learning snapshot cleanly so eFootball keeps the cores.
           TacticalAnalyticsResult()
       }
 
   val tacticalBehaviorRecognitionResult =
-      TacticalBehaviorRecognitionEngine.analyze(
-          tacticalAnalyticsResult,
-          formation,
-          teamShape
-      )
+      if (runAnalytics) {
+          TacticalBehaviorRecognitionEngine.analyze(
+              tacticalAnalyticsResult,
+              formation,
+              teamShape
+          )
+      } else TacticalBehaviorRecognitionResult()
 
-      val previousTemporalMemory =
-          Phase3WorldStateStore.current().temporalMemoryState
+      val previousTemporalMemory = prevWorld.temporalMemoryState
 
       val temporalMemoryState =
-          TemporalMemoryEngine.update(
-              previousTemporalMemory,
-              tacticalBehaviorRecognitionResult.confidence
-          )
+          if (runAnalytics) {
+              TemporalMemoryEngine.update(
+                  previousTemporalMemory,
+                  tacticalBehaviorRecognitionResult.confidence
+              )
+          } else previousTemporalMemory
 
   val tacticalIntelligenceResult =
-      TacticalIntelligenceEngine.analyze(
-          tacticalAnalyticsResult,
-          tacticalBehaviorRecognitionResult,
-          state,
-          temporalMemoryState,
-          tacticalMapResult
-      )
+      if (runAnalytics) {
+          TacticalIntelligenceEngine.analyze(
+              tacticalAnalyticsResult,
+              tacticalBehaviorRecognitionResult,
+              state,
+              temporalMemoryState,
+              tacticalMapResult
+          )
+      } else prevWorld.tacticalIntelligenceResult
 
       val opponentBehaviourLearningResult =
-          OpponentBehaviourLearningEngine.analyze(
-              tacticalIntelligenceResult,
-              state,
-              temporalMemoryState
-          )
+          if (runAnalytics) {
+              OpponentBehaviourLearningEngine.analyze(
+                  tacticalIntelligenceResult,
+                  state,
+                  temporalMemoryState
+              )
+          } else prevWorld.opponentBehaviourLearningResult
 
       val playerTendencyLearningResult =
-          PlayerTendencyLearningEngine.analyze(
-              tacticalIntelligenceResult,
-              state,
-              temporalMemoryState
-          )
+          if (runAnalytics) {
+              PlayerTendencyLearningEngine.analyze(
+                  tacticalIntelligenceResult,
+                  state,
+                  temporalMemoryState
+              )
+          } else prevWorld.playerTendencyLearningResult
 
       val preferredPassingLaneLearningResult =
-          PreferredPassingLaneLearningEngine.analyze(
-              passingGraph,
-              tacticalIntelligenceResult,
-              temporalMemoryState
-          )
+          if (runAnalytics) {
+              PreferredPassingLaneLearningEngine.analyze(
+                  passingGraph,
+                  tacticalIntelligenceResult,
+                  temporalMemoryState
+              )
+          } else prevWorld.preferredPassingLaneLearningResult
 
       val shootingHabitLearningResult =
-          ShootingHabitLearningEngine.analyze(
-              shootingLaneAnalysis,
-              tacticalIntelligenceResult,
-              temporalMemoryState
-          )
+          if (runAnalytics) {
+              ShootingHabitLearningEngine.analyze(
+                  shootingLaneAnalysis,
+                  tacticalIntelligenceResult,
+                  temporalMemoryState
+              )
+          } else prevWorld.shootingHabitLearningResult
 
       val formationAdaptationResult =
-          FormationAdaptationEngine.analyze(
-              tacticalIntelligenceResult,
-              opponentBehaviourLearningResult,
-              playerTendencyLearningResult,
-              temporalMemoryState
-          )
+          if (runAnalytics) {
+              FormationAdaptationEngine.analyze(
+                  tacticalIntelligenceResult,
+                  opponentBehaviourLearningResult,
+                  playerTendencyLearningResult,
+                  temporalMemoryState
+              )
+          } else prevWorld.formationAdaptationResult
 
       val runtimeConfidenceCalibrationResult =
-          RuntimeConfidenceCalibrationEngine.analyze(
-              tacticalIntelligenceResult,
-              formationAdaptationResult,
-              preferredPassingLaneLearningResult,
-              shootingHabitLearningResult,
-              temporalMemoryState
-          )
+          if (runAnalytics) {
+              RuntimeConfidenceCalibrationEngine.analyze(
+                  tacticalIntelligenceResult,
+                  formationAdaptationResult,
+                  preferredPassingLaneLearningResult,
+                  shootingHabitLearningResult,
+                  temporalMemoryState
+              )
+          } else prevWorld.runtimeConfidenceCalibrationResult
 
+      // Embedded per-engine congestion feed (no separate performance engine):
+      // prefer explicit networkRttMs when measured, else live RuntimePulseEngine
+      // observed effect-delay excess (holdStretchMs).
+      val effectiveCongestionMs = if (networkRttMs > 0f) networkRttMs else pulseProfile.holdStretchMs
       val onlineParameterAdaptationResult =
           OnlineParameterAdaptationEngine.analyze(
               runtimeConfidenceCalibrationResult,
               state,
               temporalMemoryState,
-              // Queue item 8 (Gap 2): feed NetProbeEngine's MEASURED RTT
-              // (EMA of TCP-connect medians, 2-5 s cadence) instead of the
-              // 15.0f default the engine used every frame until now.
-              // effectivePingMs() keeps the default only while rtt is 0f
-              // (never measured yet / just wiped on link change).
-              // Mode-blind on purpose (Ed's decision 1): no mode input.
-              networkPingMs = OnlineParameterAdaptationEngine.effectivePingMs(networkRttMs)
+              networkPingMs = OnlineParameterAdaptationEngine.effectivePingMs(effectiveCongestionMs)
           )
 
-      // Offside line (DecoyRun TRACE §1): VisionCore used to call analyze()
-      // with NO lastDefenderX, so the stored result used the fixed 1200f
-      // default and could not discriminate lanes. Pass the REAL measured
-      // line — the deepest outfield opponent along the attack axis — so the
-      // stored result discriminates for every consumer. analyze() assumes
-      // attack +x, so a -x attack mirrors the lane geometry into a +x frame
-      // (same transform as DecoyRunEngine.analyzeWithRealLine) and maps the
-      // verdicts back onto the original lanes by receiver id. No opponents
-      // or no confident attack direction → the default call (unchanged).
 val offsideRiskEstimationResult = run {
     val attackSign = AttackAxisModel.directionIfConfident().toFloat()
     val opponents = scene.trackedPlayers.filter { p ->
@@ -641,8 +649,16 @@ val offsideRiskEstimationResult = run {
         val w = frame.width.toFloat()
         val mirrored = passingGraph.lanes.map { lane ->
             PassingLane(
-                passer = lane.passer.copy(x = w - lane.passer.x, velocityX = -lane.passer.velocityX),
-                receiver = lane.receiver.copy(x = w - lane.receiver.x, velocityX = -lane.receiver.velocityX),
+                passer = lane.passer.copy(
+                    x = w - lane.passer.x,
+                    velocityX = -lane.passer.velocityX,
+                    velocityXPerSecond = -lane.passer.velocityXPerSecond
+                ),
+                receiver = lane.receiver.copy(
+                    x = w - lane.receiver.x,
+                    velocityX = -lane.receiver.velocityX,
+                    velocityXPerSecond = -lane.receiver.velocityXPerSecond
+                ),
                 distance = lane.distance,
                 pressure = lane.pressure,
                 blocked = lane.blocked,

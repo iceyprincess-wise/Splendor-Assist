@@ -98,13 +98,12 @@ object AttackingVectorContributor:GameplayContributor{
   override val capabilities=setOf(EngineCapability.ATTACK)
   private const val MAX_SHOT_RANGE=900f
   private const val MIN_AUTHORITY=0.50f
+  override fun fastGate(frame:RuntimeFrame):Boolean=frame.trusted&&frame.hasBall&&frame.goalDetected
   override fun contribute(frame:RuntimeFrame):EngineContribution?{
     if(!frame.trusted||!frame.hasBall)return null
     val goalDetected=frame.goalDetected&&frame.goalConfidence>0.25f&&frame.goalRightX>frame.goalLeftX
-    // BLIND-SHOT GATE: no detected goal, no shot. The synthetic-goal
-    // fallback (invent a goal at the screen edge) is removed — a SHOT
-    // fires only at a real detected goal.
     if(!goalDetected)return null
+    if(frame.attackDirection!=0&&(frame.goalCenterX-frame.ballX)*frame.attackDirection<=0f)return null
     val gkX:Float;val gkY:Float;val lpX:Float;val lpY:Float;val rpX:Float;val rpY:Float
     val keeper=ShotTargetMath.keeperPosition(frame.goalkeeperVisible,frame.goalkeeperX,frame.goalkeeperY,frame.goalCenterX,frame.goalCenterY);gkX=keeper.x;gkY=keeper.y;lpX=frame.goalLeftX;lpY=frame.goalTopY;rpX=frame.goalRightX;rpY=frame.goalBottomY
     val dist=hypot((frame.ballX-gkX).toDouble(),(frame.ballY-gkY).toDouble()).toFloat()

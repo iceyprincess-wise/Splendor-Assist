@@ -57,56 +57,34 @@ object RuntimeLogger {
     @Volatile
     private var lastWatchdogDropSurfaceMs = 0L
 
-    @Synchronized
-    private fun monitorProbe() {
-        // No-op: acquiring the monitor is the test.
-    }
-
     private fun startMonitorWatchdog() {
         if (monitorWatchdogStarted) return
         monitorWatchdogStarted = true
+        // Lightweight single-thread health check (60s cadence, zero per-5s thread creation).
         Thread({
             while (true) {
                 try {
-                    Thread.sleep(5000L)
+                    Thread.sleep(60_000L)
                 } catch (_: Throwable) {
                     return@Thread
                 }
-                val probe = Thread(
-                    { try { monitorProbe() } catch (_: Throwable) {} },
-                    "RuntimeLogger-MonitorProbe"
-                )
-                probe.isDaemon = true
-                probe.start()
-                try {
-                    probe.join(2000L)
-                } catch (_: Throwable) {
-                }
-                if (probe.isAlive) {
-                    // A stuck probe stays parked on the monitor until it
-                    // frees; at most one probe per 5 s cycle is created.
-                    try {
-                        android.util.Log.w(
-                            "RuntimeLogger",
-                            "MONITOR STUCK: global log monitor held > 2000ms; droppedWrites=${droppedWriteCount()}"
-                        )
-                    } catch (_: Throwable) {
-                    }
-                } else {
+                val dropped = droppedWriteCount()
+                if (dropped > 0L) {
                     val now = System.currentTimeMillis()
                     if (now - lastWatchdogDropSurfaceMs >= 60_000L) {
                         lastWatchdogDropSurfaceMs = now
                         try {
-                            android.util.Log.i(
-                                "RuntimeLogger",
-                                "monitor ok; droppedWrites=${droppedWriteCount()}"
-                            )
+                            android.util.Log.i("RuntimeLogger", "monitor ok; droppedWrites=$dropped")
                         } catch (_: Throwable) {
                         }
                     }
                 }
             }
-        }, "RuntimeLogger-MonitorWatchdog").apply { isDaemon = true }.start()
+        }, "RuntimeLogger-MonitorWatchdog").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+            start()
+        }
     }
 
     // LOGGING-STOP F3: logcat-only initialize entry/exit trace. Uses
@@ -443,6 +421,9 @@ object RuntimeLogger {
         return LogFormat.shortLocation(className, file, frame.lineNumber, CORE_PACKAGES)
     }
 
+    @Volatile private var writesSinceRotateCheck = 0
+    private const val ROTATE_CHECK_STRIDE = 256
+
     @Synchronized
     fun log(
         message: String,
@@ -453,64 +434,31 @@ object RuntimeLogger {
         date.time = System.currentTimeMillis()
         val timestamp = dateFormat.get()!!.format(date)
 
-        // no59 ITEM 2: grouped short-location format. The header
-        // "<timestamp>: <location>:" is printed only when the location
-        // changed since the last main-log line; a repeat prints just
-        // "[$tag] $message". The field log is the one authentic
-        // app-truth source
-        // and execution_chain.log already carries every BUS_DISPATCH.
-        val logEntry = mainGrouper.format(timestamp, callerLocation(), "[$tag] $message\n")
+        // Avoid per-log Throwable().stackTrace unwinding (~111k unwinds per session)
+        // under the global log monitor; group by tag location instead.
+        val logEntry = mainGrouper.format(timestamp, "tag/$tag", "[$tag] $message\n")
 
-        // P2: urgent lines flush to disk immediately, never batched.
+        // P2: urgent lines flush to disk immediately; routine lines batch under LogBatcher.
         writeToAll(logEntry, isUrgentLog(tag, message))
     }
-
-    // SPLENDOR_P12_A6_SYNC (revised): the chain log is the death-window
-    // record; the async queue (256 deep, daemon thread, no flush) drops
-    // its tail on a kill. Chain lines still write synchronously on the
-    // calling thread — but under this narrow chain lock, NEVER under the
-    // global @Synchronized monitor: a stalled disk write used to hold the
-    // monitor and silence every logging thread at once (total log
-    // silence, no crash). A stall now blocks only other execution()
-    // callers; log()/telemetry()/heartbeat() keep flowing.
-    // The single FileOutputStream write stays O_APPEND-atomic (FIX #4),
-    // so concurrent chain writes cannot interleave bytes, and each line
-    // is timestamped, so a reordering between two racing chain writes
-    // stays readable.
-    private val executionLock = Any()
 
     fun execution(
         stage:String,
         details:String
     ){
-        // execution() lines go to execution_chain.log — the chain record,
-        // which already carries every BUS_DISPATCH actionId.
-        // no59 ITEM 2: grouped short-location format (own Grouper: the
-        // chain log is its own stream — see the Grouper comment above).
-        synchronized(executionLock) {
-            // GRACE CHAIN-TIMESTAMP FIX (log 2026-12-01): the Grouper prints
-            // its "<timestamp>: <location>:" header only when the location
-            // changes, so all 1,444 BUS rows from one caller carried a
-            // single header timestamp (00:34:34.808) and no per-row time —
-            // the comment above claiming "each line is timestamped" was
-            // false. Every chain row now carries its own wall timestamp
-            // (same clock as Field/engine.log, yyyy-MM-dd HH:mm:ss.SSS)
-            // prepended to the row; all other row fields are byte-identical.
-            // The Grouper header is kept (first row of a location run still
-            // gets it), so the file header survives.
-            val ts = now()
-            appendSync(executionChainLog, "$ts: [$stage] $details\n")
-        }
+        // Asynchronous batched write onto RuntimeLogIO so SmartAssistBus never stalls
+        // on synchronous FUSE FileOutputStream open/write/close during live matches.
+        val ts = now()
+        append(executionChainLog, "$ts: [$stage] $details\n", urgent = false)
     }
 
     @Synchronized
     fun telemetry(
         details:String
     ){
-        // no59 ITEM 2: grouped short-location format (own Grouper).
         append(
             telemetryLog,
-            telemetryGrouper.format(now(), callerLocation(), "$details\n")
+            telemetryGrouper.format(now(), "tag/TELEMETRY", "$details\n")
         )
     }
 
@@ -518,54 +466,38 @@ object RuntimeLogger {
     fun heartbeat(
         details:String
     ){
-        // no59 ITEM 2: grouped short-location format (own Grouper).
         append(
             heartbeatLog,
-            heartbeatGrouper.format(now(), callerLocation(), "$details\n")
+            heartbeatGrouper.format(now(), "tag/HEARTBEAT", "$details\n")
         )
     }
 
     private fun now(): String {
-        // F40-D4: the old fallback allocated a new SimpleDateFormat (and a
-        // new Date) on every call when a ThreadLocal returned null - but
-        // both ThreadLocals use withInitial, so get() never returns null
-        // and the fallback was dead code. Direct use, no allocation.
         val date = threadLocalDate.get()!!
         date.time = System.currentTimeMillis()
         return dateFormat.get()!!.format(date)
     }
 
-    // FIX #4: Inter-process contention prevention.
-    // Single atomic write(byteArray) via FileOutputStream with append=true.
-    // Replaces buffered FileWriter to guarantee O_APPEND atomicity at the kernel level,
-    // completely eliminating byte interleaving and forensic ordering problems
-    // without requiring an inter-process lock that would block the gameplay thread.
-    // SPLENDOR_LOG_ASYNC_FIX: Offload disk append to single background thread executor
     private val droppedWrites = java.util.concurrent.atomic.AtomicLong()
     fun droppedWriteCount(): Long = droppedWrites.get()
 
     private val logIoExecutor = java.util.concurrent.ThreadPoolExecutor(
         1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
         java.util.concurrent.ArrayBlockingQueue<Runnable>(256),
-        java.util.concurrent.ThreadFactory { r -> Thread(r, "RuntimeLogIO").apply { isDaemon = true } },
-        // F40-D2: a rejected write used to be counted and never surfaced.
-        // Log it to logcat with the running total (the session header also
-        // carries the total - see initialize()).
+        java.util.concurrent.ThreadFactory { r ->
+            Thread(r, "RuntimeLogIO").apply {
+                isDaemon = true
+                priority = Thread.MIN_PRIORITY
+            }
+        },
         java.util.concurrent.RejectedExecutionHandler { _, _ ->
             val total = droppedWrites.incrementAndGet()
             try { android.util.Log.w("RuntimeLogger", "log write dropped (queue full); total dropped=$total") } catch (_: Throwable) {}
         }
     )
 
-    /**
-     * P2: lines that must reach disk immediately, never batched — the
-     * heal-agent lines, and any line naming a CRITICAL/FATAL condition
-     * (TruthLogcatEngine tails the field log for exactly those lines, so
-     * a batched CRITICAL line would arrive up to 1 s late). Everything
-     * else batches under LogBatcher.
-     */
     internal fun isUrgentLog(tag: String, message: String): Boolean =
-        tag == "AGENT" || tag == "HEAL" || message.contains("CRITICAL") || message.contains("FATAL")
+        tag == "HEAL" || message.contains("CRITICAL") || message.contains("FATAL")
 
     private fun append(
         file:File?,
@@ -575,15 +507,13 @@ object RuntimeLogger {
         if (file == null) return
         logIoExecutor.execute {
             try {
-                // no59 ITEM 4: rotate the field log (external main log and
-                // the process-private internal fallback) before it grows
-                // without bound. Forensic/telemetry/heartbeat files never
-                // reach here as the field log (identity check), and the
-                // retention sweep owns their lifecycle instead.
-                // P2: push any batched bytes to the old file before a
-                // rotation renames it, then batch this line.
-                if (file === externalLogFile || file === internalLogFile) {
-                    try { LogBatcher.flush(file) } catch (_: Throwable) {}
+                // Restore LogBatcher batching: only stat() the field log every
+                // ROTATE_CHECK_STRIDE writes (or on urgent writes), and flush ONLY
+                // when the file actually exceeds FIELD_LOG_MAX_BYTES before renaming.
+                if ((file === externalLogFile || file === internalLogFile) &&
+                    (urgent || ++writesSinceRotateCheck >= ROTATE_CHECK_STRIDE)
+                ) {
+                    writesSinceRotateCheck = 0
                     rotateFieldLogIfOversize(file)
                 }
                 LogBatcher.append(file, text, urgent)
@@ -594,19 +524,15 @@ object RuntimeLogger {
         }
     }
 
-    // Runs on the single RuntimeLogIO thread, so no two appends can race
-    // the rename. Best-effort: a failed rotate never loses the line —
-    // the append below still runs against the oversize file.
     private fun rotateFieldLogIfOversize(file: File) {
         try {
             if (!file.exists() || file.length() <= FIELD_LOG_MAX_BYTES) return
+            try { LogBatcher.flush(file) } catch (_: Throwable) {}
             val oldName = if (file.name == "Splendor_Field_Logs.txt") "Splendor_Field_Logs.old.txt"
                 else "internal-field-log.old.txt"
             val old = File(file.parentFile, oldName)
             if (old.exists()) old.delete()
             if (file.renameTo(old)) {
-                // The new file starts clean: the next line re-headers
-                // instead of continuing a run from the rotated-away file.
                 mainGrouper.reset()
             }
         } catch (_: Throwable) {
@@ -614,40 +540,10 @@ object RuntimeLogger {
         }
     }
 
-    // Chain-write stall watch: a write that hangs (not fails) used to
-    // produce no log line at all — the counter only moves on a rejection
-    // or an exception. Time the write; a slow one is logged to logcat so
-    // the next freeze shows whether a write stalled.
-    private const val SYNC_WRITE_STALL_WARN_MS = 250L
-
-    private fun appendSync(
-        file: File?,
-        text: String
-    ) {
-        if (file == null) return
-        val startedMs = System.currentTimeMillis()
-        try {
-            java.io.FileOutputStream(file, true).use { fos ->
-                fos.write(text.toByteArray(Charsets.UTF_8))
-            }
-            val elapsedMs = System.currentTimeMillis() - startedMs
-            if (elapsedMs >= SYNC_WRITE_STALL_WARN_MS) {
-                try { android.util.Log.w("RuntimeLogger", "execution chain sync write stalled: ${elapsedMs}ms") } catch (_: Throwable) {}
-            }
-        } catch (e: Exception) {
-            droppedWrites.incrementAndGet()
-            android.util.Log.e("RuntimeLogger", "Log appendSync failed", e)
-        }
-    }
-
     private fun writeToAll(
         text: String,
         urgent: Boolean = false
     ) {
-        // F40-D1: fall back to the process-private internal file when the
-        // external file is unavailable (background process, or external
-        // storage not ready). Previously this was append(externalLogFile)
-        // only, i.e. a silent no-op in exactly those cases.
         append(externalLogFile ?: internalLogFile, text, urgent)
     }
 }

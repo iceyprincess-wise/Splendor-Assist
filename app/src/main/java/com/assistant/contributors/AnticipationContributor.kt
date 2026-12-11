@@ -53,6 +53,9 @@ object AnticipationContributor : GameplayContributor {
     // Detection-identity tolerance for the keeper entity (see below).
     private const val KEEPER_IDENTITY_RADIUS_PX = 20f
 
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && !frame.hasBall && frame.entities.size >= 2
+
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || frame.hasBall) return null
         if (!frame.captureWidth.isFinite() || !frame.captureHeight.isFinite() ||
@@ -73,14 +76,6 @@ object AnticipationContributor : GameplayContributor {
 
         val teammates = frame.entities.filter { it.teammate }
         if (teammates.isEmpty()) return null
-        // The keeper entity (when visible): the user entity nearest the
-        // keeper position — but ONLY when he is close to it (within
-        // KEEPER_IDENTITY_RADIUS_PX). The keeper position and the keeper
-        // entity come from the same SceneTracker detection, so they
-        // coincide within a few px; without the radius, a frame with no
-        // keeper entity would misidentify the nearest real defender as
-        // the keeper and exclude him from the dragged search. The radius
-        // is a detection-identity tolerance, not a tactical number.
         val keeperId = if (frame.goalkeeperVisible) {
             val nearestKeeper = teammates.minByOrNull { e ->
                 (e.x - frame.goalkeeperX) * (e.x - frame.goalkeeperX) +
@@ -92,6 +87,13 @@ object AnticipationContributor : GameplayContributor {
             }?.id
         } else null
         val outfield = if (keeperId != null) teammates.filter { it.id != keeperId } else teammates
+        if (outfield.isEmpty()) return null
+
+        val controlled = frame.defenderId?.let { id -> outfield.firstOrNull { it.id == id } }
+            ?: frame.cursorId?.let { id -> outfield.firstOrNull { it.id == id } }
+            ?: outfield.minByOrNull { e ->
+                (e.x - frame.ballX) * (e.x - frame.ballX) + (e.y - frame.ballY) * (e.y - frame.ballY)
+            } ?: return null
 
         // F4 cutback cover first — an imminent 1v1 outranks a lane.
         val dragged = outfield
@@ -116,22 +118,27 @@ object AnticipationContributor : GameplayContributor {
                     targetY = cover.targetY,
                     authority = 1.0f,
                     confidence = frame.confidence,
-                    durationHintMs = 40L
+                    durationHintMs = 40L,
+                    targetEntityId = controlled.id
                 )
             }
         }
 
         // F3 lane intercept — the controlled defender pre-moves to where
         // the pass is GOING.
-        val controlled = frame.entities.firstOrNull { it.id == frame.defenderId && it.teammate }
-            ?: return null
         val receivers = frame.entities.filter { !it.teammate && it.id != carrier.id }
-        val lanes = OpponentPassLaneEngine.analyze(carrier.x, carrier.y, receivers, controlled)
+        val carrierSpeed = hypot(carrier.velocityXPerSecond, carrier.velocityYPerSecond)
+        val carrierHeading = if (carrierSpeed > 10f) {
+            atan2(carrier.velocityYPerSecond, carrier.velocityXPerSecond)
+        } else null
+        val lanes = OpponentPassLaneEngine.analyze(
+            carrier.x, carrier.y, receivers, controlled,
+            carrierHeadingRadians = carrierHeading,
+            captureWidth = frame.captureWidth
+        )
         val best = lanes.firstOrNull { it.reachable } ?: return null
-        // Nearest gate: the controlled defender must be the nearest user
-        // player to the intercept point, else another man is better
-        // placed and no offer is made on that lane.
-        val nearest = teammates.minByOrNull { e ->
+        // Nearest gate among outfield players (exclude goalkeeper from lane steal).
+        val nearest = outfield.minByOrNull { e ->
             (e.x - best.interceptX) * (e.x - best.interceptX) +
                 (e.y - best.interceptY) * (e.y - best.interceptY)
         }
@@ -143,7 +150,8 @@ object AnticipationContributor : GameplayContributor {
             targetY = best.interceptY,
             authority = 1.0f,
             confidence = frame.confidence,
-            durationHintMs = 40L
+            durationHintMs = 40L,
+            targetEntityId = controlled.id
         )
     }
 }

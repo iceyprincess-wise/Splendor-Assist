@@ -51,6 +51,7 @@ object ThroughPassSanitizerGateway {
     @Volatile private var lastSanitizedCandidateMs = 0L
     @Volatile private var lastSanitizeMs = 0L
     @Volatile private var lastUnboundLogMs = 0L
+    @Volatile var lastSanitizedFrameId = -1L; private set
 
     /** Bound once by ActiveGestureController (it owns the input engine). */
     fun bind(engine: LatencyDefeatingInputEngine) {
@@ -63,6 +64,7 @@ object ThroughPassSanitizerGateway {
         lastSanitizedCandidateMs = 0L
         lastSanitizeMs = 0L
         lastUnboundLogMs = 0L
+        lastSanitizedFrameId = -1L
     }
 
     fun isBound(): Boolean = inputEngine != null
@@ -125,6 +127,7 @@ object ThroughPassSanitizerGateway {
         if (ok) {
             lastSanitizedCandidateMs = candidateMs
             lastSanitizeMs = nowMs
+            lastSanitizedFrameId = frame.frameId
             try {
                 com.assistant.diagnostic.RuntimeLogger.log(
                     "THROUGH_SANITIZED receiver=(${frame.throughReceiverX},${frame.throughReceiverY}) defender=(${defender.x},${defender.y}) lead=(${frame.throughLeadX},${frame.throughLeadY}) (user through press, sanitized)",

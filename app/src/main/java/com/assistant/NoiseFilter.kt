@@ -4,6 +4,8 @@ import com.assistant.diagnostic.RuntimeLogger
 
 object NoiseFilter {
 
+    @Volatile private var lastDropLogMs = 0L
+
     fun filter(
         blobs: List<ConnectedComponentEngine.Blob>,
         minimumPixels: Int = 4
@@ -46,7 +48,11 @@ object NoiseFilter {
             // passes BlobListResult).
             val dropped = blobs.size - writeIdx
             if (maxDroppedPx >= 3) {
-                try { RuntimeLogger.log("NOISEFILTER dropped=$dropped maxDroppedPx=$maxDroppedPx minPx=$minimumPixels", "VISION") } catch (_: Throwable) {}
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastDropLogMs >= 5_000L) {
+                    lastDropLogMs = nowMs
+                    try { RuntimeLogger.log("NOISEFILTER dropped=$dropped maxDroppedPx=$maxDroppedPx minPx=$minimumPixels", "VISION") } catch (_: Throwable) {}
+                }
             }
             return BlobListResult
         }

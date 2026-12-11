@@ -38,8 +38,12 @@ fun injectZeroLatencySwipe(
     // the first measurement lands, so the declared fallback is kept only
     // for that window. The value extends the stroke so a congested device
     // does not drop the swipe inside a server validation frame.
-    // Local dispatch latency only. Zero means unknown, so do not compensate.
-    val localDispatchLatencyMs = latencyCompensationMs.coerceIn(0L, 250L)
+    val effectiveCompMs = if (latencyCompensationMs > 0L) {
+        latencyCompensationMs
+    } else {
+        try { RuntimePulseEngine.snapshot().localDispatchMs } catch (_: Throwable) { 0L }
+    }
+    val localDispatchLatencyMs = effectiveCompMs.coerceIn(0L, 250L)
     val pingCompensatedDuration = if (localDispatchLatencyMs > 0L)
         restrictedDuration + (localDispatchLatencyMs / 4L).coerceAtMost(25L) else restrictedDuration
 

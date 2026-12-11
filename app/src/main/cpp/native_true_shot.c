@@ -35,7 +35,7 @@ Java_com_assistant_NativeBridge_nativeTrueShotCompute(
     jfloat* result = (jfloat*)(*env)->GetPrimitiveArrayCritical(env, outBuffer, NULL);
     if (!result) return;
 
-    float MAX_SHOT_DIST = 700.0f;
+    float MAX_SHOT_DIST = (screenW > 1.0f) ? (screenW * 0.65f) : 700.0f;
 
     float goalDetMask = (float)goalDetected;
     float goalCX = goalLeftX * 0.5f + goalRightX * 0.5f;
@@ -54,20 +54,15 @@ Java_com_assistant_NativeBridge_nativeTrueShotCompute(
     
     float mid = goalLeftX * 0.5f + goalRightX * 0.5f;
     float gkVisMask = (float)goalkeeperVisible;
-    // No68-F-D17: the old names were swapped — openXLeft held the
-    // RIGHT-side value (goalCX + right half) and openXRight the LEFT-side
-    // value. Renamed to match the values; the arithmetic is unchanged.
-    // No68-F-D18: the old keeper-offset weight saturated at a fixed 100 px
-    // from centre ((mid - goalkeeperX) * 0.01) regardless of capture size
-    // or goal width, so on a small/far goal (half-width < 100 px) the aim
-    // never reached the far side even with the keeper on the post. The
-    // weight is now the keeper's offset as a fraction of the goal
-    // half-width: 1.0 when the keeper stands on the post, 0.0 at centre.
-    // Identical to the old form when the goal half-width is 100 px.
-    // A degenerate box (half-width <= 0) aims midway (0.5).
+    // Symmetric keeper-offset weight in [0, 1]:
+    //  - keeper on left post  -> (mid - left)/half = +1 -> awayFromKeeper = 1.0 (openXRight)
+    //  - keeper centred       -> (mid - mid)/half  =  0 -> awayFromKeeper = 0.5 (goalCX)
+    //  - keeper on right post -> (mid - right)/half= -1 -> awayFromKeeper = 0.0 (openXLeft)
+    // Previously (mid - goalkeeperX) / halfGoalW clamped negative values to 0.0
+    // AND mapped a centred keeper to 0.0 (openXLeft) instead of 0.5.
     float halfGoalW = (goalRightX - goalLeftX) * 0.5f;
     float awayFromKeeper = (halfGoalW > 0.0f)
-        ? branchless_coerce((mid - goalkeeperX) / halfGoalW, 0.0f, 1.0f)
+        ? branchless_coerce(0.5f + 0.5f * ((mid - goalkeeperX) / halfGoalW), 0.0f, 1.0f)
         : 0.5f;
     float openXRight = goalCX + (goalRightX - goalCX) * 0.72f;
     float openXLeft = goalCX - (goalCX - goalLeftX) * 0.72f;

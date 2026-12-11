@@ -128,7 +128,6 @@ object MarkingEngine {
         // (STICK_MARGIN) or its hold timer expired. A freed fresh
         // opponent (his defender kept his old man) is re-paired to the
         // next still-free defender, or left unassigned (unmarked list).
-        val freshByDefender = fresh.associateBy { it.defenderId }
         val result = linkedMapOf<Int, MarkingAssignment>()
         val keptStamps = mutableMapOf<Int, Long>()
         val freedOpponents = mutableListOf<RuntimeEntity>()

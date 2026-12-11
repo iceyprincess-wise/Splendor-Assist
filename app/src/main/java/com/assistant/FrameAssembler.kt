@@ -151,12 +151,12 @@ object FrameAssembler {
         val ballPred = try { com.assistant.BallTrajectoryPredictor.current() } catch (_: Throwable) { null }
         val ballAgeMs = if (scene != null) System.currentTimeMillis() - scene.timestamp else Long.MAX_VALUE
         val ballFresh = scene != null && ballAgeMs in 0L..MAX_TELEMETRY_AGE_MS
-        val ballX = if (ballFresh && scene != null) scene.trackedBallX else 0f
-        val ballY = if (ballFresh && scene != null) scene.trackedBallY else 0f
+        val ballX = if (ballFresh) scene.trackedBallX else 0f
+        val ballY = if (ballFresh) scene.trackedBallY else 0f
         val ballVx = if (ballFresh) (ballPred?.velocityX ?: 0f) else 0f
         val ballVy = if (ballFresh) (ballPred?.velocityY ?: 0f) else 0f
         val ballTrustNow = VisionTrust.ballTrust()
-        val ballSeen = ballFresh && scene != null && scene.confidence > 0f &&
+        val ballSeen = ballFresh && scene.confidence > 0f &&
             scene.trackedBallVisible && ballTrustNow > 0f && ballX.isFinite() && ballY.isFinite()
 
         /*
@@ -537,10 +537,14 @@ object FrameAssembler {
         // projected entities. The secondary marker is PUBLISHED ONLY —
         // no second-player control exists to drive it.
         val matchState = try { MatchStateEngine.current() } catch (_: Throwable) { MatchState() }
-        val marking = try { MarkingEngine.assign(frame) } catch (_: Throwable) { emptyList() }
-        val overload = try { OverloadMarkingEngine.plan(frame) } catch (_: Throwable) {
-            OverloadPlan(null, null, null, 0f, 0f)
-        }
+        val marking = if (!frame.hasBall) {
+            try { MarkingEngine.assign(frame) } catch (_: Throwable) { emptyList() }
+        } else emptyList()
+        val overload = if (!frame.hasBall) {
+            try { OverloadMarkingEngine.plan(frame) } catch (_: Throwable) {
+                OverloadPlan(null, null, null, 0f, 0f)
+            }
+        } else OverloadPlan(null, null, null, 0f, 0f)
         val markingWithOverload = if (overload.opponentId != null && overload.secondaryDefenderId != null) {
             val already = marking.any {
                 it.opponentId == overload.opponentId && it.defenderId == overload.secondaryDefenderId

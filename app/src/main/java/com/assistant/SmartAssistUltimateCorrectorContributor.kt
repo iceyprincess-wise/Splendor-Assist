@@ -22,16 +22,18 @@ object SmartAssistUltimateCorrectorContributor : GameplayContributor {
         if (!frame.trusted) return null
         val scene = SceneTracker.current()
 
-        // SHOT Evaluation
-        if (frame.hasBall && frame.goalDetected) {
+        // SHOT Evaluation (only when detected goal is ahead along attack axis)
+        val goalAhead = frame.goalDetected &&
+            (frame.attackDirection == 0 || (frame.goalCenterX - frame.ballX) * frame.attackDirection > 0f)
+        if (frame.hasBall && goalAhead) {
             val goalCX = (frame.goalLeftX + frame.goalRightX) * 0.5f
             val goalCY = (frame.goalTopY + frame.goalBottomY) * 0.5f
             val dist = hypot(
                 (frame.ballX - goalCX).toDouble(),
                 (frame.ballY - goalCY).toDouble()
             ).toFloat()
-            
-            if (dist <= 720f) {
+            val maxShotDist = if (frame.captureWidth > 0f) frame.captureWidth * 0.65f else 720f
+            if (dist <= maxShotDist) {
                 val c = SmartAssistUltimateCorrectorEngine.correctShot(
                     frame.ballX, frame.ballY,
                     frame.goalLeftX, frame.goalRightX,

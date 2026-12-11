@@ -159,13 +159,6 @@ class WatchdogAdapterService : Service() {
             markerCheckExecutor.execute {
                 try { checkMainProcessMarker() } catch (_: Throwable) { }
             }
-            // #133: :survival live watcher — poll the freezer state every
-            // scan (the 60 s throttle inside requestCollection gates the
-            // actual collection; the bind attempt is bounded by
-            // ensureShellBound). Off the looper, on the daemon executor.
-            markerCheckExecutor.execute {
-                try { pollSystemViewFromSurvival() } catch (_: Throwable) { }
-            }
             } catch (t: Throwable) {
                 try { RuntimeLogger.log("Watchdog scan failed: ${t.message}", "WATCHDOG") } catch (_: Throwable) { }
             } finally {
@@ -178,39 +171,14 @@ class WatchdogAdapterService : Service() {
 
     private val watchdogHandler = Handler(Looper.getMainLooper())
 
-    // #133: :survival live watcher — poll the system state through the
-    // Shizuku shell and persist it to the existing file contract
-    // deathwatch/systemview.txt, so the next death report names the
-    // freezer state instead of NO_OS_RECORD_FOUND. Reuses
-    // DiagnosticsAuthority.requestCollection (same shell path, same file,
-    // 60 s throttle) — no new shell mechanism, no new bind path, no new
-    // dumpsys command (the five existing lines already carry the frozen
-    // mention + standby lines). The bind is attempted here via the
-    // existing ensureShellBound() (#114 path, never throws, ≤250 ms wait,
-    // 5 s cooldown) because nothing in :survival ever binds otherwise.
-    // Fail-open: an unbound shell skips the poll (collect() logs the
-    // skip). #162: multi-process support is now enabled in onCreate()
-    // (ShizukuProvider.enableMultiProcessSupport(true)) — the v341
-    // failure (bind never succeeding in :survival) is fixed in code;
-    // on-device proof (a survival-watch collection in Ed's logs) waits
-    // on Ed's next match. Runs on markerCheckExecutor (daemon,
-    // off the looper) — never on the frame path, never a popup, never a
-    // re-authorization.
     private fun pollSystemViewFromSurvival() {
         try {
             try { ShizukuShellExecutor.ensureShellBound() } catch (_: Throwable) { }
-            DiagnosticsAuthority.requestCollection("survival-watch")
+            DiagnosticsAuthority.requestCollection("fatal-survival-watch")
         } catch (_: Throwable) { }
     }
 
-    // SPLENDOR_P11_D5: cross-process watchdog. DeathWatch can only report a
-    // death on the NEXT main-process start, so a death with no restart was
-    // never reported. This service runs in :survival with a wake lock and
-    // outlives the main process: if the heartbeat marker is stale > 60s
-    // while the main process is not running, record one throttled watchdog
-    // entry (one per pid/startedMs). Fail-closed: an unreadable process list
-    // or unreadable storage reports nothing (a false death report would be
-    // worse than a missed one).
+    // SPLENDOR_P11_D5: cross-process watchdog.
     private fun checkMainProcessMarker() {
         try {
             if (!com.assistant.storage.SplendorStorageRoot.isReady()) return
@@ -219,6 +187,8 @@ class WatchdogAdapterService : Service() {
             val am = getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager ?: return
             val procs = am.runningAppProcesses ?: return
             if (procs.any { it.processName == packageName }) return
+            // Main process is gone: safe to collect post-mortem system view without stalling eFootball mid-match.
+            pollSystemViewFromSurvival()
             val now = System.currentTimeMillis()
             val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
             for (marker in markers) {

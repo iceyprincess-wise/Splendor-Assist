@@ -66,15 +66,23 @@ class ObservedTacticsTest {
         assertTrue(PressingRecognitionEngine.analyze(pressure(0.8f),shape,formation,ballX=144f,ballY=320f,frameWidth=288f,frameHeight=640f,ballVisible=true).detected)
     }
     @Test fun counterpressRequiresLossRatherThanTeammatePassOrRegain() {
-        val scene=SceneSnapshot(ballVisible=true,confidence=0.8f)
-        CounterPressRecognitionEngine.analyze(scene,BallPossessionResult(false),pressure(0.8f),1L)
-        assertFalse(CounterPressRecognitionEngine.analyze(scene,BallPossessionResult(true),pressure(0.8f),2L).detected)
-        assertFalse(CounterPressRecognitionEngine.analyze(scene,BallPossessionResult(true),pressure(0.8f),3L).detected)
-        assertTrue(CounterPressRecognitionEngine.analyze(scene,BallPossessionResult(false),pressure(0.8f),4L).detected)
+        // D11 / No68-I-D24: CounterPressRecognitionEngine judges pressure at the
+        // ball cell using explicit frame dimensions (failing closed when unset).
+        val scene = SceneSnapshot(
+            ballVisible = true,
+            trackedBallVisible = true,
+            trackedBallX = 144f,
+            trackedBallY = 320f,
+            confidence = 0.8f
+        )
+        CounterPressRecognitionEngine.analyze(scene, BallPossessionResult(false), pressure(0.8f), 1L, 288f, 640f)
+        assertFalse(CounterPressRecognitionEngine.analyze(scene, BallPossessionResult(true), pressure(0.8f), 2L, 288f, 640f).detected)
+        assertFalse(CounterPressRecognitionEngine.analyze(scene, BallPossessionResult(true), pressure(0.8f), 3L, 288f, 640f).detected)
+        assertTrue(CounterPressRecognitionEngine.analyze(scene, BallPossessionResult(false), pressure(0.8f), 4L, 288f, 640f).detected)
         // No54-D7: 900_000_004L is 900ms after the loss recorded at t=4
         // (900_000_000ns), not 900 seconds — outside the 800ms window, so
         // the press is no longer live.
-        assertFalse(CounterPressRecognitionEngine.analyze(scene,BallPossessionResult(false),pressure(0.8f),900_000_004L).detected)
+        assertFalse(CounterPressRecognitionEngine.analyze(scene, BallPossessionResult(false), pressure(0.8f), 900_000_004L, 288f, 640f).detected)
     }
     @Test fun ownPlayersDoNotManufactureOpponentPressureAndOutputIsDeterministic() {
         val scene=SceneSnapshot(frameNumber=1,trackedPlayers=listOf(player(1,true,30f)))

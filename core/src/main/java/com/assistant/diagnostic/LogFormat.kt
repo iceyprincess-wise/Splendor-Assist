@@ -95,6 +95,7 @@ object LogFormat {
         private var lastLocation: String? = null
 
         fun format(timestamp: String, location: String, body: String): String {
+            if (location == lastLocation) return body
             lastLocation = location
             return "$timestamp: $location:\n$body"
         }

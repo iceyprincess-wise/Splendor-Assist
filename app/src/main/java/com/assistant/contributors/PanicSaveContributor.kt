@@ -10,23 +10,28 @@ object PanicSaveContributor : GameplayContributor {
     override val engineName = "PanicSave"
     override val capabilities = setOf(EngineCapability.KEEPER, EngineCapability.DEFENSE)
 
+    private const val IMMINENT_SHOT_PRIORITY = 145
+    private val scratchOut = ThreadLocal.withInitial { FloatArray(1) }
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && frame.confidence >= 0.05f &&
+            (SmartAssistRepository.panicUserEnabled() || SmartAssistRepository.panicActive() ||
+                (InterceptionRuntimeRegistry.enabled && InterceptionRuntimeRegistry.keeperAutonomyEnabled))
+
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
-        // PANIC GATE: the KEEPER panic-save claim only fires when the user
-        // enabled Panic. Same flag the OCR auto-panic gate reads
-        // (OverlayService.kt:1512, SmartAssistRepository.panicUserEnabled).
-        // Without this, panic saves emit through ConAI even with the Panic
-        // switch OFF. Also skips the decisionOf computation when off.
-        if (!SmartAssistRepository.panicUserEnabled()) return null
+        val explicitPanic = SmartAssistRepository.panicUserEnabled() || SmartAssistRepository.panicActive()
+        val keeperAuto = InterceptionRuntimeRegistry.enabled && InterceptionRuntimeRegistry.keeperAutonomyEnabled
+        if (!explicitPanic && !keeperAuto) return null
         if (frame.confidence < 0.05f) return null
         val possessionWeight = if (!frame.hasBall) 1.0f else 0.2f
-        // RF-D9 (batch 5): the trustWeight fallback (0.7f on untrusted) was
-        // dead — GameplayEngineRegistry.collect() returns empty before
-        // contributors on an untrusted frame, so frame.trusted is always
-        // true here (same as ShotContributor's No68-F-D14 fix).
         val fluidMultiplier = possessionWeight
         val decision = ThreatPriorityContributor.decisionOf(frame) ?: return null
+        // Without explicit Panic toggle, fire only on saturated imminent goal threats
+        // while the user has autonomous keeper saves enabled.
+        if (!explicitPanic && (frame.hasBall || decision.priority < IMMINENT_SHOT_PRIORITY)) return null
 
-        val outBuffer = FloatArray(1)
+        val outBuffer = scratchOut.get()!!
+        outBuffer[0] = 0f
         NativePorts.panic(
             decision.direction.ordinal,
             decision.priority,
@@ -38,19 +43,23 @@ object PanicSaveContributor : GameplayContributor {
 
         val safeToExecute = try {
             OwnGoalAvoidanceEngine.allowExecution(
-                OwnGoalAvoidanceEngine.evaluate(decision.direction, decision.zone)
+                OwnGoalAvoidanceEngine.evaluate(decision.direction, decision.zone, isKeeper = true)
             )
         } catch (_: Throwable) { false }
         if (!safeToExecute) return null
+
+        val pulse = try { com.assistant.RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
+        val trimMs = ((pulse?.localDispatchMs ?: 0L) / 25L).coerceIn(0L, 6L)
+        val durationMs = (26L - trimMs).coerceIn(20L, 26L)
 
         return EngineContribution(
             engine = engineName,
             actionClass = ActionClass.KEEPER,
             targetX = frame.ballX.coerceAtLeast(0f),
             targetY = frame.ballY.coerceAtLeast(0f),
-            authority = ((decision.priority / 150f) * fluidMultiplier).coerceIn(0f, 1f), // SPLENDOR_P12_T4_PANIC: the unexplained 0.95 haircut on the highest-urgency keeper action is removed.
+            authority = ((decision.priority / 150f) * fluidMultiplier).coerceIn(0f, 1f),
             confidence = frame.confidence,
-            durationHintMs = 26L
+            durationHintMs = durationMs
         )
     }
 }

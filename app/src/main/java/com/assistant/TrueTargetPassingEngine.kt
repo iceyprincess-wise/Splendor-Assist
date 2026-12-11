@@ -147,12 +147,24 @@ object TrueTargetPassingEngine {
         val closestY = ballY + projectionFactor * laneDy
         val ballTravelDistance = projectionFactor * laneDistance
         val distToIntercept = hypot((closestX - defenderX).toDouble(), (closestY - defenderY).toDouble()).toFloat()
-        // D1 rebase fix: pass ball speed 750 px/s, matching the lead
-        // math (dist/750 above). OpponentPassLaneEngine's 1450 px/s is
-        // NOT used here — it halved ballTime and under-vetoed ~2x.
-        val ballTime = ballTravelDistance / PASS_BALL_SPEED_PX_PER_SEC
-        val defenderTime = distToIntercept / OpponentPassLaneEngine.DEFENDER_MAX_SPEED_PX_PER_SEC +
-            OpponentPassLaneEngine.DEFENDER_REACTION_LATENCY_SEC
+        val capW = com.assistant.vision.CameraProfile.captureWidthOrFallback()
+        val scale = (if (capW.isFinite() && capW > 0f) capW / 1600f else 1f).coerceIn(0.35f, 1.5f)
+        val ballSpeed = PASS_BALL_SPEED_PX_PER_SEC * scale
+        val defSpeed = OpponentPassLaneEngine.DEFENDER_MAX_SPEED_PX_PER_SEC * scale
+        val movingFloor = OpponentPassLaneEngine.MOVING_SPEED_PX_PER_SEC * scale
+
+        var alignmentBonus = 0f
+        if (distToIntercept > 0f) {
+            val defVelMag = hypot(defenderVxPerSecond.toDouble(), defenderVyPerSecond.toDouble()).toFloat()
+            if (defVelMag > movingFloor) {
+                val alignment = ((defenderVxPerSecond * (closestX - defenderX)) +
+                    (defenderVyPerSecond * (closestY - defenderY))) / (defVelMag * distToIntercept)
+                alignmentBonus = (alignment * 0.15f).coerceIn(-0.1f, 0.2f)
+            }
+        }
+        val ballTime = ballTravelDistance / ballSpeed
+        val defenderTime = (distToIntercept / defSpeed) +
+            OpponentPassLaneEngine.DEFENDER_REACTION_LATENCY_SEC - alignmentBonus
         return defenderTime + OpponentPassLaneEngine.SAFE_PASS_BUFFER_SEC < ballTime
     }
 

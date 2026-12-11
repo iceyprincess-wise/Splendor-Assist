@@ -59,13 +59,15 @@ object OpponentPassLaneEngine {
     // decision). Set > 0 only from on-device evidence. The intent
     // score itself is always computed (cheap, pure) so the
     // DefenderInterceptionPredictionEngine can read it whenever.
-    @Volatile var intentWeight: Float = 0f
+    // Opponent-intent blend weight: actively prioritizes lanes matching
+    // carrier heading and receiver run direction alongside intercept risk.
+    @Volatile var intentWeight: Float = 0.25f
 
     // The alignment bonus applies only when the defender is really
-    // moving: the existing engine tests |v| > 10 px/frame (TrackedPlayer
-    // per-frame velocity); here the velocity is per-second, so the same
-    // test at the 20 fps processed rate is |v| > 200 px/s.
+    // moving: scaled proportionally with captureWidth inside analyze().
     const val MOVING_SPEED_PX_PER_SEC = 200f
+
+    const val REACHABLE_RISK_THRESHOLD = 0.78f
 
     data class LaneIntercept(
         val receiverId: Int,
@@ -76,20 +78,9 @@ object OpponentPassLaneEngine {
         val reachable: Boolean,
         val defenderTimeSec: Float,
         val ballTimeSec: Float,
-        // LIGHTWEIGHT-2E (2): intent score 0..1 — how likely the
-        // carrier picks THIS receiver: carrier-heading alignment +
-        // receiver run-direction alignment + lane openness (1 - risk).
-        // 0 = no intent signal (e.g. carrier heading unknown and the
-        // receiver is static). Sorting stays risk-first; intent only
-        // moves a decision through predictTarget() when intentWeight
-        // is set above 0 by on-device evidence.
         val intentScore: Float = 0f
     )
 
-    // LIGHTWEIGHT-2E (2): the most likely pass target from an
-    // analyze() result — (receiverId, intentScore), or null when no
-    // lane carries intent. Lets the pre-move commit to the most
-    // likely target instead of the nearest lane.
     fun predictTarget(lanes: List<LaneIntercept>): Pair<Int, Float>? {
         val best = lanes.maxByOrNull { it.intentScore } ?: return null
         if (best.intentScore <= 0f) return null
@@ -100,21 +91,29 @@ object OpponentPassLaneEngine {
         carrierX: Float, carrierY: Float,
         receivers: List<RuntimeEntity>,
         defender: RuntimeEntity,
-        // LIGHTWEIGHT-2E (2): carrier heading in radians (atan2 of his
-        // velocity, as TrackedPlayer.headingRadians carries it), or null
-        // when unknown — the heading term then reads neutral (0.5) and
-        // the score rests on run direction + openness. Optional: every
-        // existing caller compiles unchanged.
-        carrierHeadingRadians: Float? = null
+        carrierHeadingRadians: Float? = null,
+        captureWidth: Float = 1600f
     ): List<LaneIntercept> {
         if (receivers.isEmpty()) return emptyList()
+        // Speeds were calibrated in 1600px screen space; scale proportionally to
+        // captureWidth (e.g. 640px -> 0.4x) so 640x288 capture coordinates are
+        // evaluated in physical pitch time rather than 2.5x inflated speeds.
+        val speedScale = (if (captureWidth.isFinite() && captureWidth > 0f) captureWidth / 1600f else 1f)
+            .coerceIn(0.25f, 1.5f)
+        val ballSpeed = ESTIMATED_BALL_SPEED_PX_PER_SEC * speedScale
+        val defSpeed = DEFENDER_MAX_SPEED_PX_PER_SEC * speedScale
+        val movingSpeed = MOVING_SPEED_PX_PER_SEC * speedScale
+        // Embedded per-engine latency lead: under pipeline/server delay, project
+        // the receiver run further ahead so the pre-move lands on time.
+        val pulseLeadSec = try {
+            RuntimePulseEngine.snapshot().forwardLeadMs.coerceIn(0L, 120L) / 1000f
+        } catch (_: Throwable) { 0f }
+        val predictionSec = RECEIVER_PREDICTION_SEC + pulseLeadSec
+
         val result = ArrayList<LaneIntercept>(receivers.size)
         for (receiver in receivers) {
-            // The receiver's destination, not his current spot: where the
-            // pass is GOING (RunPredictionEngine predicts only user-team
-            // runs, so opponent receivers have no predictor until now).
-            val predX = receiver.x + receiver.velocityXPerSecond * RECEIVER_PREDICTION_SEC
-            val predY = receiver.y + receiver.velocityYPerSecond * RECEIVER_PREDICTION_SEC
+            val predX = receiver.x + receiver.velocityXPerSecond * predictionSec
+            val predY = receiver.y + receiver.velocityYPerSecond * predictionSec
             val laneDx = predX - carrierX
             val laneDy = predY - carrierY
             val laneDistance = hypot(laneDx.toDouble(), laneDy.toDouble()).toFloat()
@@ -132,7 +131,7 @@ object OpponentPassLaneEngine {
                 (closestPointY - defender.y).toDouble()
             ).toFloat()
 
-            val timeForBallToReachC = ballTravelDistance / ESTIMATED_BALL_SPEED_PX_PER_SEC
+            val timeForBallToReachC = ballTravelDistance / ballSpeed
 
             var directionAlignmentBonus = 0f
             if (distToIntercept > 0f) {
@@ -140,7 +139,7 @@ object OpponentPassLaneEngine {
                     defender.velocityXPerSecond.toDouble(),
                     defender.velocityYPerSecond.toDouble()
                 ).toFloat()
-                if (velMagnitude > MOVING_SPEED_PX_PER_SEC) {
+                if (velMagnitude > movingSpeed) {
                     val alignment = ((defender.velocityXPerSecond * (closestPointX - defender.x)) +
                         (defender.velocityYPerSecond * (closestPointY - defender.y))) /
                         (velMagnitude * distToIntercept)
@@ -148,7 +147,7 @@ object OpponentPassLaneEngine {
                 }
             }
 
-            val defenderTimeToC = (distToIntercept / DEFENDER_MAX_SPEED_PX_PER_SEC) +
+            val defenderTimeToC = (distToIntercept / defSpeed) +
                 DEFENDER_REACTION_LATENCY_SEC - directionAlignmentBonus
             val timeDifference = timeForBallToReachC - defenderTimeToC
             val risk = when {
@@ -157,12 +156,6 @@ object OpponentPassLaneEngine {
                 else -> ((timeDifference + 0.8f) / (SAFE_PASS_BUFFER_SEC + 0.8f)).coerceIn(0.0f, 1.0f)
             }
 
-            // LIGHTWEIGHT-2E (2): intent score — 0.5 heading +
-            // 0.3 run direction + 0.2 lane openness. Heading alignment
-            // is cos(carrier heading, lane direction) mapped 0..1;
-            // run alignment is cos(receiver velocity, lane direction)
-            // mapped 0..1 (0 when the receiver is static); openness is
-            // 1 - risk (an open lane is one our defender cannot cut).
             val laneUx = laneDx / laneDistance
             val laneUy = laneDy / laneDistance
             val headingTerm = if (carrierHeadingRadians != null) {
@@ -184,19 +177,17 @@ object OpponentPassLaneEngine {
                     interceptY = closestPointY,
                     risk = risk,
                     predictedIntercept = risk >= INTERCEPT_RISK_THRESHOLD,
-                    // Reachable = the defender arrives with the full safe
-                    // buffer to spare (risk 1.0): the narrow confirmed
-                    // gate — a pre-move offered only when he gets there
-                    // first, not when he merely contests it.
-                    reachable = risk >= 1.0f,
+                    reachable = risk >= REACHABLE_RISK_THRESHOLD,
                     defenderTimeSec = defenderTimeToC,
                     ballTimeSec = timeForBallToReachC,
                     intentScore = intentScore
                 )
             )
         }
+        val w = intentWeight.coerceIn(0f, 0.5f)
         result.sortWith(
-            compareByDescending<LaneIntercept> { it.risk }.thenBy { it.defenderTimeSec }
+            compareByDescending<LaneIntercept> { it.risk * (1f - w) + it.intentScore * w }
+                .thenBy { it.defenderTimeSec }
         )
         return result
     }

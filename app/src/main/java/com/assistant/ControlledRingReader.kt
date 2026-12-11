@@ -150,6 +150,15 @@ object ControlledRingReader {
      * null when no ring can be read with confidence (no ring in
      * view, occluded, unsegmentable) — never a guess.
      */
+    private var cachedRowCount = 0
+    private var cachedRowMinX = IntArray(0)
+    private var cachedRowMaxX = IntArray(0)
+    private var cachedRowCyan = IntArray(0)
+    private var cachedRowPale = IntArray(0)
+    private var cachedRowCounting = BooleanArray(0)
+    @Volatile private var lastRingLogMs = 0L
+
+    @Synchronized
     fun read(
         b: ByteBuffer,
         w: Int,
@@ -160,22 +169,25 @@ object ControlledRingReader {
         if (w <= 0 || h <= 0 || stride <= 0 || pixelStride < 3) return null
         val rowCount = (h + SCAN_STEP_PX - 1) / SCAN_STEP_PX
         if (rowCount <= 0) return null
-        val rowMinX = IntArray(rowCount) { Int.MAX_VALUE }
-        val rowMaxX = IntArray(rowCount) { Int.MIN_VALUE }
-        val rowCyan = IntArray(rowCount)
-        val rowPale = IntArray(rowCount)
-        val rowCounting = BooleanArray(rowCount)
-        // #127 (gap 8, second native piece): the scan below runs in
-        // native C/NEON when available — one call per frame, the
-        // per-row arrays filled in place. On ANY native failure
-        // (negative code or throw, incl. UnsatisfiedLinkError on an
-        // old .so) the Kotlin loop runs instead (fail-open): the loop
-        // is skipped only when native succeeded (`!nativeOk` in the
-        // loop condition), so the loop body itself is byte-identical
-        // to the pre-#127 scan. The native entry validates all inputs
-        // before writing anything, so a failed call leaves these
-        // arrays pristine for the fallback. The Kotlin path is never
-        // removed.
+        if (cachedRowCount != rowCount) {
+            cachedRowMinX = IntArray(rowCount)
+            cachedRowMaxX = IntArray(rowCount)
+            cachedRowCyan = IntArray(rowCount)
+            cachedRowPale = IntArray(rowCount)
+            cachedRowCounting = BooleanArray(rowCount)
+            cachedRowCount = rowCount
+        }
+        val rowMinX = cachedRowMinX
+        val rowMaxX = cachedRowMaxX
+        val rowCyan = cachedRowCyan
+        val rowPale = cachedRowPale
+        val rowCounting = cachedRowCounting
+        rowMinX.fill(Int.MAX_VALUE)
+        rowMaxX.fill(Int.MIN_VALUE)
+        rowCyan.fill(0)
+        rowPale.fill(0)
+        rowCounting.fill(false)
+
         var ringFailureCause: String? = null
         var ringFailureThrowable: Throwable? = null
         val nativeOk = try {
@@ -227,8 +239,6 @@ object ControlledRingReader {
             ri++
             y += SCAN_STEP_PX
         }
-        // Group counting rows into bands (gaps of <= MAX_ROW_GAP
-        // non-counting rows tolerated); evaluate each band.
         var best: RingRead? = null
         var bandFirst = -1
         var bandLast = -1
@@ -254,13 +264,17 @@ object ControlledRingReader {
         }
         flushBand()
         best?.let {
-            try {
-                RuntimeLogger.log(
-                    "RING controlled=true state=${it.state} density=${it.density} aspect=${it.aspect} conf=$RING_CONFIDENCE center=(${it.centerX},${it.centerY})",
-                    "PLAYER_DETECTOR"
-                )
-            } catch (_: Throwable) {
-                try { android.util.Log.e("ControlledRingReader", "RING result log failed") } catch (_: Throwable) { }
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastRingLogMs >= 2_000L) {
+                lastRingLogMs = nowMs
+                try {
+                    RuntimeLogger.log(
+                        "RING controlled=true state=${it.state} density=${it.density} aspect=${it.aspect} conf=$RING_CONFIDENCE center=(${it.centerX},${it.centerY})",
+                        "PLAYER_DETECTOR"
+                    )
+                } catch (_: Throwable) {
+                    try { android.util.Log.e("ControlledRingReader", "RING result log failed") } catch (_: Throwable) { }
+                }
             }
         }
         return best

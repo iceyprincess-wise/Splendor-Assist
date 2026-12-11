@@ -42,17 +42,20 @@ class DetectorEvidenceTest {
         assertEquals(21.5f,result.detections.first().x,0f)
     }
     @Test fun publishedDetectionsRemainStableOnNextFrame() {
-        // No57-D1: the old test compared `first` with itself and discarded
-        // the second detect()'s return, so it could never fail — detect()
-        // builds fresh PlayerDetection objects per call. Capture both
-        // results: the second must track the new frame (101.5) while the
-        // first still reads the old one (21.5). (6a: the fixture was red;
-        // red is no longer a team colour, so the blob is now the measured
-        // Dortmund yellow (179,150,42). Geometry and assertions unchanged.)
+        // #142 fix 7 switched PlayerDetector.detect() to a zero-alloc pooled
+        // AbstractList view consumed synchronously within VisionCore.process;
+        // cross-frame stability is owned by SceneTracker.update() which copies
+        // scalars into fresh TrackedPlayer snapshots. Verify both contracts:
+        // each detect() returns the frame's own position, and SceneTracker's
+        // published snapshot stays at 21.5 after frame 2 moves to 101.5.
         val first = PlayerDetector.detect(listOf(blob(20,179f,150f,42f)))
+        assertEquals(21.5f, first.detections.first().x, 0f)
+        val firstScene = SceneTracker.update(GameStateSnapshot(), first)
         val second = PlayerDetector.detect(listOf(blob(100,179f,150f,42f)))
-        assertEquals(21.5f,first.detections.first().x,0f)
-        assertEquals(101.5f,second.detections.first().x,0f)
+        assertEquals(101.5f, second.detections.first().x, 0f)
+        val secondScene = SceneTracker.update(GameStateSnapshot(), second)
+        assertEquals(21.5f, firstScene.trackedPlayers.first { it.isUserTeam }.x, 0f)
+        assertEquals(101.5f, secondScene.trackedPlayers.first { it.isUserTeam }.x, 0f)
     }
     @Test fun candidateConfidenceDoesNotFabricatePixelMeasurements() {
         // Item 15 (Letter B): the old searchPixels/matchedPixels fields

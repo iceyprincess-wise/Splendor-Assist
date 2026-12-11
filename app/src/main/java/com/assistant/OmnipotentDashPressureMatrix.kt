@@ -127,33 +127,38 @@ object OmnipotentDashPressureMatrix {
             isPlayerHoldingPressure &&
             now - lastMatrixTimestamp >= adaptiveCooldownMs
         ) {
-            // No68-H-D24: fixed 42ms duration — the old comment claimed
-            // "+/- 2ms humanisation", but no jitter exists in the code.
-            val adaptiveDuration = 42L
-
-            val request = ExecutionRequest(
-                source = ExecutionSource.INTERCEPTION,
-                phase = 8,
-                actionClass = com.assistant.runtime.ActionClass.DEFEND,
-                // no59 ITEM 1: carry the engine name to the dispatch log.
-                engine = "OmnipotentDashPressureMatrix",
-                startX = joystickX,
-                startY = joystickY,
-                endX = targetX,
-                endY = targetY,
-                duration = adaptiveDuration
-            )
-
-            if (ContributionRegistry.offer(request)) {
-                lastMatrixTimestamp = now
-                // No68-I-D32: the press dispatched on the emergency lane —
-                // the contributor must not also offer it through ConAI.
-                lastDirectOfferAccepted = true
-
-                RuntimeLogger.log(
-                    "DASH_PRESSURE matrix executed target=($targetX, $targetY) duration=${adaptiveDuration}ms",
-                    "DEFENSE"
+            val pulse = try { RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
+            val adaptiveDuration = 42L + ((pulse?.holdStretchMs ?: 0f) * 0.08f).toLong().coerceIn(0L, 12L)
+            val ddx = targetX - defX
+            val ddy = targetY - defY
+            val ddist = hypot(ddx.toDouble(), ddy.toDouble()).toFloat()
+            if (ddist.isFinite() && ddist > 1f) {
+                val maxDrag = com.assistant.execution.DispatchBounds.maxDragPx
+                    ?: (minOf(safeWidth, safeHeight) * 0.11f)
+                val radius = ddist.coerceIn(0f, maxDrag)
+                val endX = (joystickX + (ddx / ddist) * radius).coerceIn(0f, safeWidth - 1f)
+                val endY = (joystickY + (ddy / ddist) * radius).coerceIn(0f, safeHeight - 1f)
+                val request = ExecutionRequest(
+                    source = ExecutionSource.INTERCEPTION,
+                    phase = 8,
+                    actionClass = com.assistant.runtime.ActionClass.DEFEND,
+                    engine = "OmnipotentDashPressureMatrix",
+                    startX = joystickX,
+                    startY = joystickY,
+                    endX = endX,
+                    endY = endY,
+                    duration = adaptiveDuration
                 )
+
+                if (ContributionRegistry.offer(request)) {
+                    lastMatrixTimestamp = now
+                    lastDirectOfferAccepted = true
+
+                    RuntimeLogger.log(
+                        "DASH_PRESSURE matrix executed target=($targetX, $targetY) end=($endX, $endY) duration=${adaptiveDuration}ms",
+                        "DEFENSE"
+                    )
+                }
             }
         }
 

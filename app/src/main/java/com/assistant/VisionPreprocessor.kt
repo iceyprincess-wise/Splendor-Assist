@@ -59,10 +59,6 @@ object VisionPreprocessor {
         // (default true, so default behaviour is unchanged).
         val config = VisionConfigurationEngine.current()
         if (!config.enabled) return emptyList()
-        // Phase 0 piece 3 (Rust bench harness): run the C baseline once per
-        // process on the first real frame. Returns immediately; the timed
-        // loop runs on a background thread on a copy of the frame.
-        VisionBench.maybeRunOnFrame(frame)
         var nativeFailure: Throwable? = null
         val blobCount = try {
             com.assistant.NativeBridge.nativeExtractBlobs(

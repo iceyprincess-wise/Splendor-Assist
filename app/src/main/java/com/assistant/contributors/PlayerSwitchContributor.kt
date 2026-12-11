@@ -86,8 +86,9 @@ object PlayerSwitchContributor : GameplayContributor {
     // :134/:148, AggressiveMemoryHoarding :174 "50ms gate, 20fps").
     private const val SWITCH_COOLDOWN_FRAMES = 10L // 500 ms between dispatches
     private const val VERIFY_WINDOW_FRAMES = 6L // 300 ms to see the cursor move
-    private const val MAX_SWITCH_ATTEMPTS = 3 // per target, then suppress
-    private const val AUTHORITY = 0.60f // CHOSEN: above Marking 0.55f
+    private const val MAX_SWITCH_ATTEMPTS = 3 // per target, then suppress briefly
+    private const val SUPPRESS_RESET_FRAMES = 60L // 3 s cooldown before retrying a suppressed target
+    private const val AUTHORITY = 0.78f // Competitive with off-ball DEFEND when cursor cannot engage
     private const val DURATION_HINT_MS = 40L // Marking precedent
 
     // Engagement range, referenced from the repo's own possession rule.
@@ -102,6 +103,7 @@ object PlayerSwitchContributor : GameplayContributor {
     @Volatile private var attemptsTargetId: Int? = null
     @Volatile private var attempts: Int = 0
     @Volatile private var suppressedTargetId: Int? = null
+    @Volatile private var suppressedAtFrameId: Long = -1L
     @Volatile private var lastDispatchFrameId: Long = -1L
 
     override fun fastGate(frame: RuntimeFrame): Boolean =
@@ -109,6 +111,12 @@ object PlayerSwitchContributor : GameplayContributor {
 
     override fun update(frame: RuntimeFrame) {
         try {
+            if (suppressedTargetId != null &&
+                (frame.frameId < suppressedAtFrameId || frame.frameId - suppressedAtFrameId >= SUPPRESS_RESET_FRAMES)
+            ) {
+                suppressedTargetId = null
+                suppressedAtFrameId = -1L
+            }
             val pending = pendingTargetId ?: return
             val cursor = frame.cursorId
             if (cursor == pending) {
@@ -132,6 +140,7 @@ object PlayerSwitchContributor : GameplayContributor {
                 attempts++
                 if (attempts >= MAX_SWITCH_ATTEMPTS) {
                     suppressedTargetId = pending
+                    suppressedAtFrameId = frame.frameId
                     RuntimeLogger.log(
                         "PLAYERSWITCH suppressed target=$pending " +
                             "after $attempts failed attempts",
@@ -170,7 +179,7 @@ object PlayerSwitchContributor : GameplayContributor {
             val cursorSq = distSq(cursor.x, cursor.y, frame.ballX, frame.ballY)
             if (nearSq > engageSq) return null // Best defender cannot engage yet.
             if (cursorSq <= engageSq) return null // Cursor can engage — no switch.
-            if (desired.id == suppressedTargetId) return null // 3 failures: silent.
+            if (desired.id == suppressedTargetId) return null // Cooldown suppression active.
             if (pendingTargetId != null) return null // One switch at a time.
             if (lastDispatchFrameId >= 0L && frame.frameId >= lastDispatchFrameId &&
                 frame.frameId - lastDispatchFrameId < SWITCH_COOLDOWN_FRAMES
@@ -184,6 +193,8 @@ object PlayerSwitchContributor : GameplayContributor {
             pendingTargetId = desired.id
             pendingSinceFrameId = frame.frameId
             lastDispatchFrameId = frame.frameId
+            val pulse = try { com.assistant.RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
+            val durationMs = (DURATION_HINT_MS + ((pulse?.holdStretchMs ?: 0f) * 0.15f).toLong().coerceIn(0L, 20L))
             RuntimeLogger.log(
                 "PLAYERSWITCH cursor=$cursorId -> target=${desired.id} " +
                     "attempt=${attempts + 1}" +
@@ -197,7 +208,7 @@ object PlayerSwitchContributor : GameplayContributor {
                 targetY = desired.y.coerceIn(0f, frame.captureHeight),
                 authority = AUTHORITY,
                 confidence = frame.confidence,
-                durationHintMs = DURATION_HINT_MS,
+                durationHintMs = durationMs,
                 controlSlot = 3,
                 aimOriginX = cursor.x,
                 aimOriginY = cursor.y,

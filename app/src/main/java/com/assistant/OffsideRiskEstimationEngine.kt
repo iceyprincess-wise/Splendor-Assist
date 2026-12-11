@@ -31,10 +31,16 @@ object OffsideRiskEstimationEngine {
             val receiver = lane.receiver
 
             val rx = receiver.x
-            val rvx = receiver.velocityX
+            // Multiply seconds (0.12s) by px/second (velocityXPerSecond),
+            // falling back to 20 fps conversion only if per-second velocity is unset.
+            val rvxPerSec = if (receiver.velocityXPerSecond != 0f) {
+                receiver.velocityXPerSecond
+            } else {
+                receiver.velocityX * 20f
+            }
 
             // Project receiver position 120ms into the future based on sprint momentum
-            val projectedRx = rx + (rvx * 0.12f)
+            val projectedRx = rx + (rvxPerSec * 0.12f)
 
             val risk: Float
             val isSafe: Boolean

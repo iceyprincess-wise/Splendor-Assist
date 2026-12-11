@@ -34,7 +34,7 @@ class GameplayEngineService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
         RuntimeLogger.log("GameplayEngineService started (Consolidated domain)", "ENGINE")
 
         NodeNotificationHub.attach(this, "gameplay_engine")

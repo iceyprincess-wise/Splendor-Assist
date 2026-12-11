@@ -743,40 +743,38 @@ object ControlMappingTrainer {
     private fun isGray() = kotlin.math.abs(probeBuffer[0] - probeBuffer[1]) <= 14 && kotlin.math.abs(probeBuffer[1] - probeBuffer[2]) <= 14 && probeBuffer[0] in 110..215
     private fun isBlue() = probeBuffer[2] > probeBuffer[0] + 50 && probeBuffer[2] > 140
 
-    // #153: patch luminance for the tab pills. A single pixel can sit on
-    // a text glyph or a JPEG artifact, so average 5 points (centre +
-    // 4 at +/-0.015) and return the average RGB. Null when no point
-    // probes (out of bounds / short buffer).
-    private fun probePatchRgb(b: ByteBuffer, w: Int, h: Int, stride: Int, nx: Float, ny: Float, pixelStride: Int): IntArray? {
+    private val PATCH_DX = floatArrayOf(0f, 0.015f, -0.015f, 0f, 0f)
+    private val PATCH_DY = floatArrayOf(0f, 0f, 0f, 0.015f, -0.015f)
+    private val patchRgbA = IntArray(3)
+    private val patchRgbB = IntArray(3)
+
+    private fun probePatchRgb(b: ByteBuffer, w: Int, h: Int, stride: Int, nx: Float, ny: Float, pixelStride: Int, out: IntArray): Boolean {
         var r = 0; var g = 0; var bl = 0; var n = 0
-        val offsets = arrayOf(Pair(0f, 0f), Pair(0.015f, 0f), Pair(-0.015f, 0f), Pair(0f, 0.015f), Pair(0f, -0.015f))
-        for ((dx, dy) in offsets) {
-            if (probe(b, w, h, stride, nx + dx, ny + dy, pixelStride)) {
+        for (i in PATCH_DX.indices) {
+            if (probe(b, w, h, stride, nx + PATCH_DX[i], ny + PATCH_DY[i], pixelStride)) {
                 r += probeBuffer[0]; g += probeBuffer[1]; bl += probeBuffer[2]; n++
             }
         }
-        if (n == 0) return null
-        return intArrayOf(r / n, g / n, bl / n)
+        if (n == 0) return false
+        out[0] = r / n
+        out[1] = g / n
+        out[2] = bl / n
+        return true
     }
 
-    // #153: which tab pill is highlighted. Both pills must read grayish
-    // and inside [TAB_PILL_LUM_MIN, TAB_PILL_LUM_MAX] (a menu panel over
-    // a pill reads dark background and yields UNKNOWN); then the
-    // brighter pill by more than TAB_BRIGHTNESS_GAP wins. Called on
-    // SETTINGS frames only; logs only when the tab changes.
     private fun detectConfigTab(b: ByteBuffer, w: Int, h: Int, stride: Int, pixelStride: Int) {
         val now = System.currentTimeMillis()
-        val attack = probePatchRgb(b, w, h, stride, TAB_ATTACK_NX, TAB_ATTACK_NY, pixelStride)
-        val defend = probePatchRgb(b, w, h, stride, TAB_DEFEND_NX, TAB_DEFEND_NY, pixelStride)
-        val next: ConfigTab = if (attack == null || defend == null) {
+        val hasA = probePatchRgb(b, w, h, stride, TAB_ATTACK_NX, TAB_ATTACK_NY, pixelStride, patchRgbA)
+        val hasD = probePatchRgb(b, w, h, stride, TAB_DEFEND_NX, TAB_DEFEND_NY, pixelStride, patchRgbB)
+        val next: ConfigTab = if (!hasA || !hasD) {
             ConfigTab.UNKNOWN
         } else {
-            val aLum = (attack[0] + attack[1] + attack[2]) / 3
-            val dLum = (defend[0] + defend[1] + defend[2]) / 3
+            val aLum = (patchRgbA[0] + patchRgbA[1] + patchRgbA[2]) / 3
+            val dLum = (patchRgbB[0] + patchRgbB[1] + patchRgbB[2]) / 3
             lastAttackLum = aLum
             lastDefendLum = dLum
-            val aGray = kotlin.math.abs(attack[0] - attack[1]) <= 20 && kotlin.math.abs(attack[1] - attack[2]) <= 20
-            val dGray = kotlin.math.abs(defend[0] - defend[1]) <= 20 && kotlin.math.abs(defend[1] - defend[2]) <= 20
+            val aGray = kotlin.math.abs(patchRgbA[0] - patchRgbA[1]) <= 20 && kotlin.math.abs(patchRgbA[1] - patchRgbA[2]) <= 20
+            val dGray = kotlin.math.abs(patchRgbB[0] - patchRgbB[1]) <= 20 && kotlin.math.abs(patchRgbB[1] - patchRgbB[2]) <= 20
             when {
                 !aGray || !dGray -> ConfigTab.UNKNOWN
                 aLum !in TAB_PILL_LUM_MIN..TAB_PILL_LUM_MAX || dLum !in TAB_PILL_LUM_MIN..TAB_PILL_LUM_MAX -> ConfigTab.UNKNOWN
@@ -813,7 +811,7 @@ object ControlMappingTrainer {
             lastTabLogged = stable
             try {
                 com.assistant.diagnostic.RuntimeLogger.log(
-                    "TRAINING-TAB tab=$stable attackLum=${if (attack == null) "?" else (attack[0] + attack[1] + attack[2]) / 3} defendLum=${if (defend == null) "?" else (defend[0] + defend[1] + defend[2]) / 3}",
+                    "TRAINING-TAB tab=$stable attackLum=${if (!hasA) "?" else (patchRgbA[0] + patchRgbA[1] + patchRgbA[2]) / 3} defendLum=${if (!hasD) "?" else (patchRgbB[0] + patchRgbB[1] + patchRgbB[2]) / 3}",
                     "TRAINER"
                 )
             } catch (_: Throwable) { }
@@ -898,12 +896,12 @@ object ControlMappingTrainer {
     // UNVERIFIED: an in-match frame must still classify NOT SETTINGS —
     // no in-match reference frame was available (acceptance check).
     private fun pillPairPresent(b: ByteBuffer, w: Int, h: Int, stride: Int, pixelStride: Int): Boolean {
-        val attack = probePatchRgb(b, w, h, stride, TAB_ATTACK_NX, TAB_ATTACK_NY, pixelStride) ?: return false
-        val defend = probePatchRgb(b, w, h, stride, TAB_DEFEND_NX, TAB_DEFEND_NY, pixelStride) ?: return false
-        val aLum = (attack[0] + attack[1] + attack[2]) / 3
-        val dLum = (defend[0] + defend[1] + defend[2]) / 3
-        val aGray = kotlin.math.abs(attack[0] - attack[1]) <= 20 && kotlin.math.abs(attack[1] - attack[2]) <= 20
-        val dGray = kotlin.math.abs(defend[0] - defend[1]) <= 20 && kotlin.math.abs(defend[1] - defend[2]) <= 20
+        if (!probePatchRgb(b, w, h, stride, TAB_ATTACK_NX, TAB_ATTACK_NY, pixelStride, patchRgbA)) return false
+        if (!probePatchRgb(b, w, h, stride, TAB_DEFEND_NX, TAB_DEFEND_NY, pixelStride, patchRgbB)) return false
+        val aLum = (patchRgbA[0] + patchRgbA[1] + patchRgbA[2]) / 3
+        val dLum = (patchRgbB[0] + patchRgbB[1] + patchRgbB[2]) / 3
+        val aGray = kotlin.math.abs(patchRgbA[0] - patchRgbA[1]) <= 20 && kotlin.math.abs(patchRgbA[1] - patchRgbA[2]) <= 20
+        val dGray = kotlin.math.abs(patchRgbB[0] - patchRgbB[1]) <= 20 && kotlin.math.abs(patchRgbB[1] - patchRgbB[2]) <= 20
         return aGray && dGray && aLum in TAB_PILL_LUM_MIN..TAB_PILL_LUM_MAX && dLum in TAB_PILL_LUM_MIN..TAB_PILL_LUM_MAX
     }
 
@@ -915,17 +913,13 @@ object ControlMappingTrainer {
         val backBlue = probe(buffer, w, h, rowStride, BACK_NX, BACK_NY, pixelStride) && isBlue()
         var green = 0
         for (s in SLOTS) {
-            // D7: probe the resolved centre (measured geometry in
-            // landscape; trained arrays in portrait).
             val (cx, cy) = d7SlotCenter(s.id, w, h)
             if (probe(buffer, w, h, rowStride, cx, cy, pixelStride) && isGreen()) green++
         }
         val joyGray = probe(buffer, w, h, rowStride, JOY_NX, JOY_NY, pixelStride) && (isGray() || isGreen())
-        // #159: pill-pair entry (see pillPairPresent). SETTINGS is checked
-        // BEFORE IN_MATCH so the config page can no longer fall through
-        // to the in-match branch (which also ran the maxDrag probe and
-        // kept dispatching in fx0x while the config page was up).
-        val pillsPresent = pillPairPresent(buffer, w, h, rowStride, pixelStride)
+        val pillsPresent = if (green >= 2 && !(tabGray && backBlue)) {
+            pillPairPresent(buffer, w, h, rowStride, pixelStride)
+        } else false
         val next = when {
             tabGray && backBlue || pillsPresent && green >= 2 -> UiMode.SETTINGS
             green >= 2 && joyGray -> UiMode.IN_MATCH

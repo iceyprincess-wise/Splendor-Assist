@@ -64,7 +64,8 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
         // SPLENDOR_POLL_FIX: Aligned poll rate from aggressive 2ms wakeup to 16ms frame boundary
         // No68-H-D10: 9L, not 8.33 — a Long-ms poll cannot express 8.33ms;
         // 9ms is the ceiling of the 8.33ms event-wake backstop.
-        private const val BUS_POLL_RATE_MS = 9L // ceil of the 8.33ms event-wake backstop
+        private const val BUS_POLL_RATE_MS = 9L // active stroke / non-empty queue cadence
+        private const val BUS_IDLE_POLL_RATE_MS = 50L // idle backstop (woken immediately via CentralExecutionBus.onSubmitWake)
         private const val DISPATCH_RATE_WINDOW_MS = 10_000L
     }
 
@@ -564,25 +565,20 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
             RuntimeLogger.log("Bus execution FATAL ${e::class.simpleName}: ${e.message}", "SMART_ASSIST")
         }
 
-        busHandler.postDelayed(this, BUS_POLL_RATE_MS)
+        val nextDelay = if (isDispatching || CentralExecutionBus.pendingCount() > 0) BUS_POLL_RATE_MS else BUS_IDLE_POLL_RATE_MS
+        busHandler.postDelayed(this, nextDelay)
         }
     }
 
+    private fun wakeBusConsumer() {
+        if (!busConsumerAlive || !::busHandler.isInitialized) return
+        try {
+            busHandler.removeCallbacks(busRunnable)
+            busHandler.post(busRunnable)
+        } catch (_: Throwable) { }
+    }
+
     override fun onServiceConnected() {
-        // TOUCH-MASK-FORCE (2026-11-24, PROVEN by elimination): the system
-        // never delivered TYPE_TOUCH_INTERACTION_START/END on Ed's phone --
-        // the touch types entered the XML after the service was first
-        // enabled, and the system-cached event mask was never refreshed by
-        // app updates. Re-assert the mask on EVERY bind so a stale cached
-        // mask cannot starve UserTouchState again. Values mirror
-        // accessibility_service_config.xml exactly (no flags attribute
-        // declared there, so flags stays at its default 0).
-        // CI #64-#68 fix: canRetrieveWindowContent is a getter-only
-        // val and canPerformGestures does not exist (javap, API 34/36);
-        // capabilities live only in the XML config. Mutate the
-        // EFFECTIVE info so both capabilities ride along untouched —
-        // a fresh info would carry capabilities 0. Null skips (the
-        // watchdog backstops on its 5 s cycle).
         try {
             serviceInfo?.let { info ->
                 info.eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
@@ -605,11 +601,13 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
         }
 
         AccessibilitySurvivalEngine.getInstance(this).protect()
-        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
 
-        busThread = HandlerThread("SmartAssistBus", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
+        // Use MORE_FAVORABLE (-1) instead of URGENT_DISPLAY (-8) so dispatch stays
+        // snappy without preempting eFootball's RenderThread/UI threads.
+        busThread = HandlerThread("SmartAssistBus", Process.THREAD_PRIORITY_MORE_FAVORABLE).apply { start() }
         busHandler = Handler(busThread.looper)
         busConsumerAlive = true
+        CentralExecutionBus.onSubmitWake = { wakeBusConsumer() }
 
         dispatcher = ActiveGestureController(this)
         globalInstance = this
@@ -807,17 +805,15 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
             if (::busThread.isInitialized) {
                 try { busThread.quitSafely() } catch (_: Throwable) { }
             }
-            busThread = HandlerThread("SmartAssistBus", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
+            busThread = HandlerThread("SmartAssistBus", Process.THREAD_PRIORITY_MORE_FAVORABLE).apply { start() }
             busHandler = Handler(busThread.looper)
             busConsumerAlive = true
+            CentralExecutionBus.onSubmitWake = { wakeBusConsumer() }
             globalInstance = this
             RuntimeCoordinator.attachExecutionLoop(
                 start = { busHandler.post(busRunnable) },
                 stop = { stopExecutionLoop() }
             )
-            // The coordinator re-enables the bus through its normal G5
-            // path (bus start + startExecutionLoop post); this method
-            // never touches CentralExecutionBus directly.
             RuntimeCoordinator.reportAccessibilityReady()
             true
         } catch (_: Throwable) { false }
@@ -825,6 +821,7 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
 
     private fun stopExecutionLoop(clearInstance: Boolean = true) {
         busConsumerAlive = false
+        CentralExecutionBus.onSubmitWake = null
         if (::busHandler.isInitialized) {
             busHandler.removeCallbacks(busRunnable)
         }

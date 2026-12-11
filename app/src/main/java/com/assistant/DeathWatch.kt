@@ -42,7 +42,7 @@ object DeathWatch {
     // cause excessive Binder IPC to ActivityManager and Disk I/O. 15s is plenty 
     // accurate to detect LMK/ANR/SIGSEGV while drastically reducing CPU wakeups 
     // and GC pressure during eFootball 2027 15fps/30fps gameplay.
-    private const val HEARTBEAT_MS = 15000L
+    private const val HEARTBEAT_MS = 30000L
 
     @Volatile private var installed = false
     @Volatile private var appContext: Context? = null
@@ -67,13 +67,7 @@ object DeathWatch {
     fun lastHeartbeatFailure(): Throwable? = lastHeartbeatFailure
 
     // AGENT PROMOTION (piece 2): read-back for the in-app agent's
-    // InvestigateLastDeath action. Returns the last death block
-    // written by reportDeath() at this restart, with its verdict
-    // signature and how many death blocks in the report share that
-    // signature (recurrence count). Null when no death block exists.
-    // The report file is rotation-capped at 256KB, so the read is
-    // bounded. The caller (AgentDecisionPolicy) owns the freshness
-    // check — a block detected long before this restart is stale.
+    // InvestigateLastDeath action.
     @JvmStatic
     fun readLastDeath(): CrashBundleAssembler.LastDeath? {
         return try {
@@ -85,11 +79,6 @@ object DeathWatch {
         }
     }
 
-    // AGENT PROMOTION (piece 2): a leftover java-crash marker means a
-    // Java crash was recorded but its death report was never consumed
-    // (reportDeath() deletes the marker when it reports a java crash,
-    // so a marker present after install() is stale evidence, not the
-    // current session's). Best-effort boolean for the crash bundle.
     @JvmStatic
     fun javaCrashMarkerExists(): Boolean {
         return try {
@@ -141,25 +130,15 @@ object DeathWatch {
                     Thread.sleep(HEARTBEAT_MS)
                     beat(c, "ALIVE")
                 } catch (t: Throwable) {
-                    // SPLENDOR_P11_D2: never exit silently. Log the failure
-                    // and keep beating; a lone watcher death must not go
-                    // unnoticed while the process lives. (No in-repo code
-                    // interrupts this thread, and beat() already swallows its
-                    // own failures, so this is a safety net, not an expected
-                    // event — but the old silent return@Thread made even a
-                    // real exit invisible.)
                     android.util.Log.e("DeathWatch", "deathwatch heartbeat loop failed, continuing", t)
                 }
             }
         }
         t.isDaemon = true
+        t.priority = Thread.MIN_PRIORITY
         t.name = "deathwatch"
         watcherThread = t
         try { t.start() } catch (t: Throwable) { android.util.Log.e("DeathWatch", "watcher thread failed to start, DeathWatch NOT armed", t); return }
-        // SPLENDOR_P11_D3: installed only after the watcher thread actually
-        // started. The old early assignment meant a start failure left
-        // installed=true forever, so a later install() returned immediately
-        // and DeathWatch was never armed for the process lifetime.
         installed = true
 
         log("DeathWatch armed proc=" + procName + " pid=" + pidStr +
@@ -172,25 +151,15 @@ object DeathWatch {
         val m = marker ?: return
         try {
             val memStr = memory(c)
-            // UPGRADE: Use cached prefix and US_ASCII to skip UTF-8 encoding overhead.
             val text = "$state|$beatPrefix${System.currentTimeMillis()}|$memStr"
-            
-            // SPLENDOR_P12_B9_ATOMIC: truncating the marker in place left a
-            // 0-byte/partial marker if the process died mid-write. Write to
-            // a temp file, fsync, then atomically rename; a failed rename
-            // leaves the previous beat intact.
             val tmp = File(m.parentFile, m.name + ".tmp")
             FileOutputStream(tmp, false).use { fos ->
                 fos.write(text.toByteArray(Charsets.US_ASCII))
-                fos.fd.sync()
+                if (state == "START") {
+                    fos.fd.sync()
+                }
             }
             tmp.renameTo(m)
-            // Item 17 (Letter D, D2-F03): lastHeartbeatFailure() had
-            // zero readers — the stored failure is now consumed here:
-            // the first good beat after a failure logs the recovery
-            // (and clears it), so a storage outage and its recovery
-            // are both visible in the log instead of the failure
-            // sitting unread in a field.
             val prevFailure = lastHeartbeatFailure()
             if (prevFailure != null) {
                 lastHeartbeatFailure = null
@@ -198,10 +167,6 @@ object DeathWatch {
                     prevFailure.javaClass.simpleName + ": " + prevFailure.message)
             }
         } catch (t: Throwable) {
-            // SPLENDOR_P11_D1: a failed beat used to vanish silently, so a
-            // storage outage looked exactly like a process death. Keep the
-            // last failure for diagnostics and log it to logcat (not
-            // RuntimeLogger, which needs the same storage) at most once a minute.
             lastHeartbeatFailure = t
             val now = System.currentTimeMillis()
             if (now - lastHeartbeatFailureLogMs > 60_000L) {
@@ -211,11 +176,20 @@ object DeathWatch {
         }
     }
 
-    /** returns "availMB|lowMemory|thresholdMB" */
+    /** returns "availMB|lowMemory|thresholdMB" and refreshes main-process memory recovery */
     private fun memory(c: Context): String = try {
         val am = c.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val info = ActivityManager.MemoryInfo()
         am.getMemoryInfo(info)
+        if (procName == c.packageName) {
+            try {
+                MemoryCaptureGateEngine.refreshMemoryRecovery(
+                    info.availMem,
+                    info.threshold,
+                    info.lowMemory
+                )
+            } catch (_: Throwable) { }
+        }
         val avail = (info.availMem / 1048576L).toString()
         val thresh = (info.threshold / 1048576L).toString()
         "$avail|${info.lowMemory}|$thresh"

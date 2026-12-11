@@ -103,14 +103,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 object EngineLogger {
 
     private const val FILE_NAME = "engine.log"
-    private const val POLL_MS = 2_000L
+    private const val POLL_MS = 5_000L
     private const val MAX_BYTES = 2L * 1024L * 1024L
+    private const val ROTATE_CHECK_POLLS = 20
 
     private val running = AtomicBoolean(false)
     private val started = AtomicBoolean(false)
 
     @Volatile private var writer: BufferedWriter? = null
     @Volatile private var file: File? = null
+    @Volatile private var thread: Thread? = null
+    private var pollsSinceRotateCheck = 0
 
     // Logger-observed state: last contribution seen per engine + last-act ms.
     private val prevSeen = ConcurrentHashMap<String, ObservedContribution>()
@@ -120,7 +123,7 @@ object EngineLogger {
 
     private fun ts(nowMs: Long): String = synchronized(timeFmt) { timeFmt.format(Date(nowMs)) }
 
-    private val thread = Thread({
+    private fun createLoggerThread(): Thread = Thread({
         while (running.get()) {
             try {
                 pollOnce()
@@ -142,7 +145,7 @@ object EngineLogger {
 
     fun isRunning(): Boolean = running.get()
 
-    /** Idempotent. Safe to call twice; second call is a no-op. */
+    /** Idempotent. Safe to call twice or after stop(). */
     fun start(): Boolean {
         if (!started.compareAndSet(false, true)) return false
         return try {
@@ -150,10 +153,14 @@ object EngineLogger {
             file = f
             rotateIfNeeded(f)
             writer = BufferedWriter(FileWriter(f, true), 8192)
+            pollsSinceRotateCheck = 0
             running.set(true)
-            thread.start()
+            val t = createLoggerThread()
+            thread = t
+            t.start()
             true
         } catch (_: Throwable) {
+            running.set(false)
             started.set(false)
             false
         }
@@ -161,21 +168,35 @@ object EngineLogger {
 
     fun stop() {
         running.set(false)
-        thread.interrupt()
+        thread?.interrupt()
+        thread = null
         started.set(false)
     }
 
-    private fun rotateIfNeeded(f: File) {
-        try {
+    private fun rotateIfNeeded(f: File): Boolean {
+        return try {
             if (f.exists() && f.length() > MAX_BYTES) {
                 val old = File(f.parent, "$FILE_NAME.1")
                 if (old.exists()) old.delete()
                 f.renameTo(old)
+            } else {
+                false
             }
-        } catch (_: Throwable) { }
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun pollOnce() {
+        val f = file
+        if (f != null && ++pollsSinceRotateCheck >= ROTATE_CHECK_POLLS) {
+            pollsSinceRotateCheck = 0
+            if (f.exists() && f.length() > MAX_BYTES) {
+                try { writer?.flush(); writer?.close() } catch (_: Throwable) { }
+                rotateIfNeeded(f)
+                writer = try { BufferedWriter(FileWriter(f, true), 8192) } catch (_: Throwable) { null }
+            }
+        }
         val w = writer ?: return
         val nowMs = System.currentTimeMillis()
         val names = GameplayEngineRegistry.getRegisteredNames()
@@ -187,11 +208,6 @@ object EngineLogger {
         val sb = StringBuilder()
         for (name in names.sorted()) {
             val c = snapshot[name]
-            // DETAIL LOCK: every EngineContribution field, verbatim — the
-            // row shows the engine's own truth (see EngineLogRow). A
-            // contribution that changes ONLY its target point now counts
-            // as a change (data-class equality covers all fields), so a
-            // new cross target writes a new row.
             val cur = c?.let {
                 ObservedContribution(
                     engine = it.engine,
@@ -213,8 +229,6 @@ object EngineLogger {
             }
             val prev = prevSeen[name]
             val last = lastActMs[name] ?: 0L
-            // registryLastActMs = null today: the registry stamps no time
-            // (see class KDoc + report). Classifier then uses change-seen.
             val (state, newLast) = EngineStateClassifier.classify(prev, cur, nowMs, last, null)
             if (cur != null) prevSeen[name] = cur
             if (newLast != last) lastActMs[name] = newLast
@@ -223,13 +237,8 @@ object EngineLogger {
                 EngineState.IDLE -> idle++
                 EngineState.UNKNOWN -> unknown++
             }
-            // Change-only rows: an IDLE engine that did not change writes
-            // nothing. A first sighting and every change writes one row.
             val changed = cur != null && (prev == null || cur != prev)
             if (changed || state == EngineState.UNKNOWN && prev == null && cur == null) {
-                // UNKNOWN rows are written once per engine (first poll only):
-                // after the first UNKNOWN row, prevSeen stays absent but we
-                // must not spam one per poll — guard with lastActMs marker.
                 if (cur == null && lastActMs.putIfAbsent(name, -1L) != null) {
                     // already reported UNKNOWN once; skip.
                 } else {
@@ -241,7 +250,6 @@ object EngineLogger {
                 }
             }
         }
-        // One summary line per poll: the whole fleet in one row.
         val cycles = GameplayEngineRegistry.collectCycleCount()
         sb.append("ENGINE SUMMARY ").append(ts(nowMs))
             .append(" cycles=").append(cycles)

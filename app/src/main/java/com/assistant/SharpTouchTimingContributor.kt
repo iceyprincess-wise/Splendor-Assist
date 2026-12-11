@@ -65,21 +65,24 @@ object SharpTouchTimingContributor : GameplayContributor {
             return null
         }
 
+        val goalAhead = frame.goalDetected &&
+            (frame.attackDirection == 0 || (frame.goalCenterX - frame.ballX) * frame.attackDirection > 0f)
         val action = when {
-            frame.hasBall && frame.goalDetected -> ActionClass.SHOT
+            frame.hasBall && goalAhead -> ActionClass.SHOT
             frame.hasBall -> ActionClass.PASS
             else -> ActionClass.DEFEND
         }
 
-        // No68-I-D12: same class as No68-I-D1 — a SHOT must aim at the goal,
-        // not at the pass target or the ball.
-        // No68-I-D43 (reconstruction fix): the first tracer's D12 applied the
-        // goal-centre aim whenever goalDetected, including DEFEND frames
-        // (!hasBall), where the target must stay the ball — a DEFEND drag
-        // toward the goal centre sends the defender goal-side instead of to
-        // the ball. Gate the goal aim on the action actually being SHOT.
-        val targetX = if (action == ActionClass.SHOT) frame.goalCenterX else if (frame.passTargetX > 0f) frame.passTargetX else frame.ballX
-        val targetY = if (action == ActionClass.SHOT) frame.goalCenterY else if (frame.passTargetY > 0f) frame.passTargetY else frame.ballY
+        val targetX = when (action) {
+            ActionClass.SHOT -> frame.goalCenterX
+            ActionClass.PASS -> if (frame.passTargetX > 0f) frame.passTargetX else frame.ballX
+            else -> frame.ballX
+        }
+        val targetY = when (action) {
+            ActionClass.SHOT -> frame.goalCenterY
+            ActionClass.PASS -> if (frame.passTargetY > 0f) frame.passTargetY else frame.ballY
+            else -> frame.ballY
+        }
 
         return EngineContribution(
             engine = engineName,
@@ -88,7 +91,8 @@ object SharpTouchTimingContributor : GameplayContributor {
             targetY = targetY,
             authority = result.timingAuthority,
             confidence = frame.confidence,
-            durationHintMs = (result.optimalFrameOffset * 16L).coerceAtLeast(16L)
+            durationHintMs = (result.optimalFrameOffset * 16L).coerceAtLeast(16L),
+            targetEntityId = if (action == ActionClass.DEFEND) activePlayer.id else null
         )
     }
 }

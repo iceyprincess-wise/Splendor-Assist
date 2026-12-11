@@ -49,11 +49,18 @@ object TrueThroughPassContributor : GameplayContributor {
     // is modelled in OffsideRiskEstimationEngine, not consulted here;
     // the gate should consult it before it is ever turned on.
     @Volatile
-    var offsideGateEnabled: Boolean = false
+    var offsideGateEnabled: Boolean = true
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && frame.hasBall && frame.throughLaneViable &&
+            (autonomousEnabled || frame.throughPressed)
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
-        if (!autonomousEnabled) return null
         if (!frame.trusted || !frame.hasBall || !frame.throughLaneViable) return null
+        if (!autonomousEnabled) {
+            if (!frame.throughPressed) return null
+            if (ThroughPassSanitizerGateway.lastSanitizedFrameId == frame.frameId) return null
+        }
 
         // Nearest teammate entity to the frame's through receiver point.
         // Exclude the keeper: a through ball is never played to him.
@@ -65,22 +72,30 @@ object TrueThroughPassContributor : GameplayContributor {
                 dx * dx + dy * dy
             } ?: return null
 
-        // Predicted point = receiver + the B9 direction-aware lead
-        // already on the frame (throughLeadX/Y).
-        val predictedX = frame.throughReceiverX + frame.throughLeadX
-        val predictedY = frame.throughReceiverY + frame.throughLeadY
+        // Embedded per-engine latency & congestion adaptation (no separate perf engine).
+        val pulse = try { RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
+        val extraLeadSec = (pulse?.forwardLeadMs?.coerceIn(0L, 100L) ?: 0L) / 1000f
 
-        // LIGHTWEIGHT-2E (3): offside gate — refuse a through ball
-        // landing beyond the line (when the gate is on AND the line
-        // is set; 0f means unset, gate passes).
-        // LIGHTWEIGHT-2E2 (2d): shoulder-run consultation — the gate
-        // refuses only a receiver ALREADY beyond the line before release
-        // (OffsideRiskEstimationEngine: the rx > line branch, risk
-        // 0.70-1.0, unsafe). A receiver currently onside
-        // (throughReceiverX <= line) sprinting onto the pass is the
-        // shoulder-run window (risk 0.45f, safe) — the predicted landing
-        // beyond the line is the sprint-through, not an offside offence.
-        if (offsideGateEnabled && frame.offsideLineX > 0f && predictedX > frame.offsideLineX && frame.throughReceiverX > frame.offsideLineX) return null
+        // Predicted point = receiver + B9 direction-aware lead + pipeline latency lead.
+        val predictedX = frame.throughReceiverX + frame.throughLeadX + target.velocityXPerSecond * extraLeadSec
+        val predictedY = frame.throughReceiverY + frame.throughLeadY + target.velocityYPerSecond * extraLeadSec
+
+        // Direction-aware offside gate (supports both +x and -x attack halves):
+        // refuses only a receiver ALREADY beyond the last-defender line before release
+        // (preserving the legal shoulder-run window where receiver starts onside).
+        if (offsideGateEnabled && frame.offsideLineX > 0f) {
+            val attackingLeft = frame.attackDirection < 0
+            val offsideAlready = if (attackingLeft) {
+                predictedX < frame.offsideLineX && frame.throughReceiverX < frame.offsideLineX
+            } else {
+                predictedX > frame.offsideLineX && frame.throughReceiverX > frame.offsideLineX
+            }
+            if (offsideAlready) return null
+        }
+
+        val durationMs = 60L + ((pulse?.holdStretchMs ?: 0f) * 0.12f).toLong().coerceIn(0L, 18L)
+        val authority = (if (frame.bestLaneConfidence > 0f) frame.bestLaneConfidence else frame.confidence)
+            .coerceIn(0.35f, 1f)
 
         return EngineContribution(
             engine = engineName,
@@ -89,9 +104,9 @@ object TrueThroughPassContributor : GameplayContributor {
             targetY = predictedY,
             mode = PassMode.THROUGH_SPACE,
             targetEntityId = target.id,
-            authority = frame.bestLaneConfidence,
+            authority = authority,
             confidence = frame.confidence,
-            durationHintMs = 60L
+            durationHintMs = durationMs
         )
     }
 }

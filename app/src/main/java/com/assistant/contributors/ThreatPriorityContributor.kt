@@ -22,6 +22,18 @@ object ThreatPriorityContributor : GameplayContributor {
     private var decisionFailureCount = 0
     private var gateFailureCount = 0
 
+    // Per-frame cache: ThreatPriority, KeeperBias, PanicSave and related
+    // contributors all query decisionOf(frame) for the exact same frame.
+    private var cachedFrameId: Long = Long.MIN_VALUE
+    private var cachedBallX: Float = Float.NaN
+    private var cachedBallY: Float = Float.NaN
+    private var cachedDensity: Float = Float.NaN
+    private var cachedConfidence: Float = Float.NaN
+    private var cachedDecision: ThreatDecision? = null
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && InterceptionRuntimeRegistry.enabled && frame.confidence >= 0.05f
+
     internal fun zoneOf(frame: RuntimeFrame): ThreatZone {
         val w = if (frame.captureWidth > 0f) frame.captureWidth
             else com.assistant.vision.CameraProfile.captureWidthOrFallback()
@@ -58,36 +70,46 @@ object ThreatPriorityContributor : GameplayContributor {
         }
     }
 
+    @Synchronized
     internal fun decisionOf(frame: RuntimeFrame): ThreatDecision? {
-        val threat = threatOf(frame)
-        if (threat == ThreatType.NONE) return null
-        // F38-D4: SPLENDOR_P10_ZONE_LOG removed — the experiment is
-        // decided. The 2026-11-16 live session (8,018 zoneOf/detect
-        // pairs, goalCX at the X ends) proved Model X: the goal sits at
-        // an X end of the frame. ThreatZoneEngine.detect() is KEPT
-        // unchanged: its only remaining caller is the GK scan strip
-        // (OmnipotentGoalkeeperEngine), which feeds it gauge-animation
-        // pixels in the bottom 25% of the frame, not ball position.
-        val p10Zone = zoneOf(frame)
-        return try {
-            ThreatPriorityEngine.evaluate(
-                threat,
-                p10Zone,
-                frame.ballX.toInt(),
-                frame.ballY.toInt(),
-                frame.captureWidth.toInt().takeIf { it > 0 }
-                    ?: com.assistant.vision.CameraProfile.captureWidthOrFallback().toInt(),
-                frame.captureHeight.toInt().takeIf { it > 0 }
-                    ?: com.assistant.vision.CameraProfile.captureHeightOrFallback().toInt(),
-                // Q68-86 (batch 5b — D15): live ball trajectory speed so
-                // LONG_BALL is trajectory-gated, not a catch-all.
-                com.assistant.BallTrajectoryPredictor.current().speed
-            )
-        } catch (_: Throwable) {
-            decisionFailureCount += 1
-            if (decisionFailureCount % 50 == 1) RuntimeLogger.log("ThreatPriority decisionOf failed x$decisionFailureCount", "THREAT")
-            null
+        if (frame.frameId == cachedFrameId &&
+            frame.ballX == cachedBallX &&
+            frame.ballY == cachedBallY &&
+            frame.defenderDensity == cachedDensity &&
+            frame.confidence == cachedConfidence
+        ) {
+            return cachedDecision
         }
+        val threat = threatOf(frame)
+        val computed = if (threat == ThreatType.NONE) {
+            null
+        } else {
+            val p10Zone = zoneOf(frame)
+            try {
+                ThreatPriorityEngine.evaluate(
+                    threat,
+                    p10Zone,
+                    frame.ballX.toInt(),
+                    frame.ballY.toInt(),
+                    frame.captureWidth.toInt().takeIf { it > 0 }
+                        ?: com.assistant.vision.CameraProfile.captureWidthOrFallback().toInt(),
+                    frame.captureHeight.toInt().takeIf { it > 0 }
+                        ?: com.assistant.vision.CameraProfile.captureHeightOrFallback().toInt(),
+                    com.assistant.BallTrajectoryPredictor.current().speed
+                )
+            } catch (_: Throwable) {
+                decisionFailureCount += 1
+                if (decisionFailureCount % 50 == 1) RuntimeLogger.log("ThreatPriority decisionOf failed x$decisionFailureCount", "THREAT")
+                null
+            }
+        }
+        cachedFrameId = frame.frameId
+        cachedBallX = frame.ballX
+        cachedBallY = frame.ballY
+        cachedDensity = frame.defenderDensity
+        cachedConfidence = frame.confidence
+        cachedDecision = computed
+        return computed
     }
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {

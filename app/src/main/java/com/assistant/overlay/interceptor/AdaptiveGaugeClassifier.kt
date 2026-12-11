@@ -142,6 +142,7 @@ object AdaptiveGaugeClassifier {
     @Volatile private var model: Array<GaugeClass> = seedModel()
     @Volatile private var loaded: Boolean = false
     @Volatile private var learnedSamples: Int = 0
+    @Volatile private var cachedRgbRules: FloatArray? = null
 
     /** Model evidence: 0.5 on the seed, 1.0 after CONFIDENCE_SAMPLES hits. */
     fun confidence(): Float =
@@ -242,6 +243,7 @@ object AdaptiveGaugeClassifier {
             target.s = clampSvDrift(target.seedS, target.s + (s - target.s) * LEARN_ALPHA)
             target.v = clampSvDrift(target.seedV, target.v + (v - target.v) * LEARN_ALPHA)
             learnedSamples++
+            cachedRgbRules = null
             saveModel()
         } catch (_: Throwable) {
             // Fail open: the in-memory model is unchanged-or-bounded either way.
@@ -254,6 +256,7 @@ object AdaptiveGaugeClassifier {
         model = seedModel()
         learnedSamples = 0
         loaded = true
+        cachedRgbRules = null
         try {
             SplendorStorageRoot.file(MODEL_FILE).delete()
         } catch (_: Throwable) {
@@ -290,57 +293,15 @@ object AdaptiveGaugeClassifier {
      * W-Native (Phase 2): export the CURRENT (learned) model as the flat
      * RGB rule array native_shot_scan expects — 7 floats per class, in
      * the classifier's check order (WHITE, PURPLE, GREEN, RED, ORANGE,
-     * YELLOW): [rLo, rHi, gLo, gHi, bLo, bHi, score]. Six rules, 42
-     * floats, always <= SHOT_SCAN_MAX_RULES (16). The export reads the
-     * live learned centres, never the seeds, so a model that has learned
-     * from confirmed hits is what the native scan runs.
-     *
-     * HSV -> RGB TRANSLATION. Each class's Kotlin rule is a rectangular
-     * box in HSV: H in [h - hueTol, h + hueTol] (circular), S and V in
-     * [centre - 0.25, centre + 0.25] clamped to [0, 1] — exactly the
-     * normalisedDistance <= 1 test. The C rule needs the axis-aligned
-     * RGB bounding box of that HSV box's image. That box is computed
-     * EXACTLY (not by corner sampling alone): within one 60-degree hue
-     * sector, each RGB channel is multilinear in (H, S, V), so a channel
-     * attains its extremes at a vertex of the box-sector polytope, and
-     * those vertices are either box corners or sector-boundary crossings
-     * (H = 60k) with S and V at their extremes. rgbBoundsFor samples
-     * exactly that set: the hue interval's endpoints plus every 60-degree
-     * boundary inside it, each at the four (S, V) corners.
-     *
-     * CONSERVATIVENESS: the RGB bounding box is a SUPERSET of the HSV
-     * box's image — it contains RGB points whose HSV lies outside the
-     * box (the box corners are not themselves in the image). So the C
-     * rule can match a pixel the Kotlin rule rejects (false positive),
-     * but NEVER rejects a pixel the Kotlin rule accepts (no false
-     * negative). That is the safe direction, and it is why the OGE
-     * native path re-verifies a native hit with matchScore() and falls
-     * back to the full Kotlin scan on a rejected hit — while a native
-     * MISS is a true miss (no Kotlin pixel could match) and skips the
-     * Kotlin scan.
-     *
-     * SCORES: every rule's score is 1.0f. C picks the highest-score
-     * matching rule, ties to the lowest index — with all scores equal
-     * that reproduces the classifier's check order exactly (first
-     * matching class in model order wins, as in match()). A per-rule
-     * constant would be arbitrary (every class centre scores 1.0 by
-     * construction); the real per-pixel score comes from matchScore().
-     *
-     * WHITE: the WHITE rule is not an HSV box — it is s <= 0.15 and
-     * v >= 0.72, hue ignored. Its RGB image is bounded below by
-     * min >= 0.85 * 0.72 * 255 = 156.06 on every channel (s <= 0.15
-     * forces min >= 0.85 * max, v >= 0.72 forces max >= 183.6), so the
-     * WHITE rule is [156, 255] on all three channels. This is the
-     * loosest box of the six — it also contains light pastels such as
-     * (255, 191, 191), which David's verification showed the HSV rule
-     * rejects — so WHITE native hits are the most likely to fail the
-     * matchScore() re-verification and fall back to the Kotlin scan.
-     * That fallback is the correctness guarantee; the cost is one
-     * wasted C scan on such frames, never a wrong hit.
+     * YELLOW): [rLo, rHi, gLo, gHi, bLo, bHi, score]. Cached and
+     * invalidated only when learn()/reset()/ensureLoaded() updates the model,
+     * eliminating per-frame FloatArray/ArrayList/Triple allocations on the
+     * 20 fps scan hot path.
      */
     @Synchronized
     fun exportRgbRules(): FloatArray {
         ensureLoaded()
+        cachedRgbRules?.let { return it }
         val out = FloatArray(model.size * 7)
         for ((i, cls) in model.withIndex()) {
             val bounds = rgbBoundsFor(cls)
@@ -353,6 +314,7 @@ object AdaptiveGaugeClassifier {
             out[base + 5] = bounds[5]
             out[base + 6] = 1.0f
         }
+        cachedRgbRules = out
         return out
     }
 
@@ -545,10 +507,14 @@ object AdaptiveGaugeClassifier {
                 cls.v = clampSvDrift(cls.seedV, v)
                 anyValid = true
             }
-            if (anyValid) model = parsed
+            if (anyValid) {
+                model = parsed
+                cachedRgbRules = null
+            }
         } catch (_: Throwable) {
             // Storage unavailable / corrupt / not ready: keep the seed model.
             model = seedModel()
+            cachedRgbRules = null
         }
     }
 

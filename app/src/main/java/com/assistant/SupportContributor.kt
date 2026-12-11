@@ -11,9 +11,13 @@ object SupportContributor : GameplayContributor {
     override val engineName = "Support"
     override val capabilities = setOf(EngineCapability.SUPPORT, EngineCapability.MOVEMENT)
 
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && frame.hasBall && frame.viableLaneCount > 0
+
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
-        // off-ball support run: fire when a TEAMMATE has the ball, not us
-        if (!frame.trusted || frame.hasBall) return null
+        // Support run: fire when our team has possession (hasBall == true)
+        // and viable passing/support space exists.
+        if (!frame.trusted || !frame.hasBall) return null
         if (frame.viableLaneCount <= 0) return null
         val targetX = frame.passTargetX.coerceAtLeast(0f)
         val targetY = frame.passTargetY.coerceAtLeast(0f)

@@ -452,9 +452,9 @@ class GlobalCrashHandler(
                                 EngineEntry("CrossDeliveryContributor","com.assistant.contributors.CrossDeliveryContributor","ACTIVE","cross into goal box delivery"),
                 EngineEntry("HybridOmnipotentMatrixEngine","com.assistant.HybridOmnipotentMatrixEngine","ACTIVE","direct intercept injector; 16ms cooldown; bypasses contributor registry"),
                 EngineEntry("AntiCutbackSubEngine","com.assistant.AntiCutbackSubEngine","ACTIVE","anti-cutback defensive sub-engine"),
-                EngineEntry("InputPriorityEngine","com.assistant.InputPriorityEngine","ACTIVE","URGENT_DISPLAY priority; re-applies every 500ms"),
-                EngineEntry("TouchQualityEngine","com.assistant.TouchQualityEngine","ACTIVE","OOM adj + IRQ stall monitor"),
-                EngineEntry("MemoryPressureBusEngine","com.assistant.MemoryPressureBusEngine","ACTIVE","memory tier → bus publish"),
+                EngineEntry("InputPriorityEngine","com.assistant.InputPriorityEngine","PASSIVE","retired from :survival (no separate performance service competing with gameplay)"),
+                EngineEntry("TouchQualityEngine","com.assistant.TouchQualityEngine","PASSIVE","retired from :survival (no separate performance service competing with gameplay)"),
+                EngineEntry("MemoryPressureBusEngine","com.assistant.MemoryPressureBusEngine","PASSIVE","retired from :survival (App.onTrimMemory + DeathWatch drive MemoryCaptureGateEngine)"),
                 EngineEntry("SpeedCompensationEngine","com.assistant.SpeedCompensationEngine","ACTIVE","speed compensation math; called by SpeedCompensationContributor"),
                 EngineEntry("AutoEvadeEngine","com.assistant.AutoEvadeEngine","ACTIVE","auto-evade evasion path")
             )

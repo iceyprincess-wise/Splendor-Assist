@@ -156,27 +156,14 @@ object CentralExecutionBus {
     // key. No production code sets actionId= explicitly or copies a
     // request across sources/phases; if one ever does, complete() by key
     // is required instead.
+    @Volatile var onSubmitWake: (() -> Unit)? = null
+
     @Synchronized fun complete(actionId: String) {
         val keys = reservations.filterValues { it == actionId }.keys.toList()
         keys.forEach { reservations.remove(it); reservationSinceNanos.remove(it) }
     }
 
     @Synchronized fun submit(request: ExecutionRequest): Boolean {
-        // D-26-06: the gate values are captured once and reused in the log,
-        // so the logged values are the ones that took this branch (the old
-        // code re-evaluated them and could log different values).
-        // Batch 6c (v219 item a): the old single branch logged BOTH causes
-        // as "stopped", so the 2026-11-19 session's 28 GOALKEEPER drops
-        // read "submit dropped: stopped running=true uiBlocked=true" —
-        // "stopped" while the bus was running. The two causes are split
-        // so the log names the cause that actually fired; the ui-blocked
-        // line also names the gate reason (e.g. foreground:com.miui.home),
-        // which UiExecutionGate already records but the drop never printed.
-        // Gating behaviour is UNCHANGED: a ui-blocked submit is still
-        // dropped (never queued — the gate wipes the queue on block and
-        // keeper requests go stale in 300 ms, so queueing would only
-        // produce stale drops on unblock). stop() is still called only
-        // from RuntimeCoordinator.shutdown.
         val runningNow = running.get()
         val uiBlocked = UiExecutionGate.blocked()
         if (!runningNow) {
@@ -208,10 +195,6 @@ object CentralExecutionBus {
         val key = request.source to request.phase
         if (reservations.containsKey(key)) {
             reservationDrops.incrementAndGet()
-            // F38-D2: name the holder and its age — the 2026-11-16 live
-            // session's GK phase-4 wedge (no dispatch after 21:56:13,
-            // drops to 22:39:51) could not be attributed because the
-            // drop named only the rejected request.
             val holderActionId = reservations[key]
             val holderAgeMs = (nowNanos - (reservationSinceNanos[key] ?: nowNanos)) / 1_000_000L
             RuntimeLogger.log("CentralExecutionBus submit dropped: reservation source=${request.source} phase=${request.phase} actionId=${request.actionId} holder=$holderActionId holderAgeMs=$holderAgeMs", "CentralExecutionBus")
@@ -240,6 +223,7 @@ object CentralExecutionBus {
                 ring.buffer.set((writePos and MASK).toInt(), request)
                 accepted.incrementAndGet()
                 updateStatistics()
+                try { onSubmitWake?.invoke() } catch (_: Throwable) { }
                 return true
             }
         }

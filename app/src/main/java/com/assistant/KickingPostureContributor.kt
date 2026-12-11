@@ -18,6 +18,11 @@ object KickingPostureContributor : GameplayContributor {
         EngineCapability.ATTACK
     )
 
+    private val scratchOut = ThreadLocal.withInitial { FloatArray(4) }
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && frame.hasBall && NativeBridge.isNativeReady()
+
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || !frame.hasBall) return null
         if (!NativeBridge.isNativeReady()) return null
@@ -45,17 +50,13 @@ object KickingPostureContributor : GameplayContributor {
         val userVx = carrier?.velocityX ?: 0f
         val userVy = carrier?.velocityY ?: 0f
 
-        // No68-I-D1: a SHOT must aim at the goal, not at the pass target or
-        // the ball. The old code aimed every SHOT at passTarget (or the ball
-        // when no lane existed) — the corrected point then rotated up to 25
-        // degrees away from a target that was never the goal in the first
-        // place. TrueShot (the senior SHOT contributor) aims from the goal
-        // bounds; this contributor now aims at the goal centre the same way.
-        val isShot = frame.goalDetected
+        val isShot = frame.goalDetected &&
+            (frame.attackDirection == 0 || (frame.goalCenterX - frame.ballX) * frame.attackDirection > 0f)
         val targetX = if (isShot) frame.goalCenterX else if (frame.passTargetX > 0f) frame.passTargetX else frame.ballX
         val targetY = if (isShot) frame.goalCenterY else if (frame.passTargetY > 0f) frame.passTargetY else frame.ballY
 
-        val kickingBuffer = FloatArray(4)
+        val kickingBuffer = scratchOut.get()!!
+        kickingBuffer.fill(0f)
         // Do not read the buffer when the native library is not loaded:
         // it would still be all zeros, and the code below would emit a
         // live PASS/SHOT at (0, 0) with 0.85 authority from fabricated data.

@@ -57,6 +57,11 @@ object GamePlanGate {
     private const val ARM_STREAK_REQUIRED = 2
     private const val CLOSE_WATCH_MS = 60_000L
 
+    private val FORMATION_REGEX = Regex("\\b[3-5]-[1-5]-[1-4](?:-[1-3])?\\b")
+    private val BACKOUT_MENU_REGEX = Regex(
+        "(?i)efootball\\s*world|match\\s*pass|\\bmissions\\b|\\bshop\\b|\\bcontract\\b|\\bmy\\s*team\\b"
+    )
+
     @Volatile private var state: GateState = GateState.IDLE
     @Volatile private var streak: Int = 0
     @Volatile private var armedAtMs: Long = 0L
@@ -66,14 +71,17 @@ object GamePlanGate {
     fun currentState(): GateState = state
     fun armedAtMs(): Long = armedAtMs
 
-    /** True iff a game plan page armed the gate after the last FULLTIME flip. */
+    /** True iff a game plan page (or verified live HUD) armed the gate after the last FULLTIME flip. */
     fun armedSince(lastFulltimeMs: Long): Boolean =
         armedAtMs > 0L && armedAtMs > lastFulltimeMs
 
-    /** Null when armed; the deny reason otherwise (for the G4 reject line). */
-    fun denyReason(lastFulltimeMs: Long): String? =
-        if (armedSince(lastFulltimeMs)) null
-        else if (armedAtMs == 0L) "not-armed" else "stale-arm"
+    /** Null when armed and NOT currently sitting on the Game Plan menu; deny reason otherwise. */
+    fun denyReason(lastFulltimeMs: Long): String? = when {
+        state == GateState.ARMED -> "on-game-plan"
+        armedSince(lastFulltimeMs) -> null
+        armedAtMs == 0L -> "not-armed"
+        else -> "stale-arm"
+    }
 
     /** Called from App.onCreate beside MatchStateEngine.reset(). */
     fun reset() {
@@ -85,21 +93,44 @@ object GamePlanGate {
     }
 
     /**
-     * One OCR tick. [nowMs] defaults to the wall clock; the harness passes
-     * a fake clock. A skipped tick never calls this, so a skip is neutral
-     * (the streak holds).
+     * Post-LMK / mid-match recovery: called ONLY by MatchStateEngine when strong
+     * live-match HUD evidence (scoreboard + clock, or >=2 live control buttons + clock)
+     * proves the user is already in live play. Never overrides an active Game Plan screen.
+     */
+    fun armFromLiveHud(nowMs: Long = System.currentTimeMillis()) {
+        if (state == GateState.ARMED) return
+        val lastFt = try { MatchStateEngine.lastFulltimeMs() } catch (_: Throwable) { 0L }
+        if (armedSince(lastFt)) return
+        armedAtMs = nowMs
+        state = GateState.CLOSED
+        closedAtMs = nowMs
+        closeDetermined = true
+        log("GATE_ARM_LIVE_HUD armedAtMs=$armedAtMs")
+    }
+
+    /**
+     * One OCR tick. [nowMs] defaults to the wall clock; tests pass a fake clock.
+     * A skipped tick never calls this, so a skip is neutral (the streak holds).
      */
     fun observe(text: String, blocks: List<GateBlock>, nowMs: Long = System.currentTimeMillis()) {
         val veto = containsFullTime(text)
         val primary = hasPrimary(blocks)
-        val support = supportLeg(blocks)
-        val confirmed = !veto && primary && support != null
+        val legs = supportLegs(blocks)
+        val confirmed = !veto && primary && legs.isNotEmpty()
+        val strongConfirm = confirmed && legs.size >= 2
         when (state) {
             GateState.IDLE, GateState.CLOSED -> {
-                if (confirmed) {
+                if (strongConfirm) {
+                    // Unmistakable Game Plan page (To Match + >=2 distinct support legs):
+                    // arm in 1 tick so fast taps (<3 s) never miss arming.
+                    streak = ARM_STREAK_REQUIRED
+                    state = GateState.ARMED
+                    armedAtMs = nowMs
+                    log("GATE_ARM fast=true legs=${legs.joinToString(",")} armedAtMs=$armedAtMs")
+                } else if (confirmed) {
                     streak = 1
                     state = GateState.ARMING
-                    log("GATE_EVAL primary=true support=$support veto=false streak=1")
+                    log("GATE_EVAL primary=true support=${legs.first()} veto=false streak=1")
                 } else {
                     streak = 0
                 }
@@ -110,12 +141,7 @@ object GamePlanGate {
                     if (streak >= ARM_STREAK_REQUIRED) {
                         state = GateState.ARMED
                         armedAtMs = nowMs
-                        // EXEC fix (Ed 2026-12-07): the page carries no
-                        // clock/score, so the match would never become
-                        // known and isLiveMatchPlay would die at its first
-                        // check. The arm itself is the match proof.
-                        try { MatchStateEngine.markKnownFromGamePlan(nowMs) } catch (_: Throwable) { }
-                        log("GATE_ARM streak=$streak armedAtMs=$armedAtMs")
+                        log("GATE_ARM streak=$streak legs=${legs.joinToString(",")} armedAtMs=$armedAtMs")
                     }
                 } else {
                     streak = 0
@@ -126,26 +152,45 @@ object GamePlanGate {
                 if (!confirmed) {
                     state = GateState.CLOSED
                     closedAtMs = nowMs
-                    closeDetermined = false
+                    if (veto || BACKOUT_MENU_REGEX.containsMatchIn(text)) {
+                        // User backed out to main menu or hit Full Time — do NOT arm match.
+                        armedAtMs = 0L
+                        closeDetermined = true
+                        log("GATE_CLOSE reason=backout-menu armedAtMs=0")
+                    } else {
+                        // User left Game Plan into the match: reset any stale Match 1
+                        // FULLTIME state into fresh EARLY 0-0 right now.
+                        closeDetermined = false
+                        try { MatchStateEngine.markKnownFromGamePlan(nowMs) } catch (_: Throwable) { }
+                        log("GATE_CLOSE reason=to-match armedAtMs=$armedAtMs")
+                    }
                 }
             }
         }
-        // A close is determined on the ticks that follow it: the gate
-        // watches for MatchStateEngine latching known (HUD followed the
-        // page) or 60 s passing with no known (user pressed Back).
-        if (state == GateState.CLOSED && !closeDetermined) watchClose(nowMs)
+        if (state == GateState.CLOSED && !closeDetermined) watchClose(text, nowMs)
     }
 
-    private fun watchClose(nowMs: Long) {
+    private fun watchClose(text: String, nowMs: Long) {
         if (closeDetermined) return
-        val known = try { MatchStateEngine.current().known } catch (_: Throwable) { false }
-        if (known) {
-            closeDetermined = true
-            log("GATE_CLOSE reason=hud armedAtMs=$armedAtMs")
-        } else if (nowMs - closedAtMs > CLOSE_WATCH_MS) {
+        if (BACKOUT_MENU_REGEX.containsMatchIn(text)) {
             closeDetermined = true
             armedAtMs = 0L
             log("GATE_CLOSE reason=backout armedAtMs=0")
+            return
+        }
+        val ms = try { MatchStateEngine.current() } catch (_: Throwable) { MatchState() }
+        if (ms.known && ms.phase != com.assistant.runtime.MatchPhase.FULLTIME && ms.minute > 0) {
+            closeDetermined = true
+            log("GATE_CLOSE reason=hud armedAtMs=$armedAtMs minute=${ms.minute}")
+        } else if (nowMs - closedAtMs > CLOSE_WATCH_MS) {
+            closeDetermined = true
+            // Keep arming only if match is known (not backout); clear if never confirmed.
+            if (!ms.known || ms.phase == com.assistant.runtime.MatchPhase.FULLTIME) {
+                armedAtMs = 0L
+                log("GATE_CLOSE reason=timeout-backout armedAtMs=0")
+            } else {
+                log("GATE_CLOSE reason=known-hold armedAtMs=$armedAtMs")
+            }
         }
     }
 
@@ -155,15 +200,48 @@ object GamePlanGate {
                 lettersOnly(b.text).contains("tomatch")
         }
 
-    /** Returns the matching supporting leg, or null. OR-based by design. */
-    private fun supportLeg(blocks: List<GateBlock>): String? {
-        if (blocks.any { lettersOnly(it.text).contains("collectivestrength") }) return "collective-strength"
-        if (blocks.any { lettersOnly(it.text).contains("longballcounter") }) return "long-ball-counter"
-        if (blocks.any { it.text.replace("\\s".toRegex(), "").contains("4-3-1-2") }) return "formation"
-        return null
+    /** Returns all distinct eFootball v6.2.0 supporting legs present in this tick. */
+    private fun supportLegs(blocks: List<GateBlock>): List<String> {
+        val found = ArrayList<String>(4)
+        var hasCollective = false
+        var hasGamePlan = false
+        var hasPlaystyle = false
+        var hasFormation = false
+        var hasSquadUi = false
+        for (b in blocks) {
+            val letters = lettersOnly(b.text)
+            if (!hasCollective && letters.contains("collectivestrength")) {
+                hasCollective = true; found.add("collective-strength")
+            }
+            if (!hasGamePlan && letters.contains("gameplan")) {
+                hasGamePlan = true; found.add("game-plan")
+            }
+            if (!hasPlaystyle && (
+                    letters.contains("teamplaystyle") ||
+                    letters.contains("longballcounter") ||
+                    letters.contains("quickcounter") ||
+                    letters.contains("possessiongame") ||
+                    letters.contains("outwide") ||
+                    letters.contains("longball")
+                )
+            ) {
+                hasPlaystyle = true; found.add("playstyle")
+            }
+            if (!hasFormation && FORMATION_REGEX.containsMatchIn(b.text)) {
+                hasFormation = true; found.add("formation")
+            }
+            if (!hasSquadUi && (
+                    letters.contains("substitutes") ||
+                    letters.contains("autopick") ||
+                    letters.contains("tactics") ||
+                    letters.contains("manager")
+                )
+            ) {
+                hasSquadUi = true; found.add("squad-ui")
+            }
+        }
+        return found
     }
-
-    private fun hasSupport(blocks: List<GateBlock>): Boolean = supportLeg(blocks) != null
 
     private fun containsFullTime(text: String): Boolean =
         lettersOnly(text).contains("fulltime")

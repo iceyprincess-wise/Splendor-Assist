@@ -999,19 +999,17 @@ class ActiveGestureController(
             } else {
                 duration.coerceAtLeast(15L)
             }
+        val effectiveRttMs = if (networkRttMs > 0L) {
+            networkRttMs
+        } else {
+            try { RuntimePulseEngine.snapshot().holdStretchMs.toLong().coerceIn(0L, 250L) } catch (_: Throwable) { 0L }
+        }
         val boostedDuration =
             FrameDropCompensationEngine.compensate(
                 safeBoostedBaseDuration,
                 strength,
-                // Letter F (item 19): the two defaulted params finally
-                // get real inputs — display rate from this engine's own
-                // displayPanelHz parameter (LIGHTWEIGHT-2A: DisplayProfileEngine
-                // deleted; default 120f), measured RTT from this engine's own
-                // networkRttMs parameter (LIGHTWEIGHT-2B: was NetProbeEngine.rtt).
-                // On a 120 Hz panel is120Hz is true; rtt is 0 until the
-                // first probe, so no behaviour change before measurement exists.
                 displayPanelHz >= 120f,
-                networkRttMs
+                effectiveRttMs
             )
         val inputDiagnostics =
             InputAccumulationDiagnosticsEngine.analyze(

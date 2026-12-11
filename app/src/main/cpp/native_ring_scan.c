@@ -155,78 +155,81 @@ static int ring_scan_scalar(const uint8_t* px, int w, int h, int stride,
 }
 
 #ifdef __aarch64__
-/* NEON scan of one sampled row (tight layout only: pixelStride == 3,
- * stride == w*3). 16 sampled pixels per iteration = 32 consecutive
- * frame pixels: two vld3 loads, then vuzp1 takes the even lanes (the
- * step-2 samples) of each channel. The colour predicates run on whole
- * vectors; the per-lane masks are stored to the stack and reduced by
- * a short scalar loop (min/max x, counts) — only the predicate math
- * is vectorised. The tail (sampled count not a multiple of 16) runs
- * scalar. `minX`/`maxX`/`cyan`/`pale` are the row's running totals. */
-static void ring_scan_row_neon(const uint8_t* row, int w, int* minX,
+/* NEON scan of one sampled row for pixelStride == 3 or 4 (any rowStride >= w*pstride).
+ * 16 sampled pixels per iteration = 32 consecutive frame pixels. If canReadFullRow == 0
+ * (tight final row without trailing pixel/alpha bytes), falls back cleanly to scalar for
+ * that single row so vld3q/vld4q never reads past the buffer capacity. */
+static void ring_scan_row_neon(const uint8_t* row, int w, int pstride,
+                               int canReadFullRow, int* minX,
                                int* maxX, int* cyan, int* pale) {
-    const uint8x16_t v200 = vdupq_n_u8(RING_CYAN_GREEN_MIN);
-    const uint8x16_t v140 = vdupq_n_u8(RING_CYAN_BLUE_MIN);
-    const uint8x16_t v160 = vdupq_n_u8(RING_PALE_RED_MIN);
-    const uint8x16_t v205 = vdupq_n_u8(RING_PALE_GREEN_MIN);
-    const uint8x16_t v135 = vdupq_n_u8(RING_PALE_BLUE_MIN);
-    const int16x8_t v90 = vdupq_n_s16(RING_CYAN_GREEN_MINUS_RED);
-    const int16x8_t v10 = vdupq_n_s16(RING_CYAN_GREEN_MINUS_BLUE);
-    const int16x8_t v25 = vdupq_n_s16(RING_PALE_GREEN_MINUS_BLUE);
-    int sampled = (w + 1) / 2;  /* x = 0,2,4,... */
-    int i = 0;  /* sampled-pixel index */
-    uint8_t cMask[16];
-    uint8_t pMask[16];
-    /* Full blocks: each needs 32 frame pixels (x0..x0+31), so only
-     * while x0+32 <= w. The tail below handles the rest scalar. */
-    for (; (i + 16) * 2 <= w; i += 16) {
-        int x0 = i * 2;  /* first frame x of this block */
-        uint8x16x3_t rgb0 = vld3q_u8(row + (size_t)x0 * 3);
-        uint8x16x3_t rgb1 = vld3q_u8(row + (size_t)(x0 + 16) * 3);
-        uint8x16_t r = vuzp1q_u8(rgb0.val[0], rgb1.val[0]);
-        uint8x16_t g = vuzp1q_u8(rgb0.val[1], rgb1.val[1]);
-        uint8x16_t b = vuzp1q_u8(rgb0.val[2], rgb1.val[2]);
-        /* Signed diffs via widening subtract on lo/hi halves
-         * (g-r and g-b can be negative; vabd would be wrong). */
-        int16x8_t grLo = vsubl_u8(vget_low_u8(g), vget_low_u8(r));
-        int16x8_t grHi = vsubl_u8(vget_high_u8(g), vget_high_u8(r));
-        int16x8_t gbLo = vsubl_u8(vget_low_u8(g), vget_low_u8(b));
-        int16x8_t gbHi = vsubl_u8(vget_high_u8(g), vget_high_u8(b));
-        /* cyan = g>=200 && g-r>=90 && g-b>=10 && b>=140 */
-        uint8x16_t c1 = vcombine_u8(vmovn_u16(vcgeq_s16(grLo, v90)),
-                                     vmovn_u16(vcgeq_s16(grHi, v90)));
-        uint8x16_t c2 = vcombine_u8(vmovn_u16(vcgeq_s16(gbLo, v10)),
-                                     vmovn_u16(vcgeq_s16(gbHi, v10)));
-        uint8x16_t cyanMask = vandq_u8(vandq_u8(vandq_u8(vcgeq_u8(g, v200), c1), c2),
-                                       vcgeq_u8(b, v140));
-        /* pale = r>=160 && g>=205 && b>=135 && g-r>=10 && g-b>=25 */
-        uint8x16_t p3 = vcombine_u8(vmovn_u16(vcgeq_s16(grLo, v10)),
-                                     vmovn_u16(vcgeq_s16(grHi, v10)));
-        uint8x16_t p4 = vcombine_u8(vmovn_u16(vcgeq_s16(gbLo, v25)),
-                                     vmovn_u16(vcgeq_s16(gbHi, v25)));
-        uint8x16_t paleMask = vandq_u8(vandq_u8(vandq_u8(vandq_u8(vcgeq_u8(r, v160),
-                                       vcgeq_u8(g, v205)), vcgeq_u8(b, v135)), p3), p4);
-        vst1q_u8(cMask, cyanMask);
-        vst1q_u8(pMask, paleMask);
-        /* Cyan-first priority, exactly like the Kotlin else-if: a
-         * pixel satisfying both rules counts as cyan, never pale. */
-        for (int k = 0; k < 16; k++) {
-            int x = x0 + 2 * k;
-            if (cMask[k]) {
-                (*cyan)++;
-                if (x < *minX) *minX = x;
-                if (x > *maxX) *maxX = x;
-            } else if (pMask[k]) {
-                (*pale)++;
-                if (x < *minX) *minX = x;
-                if (x > *maxX) *maxX = x;
+    int sampled = (w + 1) / 2;
+    int i = 0;
+    if (canReadFullRow) {
+        const uint8x16_t v200 = vdupq_n_u8(RING_CYAN_GREEN_MIN);
+        const uint8x16_t v140 = vdupq_n_u8(RING_CYAN_BLUE_MIN);
+        const uint8x16_t v160 = vdupq_n_u8(RING_PALE_RED_MIN);
+        const uint8x16_t v205 = vdupq_n_u8(RING_PALE_GREEN_MIN);
+        const uint8x16_t v135 = vdupq_n_u8(RING_PALE_BLUE_MIN);
+        const int16x8_t v90 = vdupq_n_s16(RING_CYAN_GREEN_MINUS_RED);
+        const int16x8_t v10 = vdupq_n_s16(RING_CYAN_GREEN_MINUS_BLUE);
+        const int16x8_t v25 = vdupq_n_s16(RING_PALE_GREEN_MINUS_BLUE);
+        uint8_t cMask[16];
+        uint8_t pMask[16];
+        for (; (i + 16) * 2 <= w; i += 16) {
+            int x0 = i * 2;
+            uint8x16_t r, g, b;
+            if (pstride == 4) {
+                uint8x16x4_t rgba0 = vld4q_u8(row + (size_t)x0 * 4);
+                uint8x16x4_t rgba1 = vld4q_u8(row + (size_t)(x0 + 16) * 4);
+                r = vuzp1q_u8(rgba0.val[0], rgba1.val[0]);
+                g = vuzp1q_u8(rgba0.val[1], rgba1.val[1]);
+                b = vuzp1q_u8(rgba0.val[2], rgba1.val[2]);
+            } else {
+                uint8x16x3_t rgb0 = vld3q_u8(row + (size_t)x0 * 3);
+                uint8x16x3_t rgb1 = vld3q_u8(row + (size_t)(x0 + 16) * 3);
+                r = vuzp1q_u8(rgb0.val[0], rgb1.val[0]);
+                g = vuzp1q_u8(rgb0.val[1], rgb1.val[1]);
+                b = vuzp1q_u8(rgb0.val[2], rgb1.val[2]);
+            }
+            int16x8_t grLo = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(g), vget_low_u8(r)));
+            int16x8_t grHi = vreinterpretq_s16_u16(vsubl_u8(vget_high_u8(g), vget_high_u8(r)));
+            int16x8_t gbLo = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(g), vget_low_u8(b)));
+            int16x8_t gbHi = vreinterpretq_s16_u16(vsubl_u8(vget_high_u8(g), vget_high_u8(b)));
+            uint8x16_t c1 = vcombine_u8(vmovn_u16(vcgeq_s16(grLo, v90)),
+                                         vmovn_u16(vcgeq_s16(grHi, v90)));
+            uint8x16_t c2 = vcombine_u8(vmovn_u16(vcgeq_s16(gbLo, v10)),
+                                         vmovn_u16(vcgeq_s16(gbHi, v10)));
+            uint8x16_t cyanMask = vandq_u8(vandq_u8(vandq_u8(vcgeq_u8(g, v200), c1), c2),
+                                           vcgeq_u8(b, v140));
+            uint8x16_t p3 = vcombine_u8(vmovn_u16(vcgeq_s16(grLo, v10)),
+                                         vmovn_u16(vcgeq_s16(grHi, v10)));
+            uint8x16_t p4 = vcombine_u8(vmovn_u16(vcgeq_s16(gbLo, v25)),
+                                         vmovn_u16(vcgeq_s16(gbHi, v25)));
+            uint8x16_t paleMask = vandq_u8(vandq_u8(vandq_u8(vandq_u8(vcgeq_u8(r, v160),
+                                           vcgeq_u8(g, v205)), vcgeq_u8(b, v135)), p3), p4);
+            /* Fast skip: on pitch grass rows almost all 16-lane blocks are 0. */
+            uint8x16_t anyMask = vorrq_u8(cyanMask, paleMask);
+            if (vmaxvq_u8(anyMask) == 0) continue;
+            vst1q_u8(cMask, cyanMask);
+            vst1q_u8(pMask, paleMask);
+            for (int k = 0; k < 16; k++) {
+                int x = x0 + 2 * k;
+                if (cMask[k]) {
+                    (*cyan)++;
+                    if (x < *minX) *minX = x;
+                    if (x > *maxX) *maxX = x;
+                } else if (pMask[k]) {
+                    (*pale)++;
+                    if (x < *minX) *minX = x;
+                    if (x > *maxX) *maxX = x;
+                }
             }
         }
     }
-    /* Tail: remaining sampled pixels, scalar. */
+    /* Tail (or unguarded final row): scalar. */
     for (; i < sampled; i++) {
         int x = i * 2;
-        const uint8_t* p = row + (size_t)x * 3;
+        const uint8_t* p = row + (size_t)x * (size_t)pstride;
         int c = ring_classify(p[0], p[1], p[2]);
         if (c == 1) {
             (*cyan)++;
@@ -240,9 +243,9 @@ static void ring_scan_row_neon(const uint8_t* row, int w, int* minX,
     }
 }
 
-/* NEON scan: tight layout only. Same step-2 grid and outputs as the
- * scalar path. Returns the counting-row count (>= 0). */
-static int ring_scan_neon(const uint8_t* px, int w, int h, int stride,
+/* NEON scan: pixelStride 3 or 4, arbitrary rowStride >= w*pstride. */
+static int ring_scan_neon(const uint8_t* px, int w, int h, int stride, int pstride,
+                          int canReadFullLastRow,
                           int* rowMinX, int* rowMaxX, int* rowCyan,
                           int* rowPale, uint8_t* rowCounting) {
     int rowCount = (h + 1) / 2;
@@ -255,7 +258,8 @@ static int ring_scan_neon(const uint8_t* px, int w, int h, int stride,
     int y = 0;
     for (int ri = 0; ri < rowCount; ri++, y += 2) {
         const uint8_t* row = px + (size_t)y * (size_t)stride;
-        ring_scan_row_neon(row, w, &rowMinX[ri], &rowMaxX[ri],
+        int fullRowOk = (ri + 1 < rowCount) ? 1 : canReadFullLastRow;
+        ring_scan_row_neon(row, w, pstride, fullRowOk, &rowMinX[ri], &rowMaxX[ri],
                            &rowCyan[ri], &rowPale[ri]);
         int span = rowMinX[ri] == 0x7FFFFFFF ? 0 : rowMaxX[ri] - rowMinX[ri] + 1;
         rowCounting[ri] = (uint8_t)(span >= RING_MIN_ROW_SPAN &&
@@ -266,63 +270,66 @@ static int ring_scan_neon(const uint8_t* px, int w, int h, int stride,
     return counting;
 }
 
-/* One-time self-check: NEON vs scalar on the same deterministic
- * 66x8 pattern (formula + 16 threshold edges, both rules). Any
- * mismatch disables NEON for the process lifetime. w=66 exercises
- * both the 32-pixel NEON blocks (2 per row) and the 1-pixel scalar
- * tail. */
+/* One-time self-check: NEON vs scalar for both strided RGB (3) and strided
+ * RGBA (4) on deterministic 66x8 patterns with 16 threshold edges. */
 static int ring_neon_self_check(void) {
-    int w = 66, h = 8, stride = w * 3;
-    uint8_t px[66 * 8 * 3];
-    for (int i = 0; i < 66 * 8; i++) {
-        px[i * 3 + 0] = (uint8_t)((i * 37 + 11) & 0xFF);
-        px[i * 3 + 1] = (uint8_t)((i * 91 + 7) & 0xFF);
-        px[i * 3 + 2] = (uint8_t)((i * 53 + 3) & 0xFF);
-    }
-    /* Threshold edges, overwriting the first 16 pixels. */
     static const uint8_t edges[16][3] = {
-        {110, 200, 140},  /* cyan, exact minima (g-r=90, g-b=60) */
-        {110, 200, 190},  /* cyan, exact minima (g-b=10) */
-        {111, 200, 140},  /* cyan fails: g-r=89 */
-        {110, 199, 140},  /* cyan fails: g<200 */
-        {110, 200, 139},  /* cyan fails: b<140 */
-        {160, 250, 200},  /* BOTH rules: Kotlin calls it cyan */
-        {160, 205, 135},  /* pale, exact minima */
-        {159, 205, 135},  /* pale fails: r<160 */
-        {160, 204, 135},  /* pale fails: g<205 */
-        {160, 205, 134},  /* pale fails: b<135 */
-        {200, 209, 150},  /* pale fails: g-r=9 */
-        {180, 209, 185},  /* pale fails: g-b=24 */
-        {90, 213, 150},   /* cyan, measured 2024 */
-        {17, 207, 153},   /* cyan, measured 2027 */
-        {161, 209, 137},  /* pale, measured 2027 */
-        {211, 247, 193}   /* pale, measured 2027 */
+        {110, 200, 140}, {110, 200, 190}, {111, 200, 140}, {110, 199, 140},
+        {110, 200, 139}, {160, 250, 200}, {160, 205, 135}, {159, 205, 135},
+        {160, 204, 135}, {160, 205, 134}, {200, 209, 150}, {180, 209, 185},
+        {90, 213, 150},  {17, 207, 153},  {161, 209, 137}, {211, 247, 193}
     };
-    for (int i = 0; i < 16; i++) {
-        px[i * 3 + 0] = edges[i][0];
-        px[i * 3 + 1] = edges[i][1];
-        px[i * 3 + 2] = edges[i][2];
+    const int w = 66, h = 8;
+    const int s3 = w * 3 + 7;
+    const int s4 = w * 4 + 12;
+    uint8_t px3[8 * (66 * 3 + 7)];
+    uint8_t px4[8 * (66 * 4 + 12)];
+    memset(px3, 0xFF, sizeof(px3));
+    memset(px4, 0xFF, sizeof(px4));
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            int idx = y * w + x;
+            uint8_t r = (uint8_t)((idx * 37 + 11) & 0xFF);
+            uint8_t g = (uint8_t)((idx * 91 + 7) & 0xFF);
+            uint8_t b = (uint8_t)((idx * 53 + 3) & 0xFF);
+            if (y == 0 && x < 16) {
+                r = edges[x][0]; g = edges[x][1]; b = edges[x][2];
+            }
+            px3[y * s3 + x * 3 + 0] = r;
+            px3[y * s3 + x * 3 + 1] = g;
+            px3[y * s3 + x * 3 + 2] = b;
+            px4[y * s4 + x * 4 + 0] = r;
+            px4[y * s4 + x * 4 + 1] = g;
+            px4[y * s4 + x * 4 + 2] = b;
+            px4[y * s4 + x * 4 + 3] = 255;
+        }
     }
-    int rowCount = (h + 1) / 2;
     int refMin[4], refMax[4], refCyan[4], refPale[4];
     uint8_t refCnt[4];
     int gotMin[4], gotMax[4], gotCyan[4], gotPale[4];
     uint8_t gotCnt[4];
-    int ref = ring_scan_scalar(px, w, h, stride, 3, refMin, refMax,
-                               refCyan, refPale, refCnt);
-    int got = ring_scan_neon(px, w, h, stride, gotMin, gotMax,
-                             gotCyan, gotPale, gotCnt);
-    return ref == got &&
-           memcmp(refMin, gotMin, sizeof(refMin)) == 0 &&
-           memcmp(refMax, gotMax, sizeof(refMax)) == 0 &&
-           memcmp(refCyan, gotCyan, sizeof(refCyan)) == 0 &&
-           memcmp(refPale, gotPale, sizeof(refPale)) == 0 &&
-           memcmp(refCnt, gotCnt, sizeof(refCnt)) == 0;
+
+    int ref3 = ring_scan_scalar(px3, w, h, s3, 3, refMin, refMax, refCyan, refPale, refCnt);
+    int got3 = ring_scan_neon(px3, w, h, s3, 3, 1, gotMin, gotMax, gotCyan, gotPale, gotCnt);
+    if (ref3 != got3 ||
+        memcmp(refMin, gotMin, sizeof(refMin)) != 0 ||
+        memcmp(refMax, gotMax, sizeof(refMax)) != 0 ||
+        memcmp(refCyan, gotCyan, sizeof(refCyan)) != 0 ||
+        memcmp(refPale, gotPale, sizeof(refPale)) != 0 ||
+        memcmp(refCnt, gotCnt, sizeof(refCnt)) != 0) return 0;
+
+    int ref4 = ring_scan_scalar(px4, w, h, s4, 4, refMin, refMax, refCyan, refPale, refCnt);
+    int got4 = ring_scan_neon(px4, w, h, s4, 4, 1, gotMin, gotMax, gotCyan, gotPale, gotCnt);
+    if (ref4 != got4 ||
+        memcmp(refMin, gotMin, sizeof(refMin)) != 0 ||
+        memcmp(refMax, gotMax, sizeof(refMax)) != 0 ||
+        memcmp(refCyan, gotCyan, sizeof(refCyan)) != 0 ||
+        memcmp(refPale, gotPale, sizeof(refPale)) != 0 ||
+        memcmp(refCnt, gotCnt, sizeof(refCnt)) != 0) return 0;
+
+    return 1;
 }
 
-/* NATIVE-HARDEN (Dec 10 crash round): the one-time NEON self-check flags
- * were plain statics raced by VisionBench (background thread) and live
- * VisionCore on the first frame. pthread_once makes the init atomic. */
 static pthread_once_t g_ring_neon_once = PTHREAD_ONCE_INIT;
 static int g_ring_neon_ok = 0;
 static void ring_neon_init_once(void) {
@@ -365,27 +372,12 @@ Java_com_assistant_NativeBridge_nativeRingScan(
     uint8_t* px = (uint8_t*)(*env)->GetDirectBufferAddress(env, buffer);
     if (!px) return -2;
 
-    /* FIX 1 (blob pattern): validate direct buffer capacity to prevent
-     * SIGSEGV on an out-of-bounds read. The largest sampled pixel is
-     * the largest even x < w on the largest even y < h. */
     jlong capacity = (*env)->GetDirectBufferCapacity(env, buffer);
-    /* NATIVE-HARDEN (Dec 10 crash round): GetDirectBufferCapacity returns
-     * -1 for a non-direct/invalidated buffer; the old
-     * `capacity >= 0 && capacity < required` guard bypassed the -4 check
-     * exactly then. Match native_shot_scan.c: -2 for < 0, -4 for short. */
     if (capacity < 0) return -2;
     int yMax = (height % 2 == 0) ? height - 2 : height - 1;
     int xMax = (width % 2 == 0) ? width - 2 : width - 1;
-    /* NATIVE-HARDEN (Dec 10 crash round): the NEON tight-layout path reads
-     * pixel x = width - 1 on the last sampled row (vld3q at x0+16 loads
-     * 16 pixels from x0+16, so the last block reaches x = width - 1),
-     * i.e. 3 bytes past the xMax-based bound when width is even. In the
-     * tight case (pixelStride == 3, rowStride == width * 3) require the
-     * full last row: yMax * rowStride + width * 3. */
-    jlong required = (pixelStride == 3 && rowStride == (jlong)width * 3)
-        ? (jlong)yMax * (jlong)rowStride + (jlong)width * 3
-        : (jlong)yMax * (jlong)rowStride +
-          (jlong)xMax * (jlong)pixelStride + 3;
+    jlong required = (jlong)yMax * (jlong)rowStride +
+                     (jlong)xMax * (jlong)pixelStride + 3;
     if (capacity < required) return -4;
 
     int rowCount = (height + 1) / 2;
@@ -408,19 +400,19 @@ Java_com_assistant_NativeBridge_nativeRingScan(
         if (cyan) (*env)->ReleaseIntArrayElements(env, rowCyan, cyan, JNI_ABORT);
         if (pale) (*env)->ReleaseIntArrayElements(env, rowPale, pale, JNI_ABORT);
         if (counting) (*env)->ReleaseBooleanArrayElements(env, rowCounting, counting, JNI_ABORT);
-        /* NATIVE-HARDEN (Dec 10 crash round): a NULL array lock leaves a
-         * pending JNI exception; clear it so the -5 return is what the
-         * Kotlin caller sees, matching native_shot_scan.c. */
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
         return -5;
     }
 
     int count;
 #ifdef __aarch64__
-    if (pixelStride == 3 && rowStride == (jlong)width * (jlong)pixelStride) {
+    if (pixelStride == 3 || pixelStride == 4) {
         pthread_once(&g_ring_neon_once, ring_neon_init_once);
         if (g_ring_neon_ok) {
-            count = ring_scan_neon(px, width, height, rowStride,
+            int canReadFullLastRow =
+                (capacity >= (jlong)yMax * (jlong)rowStride + (jlong)width * (jlong)pixelStride);
+            count = ring_scan_neon(px, width, height, rowStride, pixelStride,
+                                   canReadFullLastRow,
                                    (int*)minX, (int*)maxX, (int*)cyan,
                                    (int*)pale, (uint8_t*)counting);
         } else {

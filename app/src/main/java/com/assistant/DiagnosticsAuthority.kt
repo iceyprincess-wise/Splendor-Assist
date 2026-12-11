@@ -62,7 +62,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 object DiagnosticsAuthority {
 
-    private const val COLLECT_MIN_INTERVAL_MS = 60_000L
+    private const val COLLECT_MIN_INTERVAL_MS = 300_000L
     private const val COMMAND_TIMEOUT_MS = 15_000L
     private const val MAX_LINES = 10
     private const val SYSTEMVIEW_FILENAME = "systemview.txt"
@@ -120,18 +120,22 @@ object DiagnosticsAuthority {
     fun cachedSystemView(): SystemView? = cached
 
     /**
-     * Non-blocking staleness trigger. Spawns one daemon collector thread
-     * at most once per [COLLECT_MIN_INTERVAL_MS]; a second call inside
-     * the window (or while a collection runs) returns immediately.
-     * Never throws, never blocks the caller.
+     * Non-blocking staleness trigger. Never runs while eFootball is actively
+     * foregrounded (dumpsys meminfo/gfxinfo/input lock the game process and
+     * InputDispatcher, causing severe screen freezes and slow-motion catch-up
+     * on 4 GB Redmi 15C). Only runs off-match or on explicit fatal death triggers
+     * at most once per [COLLECT_MIN_INTERVAL_MS].
      */
     fun requestCollection(trigger: String) {
         try {
+            val isFatal = trigger.startsWith("fatal-")
+            if (!isFatal) {
+                val gameFg = try { VisionTrust.isGameForeground() } catch (_: Throwable) { false }
+                if (gameFg) return
+            }
             val now = System.currentTimeMillis()
             if (now - lastCollectionMs.get() < COLLECT_MIN_INTERVAL_MS) return
             if (collecting.getAndSet(true)) return
-            // Set before the run: a failed collection still throttles,
-            // so a dead Shizuku cannot hammer the binder every 3s.
             lastCollectionMs.set(now)
             Thread({
                 try {

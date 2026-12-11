@@ -177,14 +177,43 @@ object GameCoexistenceGovernor {
 
     fun getPressure(): PressureLevel = currentPressure
 
-    // LIGHTWEIGHT-2D: OCR always runs (Grace §3 default). The registry
-    // panel-gap / battery / stutter / thermal signals that fed the
-    // pressure gate are gone with the registry, and OCR is
-    // vision-critical — it must never be throttled by a dead perf
-    // signal. Analytics and diagnostics still shed on the
-    // admitted-frame EMA pressure below.
+    /**
+     * Adaptive ML Kit OCR gating for 4 GB HyperOS 4 coexistence:
+     * - Never run OCR when eFootball is not foregrounded.
+     * - Always allow OCR on Game Plan / pre-match / unknown match state so
+     *   GamePlanGate and MatchStateEngine arm rapidly.
+     * - Once live match play is confirmed (known && EARLY/MID/LATE && gate CLOSED),
+     *   shed OCR under RED pressure or CRITICAL RAM so ML Kit TFLite does not
+     *   compete with eFootball's CPU/RAM budget.
+     */
     fun shouldRunOcr(): Boolean {
+        val inGame = try { VisionTrust.isGameForeground() } catch (_: Throwable) { false }
+        if (!inGame) return false
+        val gateState = try { GamePlanGate.currentState() } catch (_: Throwable) { GamePlanGate.GateState.IDLE }
+        if (gateState == GamePlanGate.GateState.ARMING || gateState == GamePlanGate.GateState.ARMED) {
+            return true
+        }
+        val ms = try { MatchStateEngine.current() } catch (_: Throwable) { MatchState() }
+        val liveKnown = ms.known && ms.phase != com.assistant.runtime.MatchPhase.FULLTIME
+        if (!liveKnown) return true
+        if (getPressure() == PressureLevel.RED) return false
+        if (MemoryCaptureGateEngine.captureThrottle >= 3) {
+            // Under CRITICAL RAM during a confirmed live match, run only every 4th eligible tick
+            // (still catches FULLTIME reliably while cutting ML Kit CPU/memory churn by 75%).
+            return frameCounter.get() % 4 == 0
+        }
         return true
+    }
+
+    /** Fast 1.5s OCR on menus / Game Plan / unknown state; calm 5.0s cadence during confirmed live match. */
+    fun recommendedOcrIntervalMs(): Long {
+        val gateState = try { GamePlanGate.currentState() } catch (_: Throwable) { GamePlanGate.GateState.IDLE }
+        if (gateState == GamePlanGate.GateState.ARMING || gateState == GamePlanGate.GateState.ARMED) {
+            return 1_500L
+        }
+        val ms = try { MatchStateEngine.current() } catch (_: Throwable) { MatchState() }
+        val liveKnown = ms.known && ms.phase != com.assistant.runtime.MatchPhase.FULLTIME
+        return if (liveKnown) 5_000L else 1_500L
     }
 
     fun shouldRunAnalytics(): Boolean {

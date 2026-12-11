@@ -456,6 +456,8 @@ object PostPairReader {
         return false
     }
 
+    private val nativePairOut = ThreadLocal.withInitial { FloatArray(16) }
+
     /**
      * Reads the post pair from the frame. b is the RGB buffer in the
      * same layout JoystickKnobReader.read takes (rowStride /
@@ -471,6 +473,42 @@ object PostPairReader {
     ): PostPair? {
         if (w <= 0 || h <= 0 || pixelStride < 3) return null
         if (b.limit() < stride * (h - 1) + pixelStride * w) return null
+
+        // Full C/NEON zero-alloc fast path (mask + bars + 2-pass + goal-line anchor).
+        // Any negative return (e.g. non-direct buffer in unit tests or >640x512 frame)
+        // or throw falls through cleanly to the Kotlin path below.
+        if (NativeBridge.isNativeReady()) {
+            val out = nativePairOut.get() ?: FloatArray(16)
+            val rc = try {
+                NativeBridge.nativePostPairRead(b, w, h, stride, pixelStride, out)
+            } catch (_: Throwable) {
+                -1
+            }
+            if (rc == 0) return null
+            if (rc == 1) {
+                return PostPair(
+                    left = PostBar(
+                        x0 = out[0].toInt(),
+                        x1 = out[1].toInt(),
+                        top = out[2].toInt(),
+                        bottom = out[3].toInt(),
+                        thickness = out[4],
+                        cxTop = out[5],
+                        cxBot = out[6]
+                    ),
+                    right = PostBar(
+                        x0 = out[7].toInt(),
+                        x1 = out[8].toInt(),
+                        top = out[9].toInt(),
+                        bottom = out[10].toInt(),
+                        thickness = out[11],
+                        cxTop = out[12],
+                        cxBot = out[13]
+                    ),
+                    confidence = out[14]
+                )
+            }
+        }
 
         // 1. Post-like mask over the whole frame (mirror postlike).
         val like = BooleanArray(w * h)

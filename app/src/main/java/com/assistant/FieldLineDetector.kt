@@ -109,14 +109,13 @@ object FieldLineDetector {
             )
         }
 
-        val whiteBlobs = blobs.filter {
-            it.averageRed > 220f &&
-            it.averageGreen > 220f &&
-            it.averageBlue > 220f
+        var pixels = 0
+        for (i in 0 until blobs.size) {
+            val b = blobs[i]
+            if (b.averageRed > 220f && b.averageGreen > 220f && b.averageBlue > 220f) {
+                pixels += b.pixelCount
+            }
         }
-
-        val pixels =
-            whiteBlobs.sumOf { it.pixelCount }
 
         // White area alone cannot identify a specific pitch marking.
         // Preserve the appearance score, but publish semantic geometry as unknown.

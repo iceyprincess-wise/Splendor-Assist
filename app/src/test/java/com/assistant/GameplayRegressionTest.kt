@@ -132,9 +132,9 @@ class GameplayRegressionTest {
         // snapshots: the first must still read 333 after the second update
         // moved the live track to 338.
         val first = SceneTracker.update(GameStateSnapshot(),
-            PlayerDetectionResult(true, 1, 0.9f, listOf(PlayerDetection(333f, 50f, 0.9f, true))))
+            PlayerDetectionResult(true, 0.9f, listOf(PlayerDetection(333f, 50f, 0.9f, true))))
         val second = SceneTracker.update(GameStateSnapshot(),
-            PlayerDetectionResult(true, 1, 0.9f, listOf(PlayerDetection(338f, 50f, 0.9f, true))))
+            PlayerDetectionResult(true, 0.9f, listOf(PlayerDetection(338f, 50f, 0.9f, true))))
         assertEquals(333f, first.trackedPlayers.first { it.isUserTeam }.x, 0f)
         assertEquals(338f, second.trackedPlayers.first { it.isUserTeam }.x, 0f)
     }

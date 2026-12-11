@@ -48,6 +48,14 @@ object SplendorCaptureRecovery {
     // real stall. Use elapsedRealtime, the monotonic clock, like the rest
     // of the vision path.
     fun markFrame() { lastFrame = android.os.SystemClock.elapsedRealtime(); armed = true; dead = false }
+
+    /** Monotonic ms since the last received capture image (including DEDUP_SKIP frames), or Long.MAX_VALUE if never armed. */
+    fun lastFrameAgeMs(): Long {
+        val t = lastFrame
+        if (t <= 0L) return Long.MAX_VALUE
+        return (android.os.SystemClock.elapsedRealtime() - t).coerceAtLeast(0L)
+    }
+
     fun statusText(default: String): String =
         if (!dead) default else "ENGINE DEAD - tap to re-authorize capture"
     

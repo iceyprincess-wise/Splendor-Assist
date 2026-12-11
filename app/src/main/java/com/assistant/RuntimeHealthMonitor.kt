@@ -168,7 +168,11 @@ object RuntimeHealthMonitor {
         // throttled and async, triggered here by staleness. The trigger
         // call only spawns a thread; the cached read is a volatile read.
         val sysView = DiagnosticsAuthority.cachedSystemView()
-        if (degraded.isNotEmpty()) {
+        if (degraded.isNotEmpty() && !VisionTrust.isGameForeground() &&
+            (degraded.contains("accessibility-not-ready") ||
+                degraded.contains("capture-not-ready") ||
+                degraded.contains("frame-stale"))
+        ) {
             DiagnosticsAuthority.requestCollection("snapshot:" + degraded.joinToString(","))
         }
 

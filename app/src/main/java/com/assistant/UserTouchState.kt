@@ -47,8 +47,34 @@ object UserTouchState {
     fun setTouching(value: Boolean) {
         touching.set(value)
         if (value) {
-            lastTouchTimeMs.set(System.currentTimeMillis())
-            lastTouchStartMs.set(System.currentTimeMillis())
+            val now = System.currentTimeMillis()
+            lastTouchTimeMs.set(now)
+            lastTouchStartMs.set(now)
+        }
+    }
+
+    /**
+     * Bridges verified hardware touchscreen DOWN/UP from [PhysicalTouchState]
+     * (evdev getevent) into [UserTouchState] for devices like Redmi 15C HyperOS 4
+     * where Accessibility TYPE_TOUCH_INTERACTION_START/END events are starved
+     * (touchEventAgeMs=-1). Guarded by [TouchSourceDiscriminator] on DOWN so an
+     * injected gesture can never self-authorize; paired UP refreshes
+     * [lastTouchTimeMs] so the short post-lift window works even after a long hold.
+     */
+    fun onPhysicalTouch(down: Boolean, nowMs: Long = System.currentTimeMillis()) {
+        if (down) {
+            if (TouchSourceDiscriminator.isAppGestureActive(nowMs)) return
+            val wasDown = touching.getAndSet(true)
+            lastTouchTimeMs.set(nowMs)
+            lastTouchStartMs.set(nowMs)
+            if (!wasDown) {
+                try { RuntimeDecisionLoop.invalidateGestureEnvelopeOnManualTouch() } catch (_: Throwable) { }
+            }
+        } else {
+            val wasDown = touching.getAndSet(false)
+            if (wasDown) {
+                lastTouchTimeMs.set(nowMs)
+            }
         }
     }
 
@@ -85,8 +111,15 @@ object UserTouchState {
         }
         // (3) Short post-lift window: after lift, authorization expires
         // within AUTHORIZATION_RETENTION_MS (lastTouchTimeMs is the last
-        // START time). The 2.5 s retention does not apply here.
+        // START or paired physical lift time). The 2.5 s retention does
+        // not apply here.
         val elapsed = now - lastTouchTimeMs.get()
         return elapsed in 0..AUTHORIZATION_RETENTION_MS
+    }
+
+    fun resetForTest() {
+        touching.set(false)
+        lastTouchTimeMs.set(0L)
+        lastTouchStartMs.set(0L)
     }
 }

@@ -227,11 +227,11 @@ object CaptureAuthority {
                     if (graceOk && idleOk && noTokenOk) {
                         tryEscalateToScreencap("never-started, no token")
                     }
-                } else if (now - frame.timestampMs > MEDIA_PROJECTION_STALE_MS) {
-                    // Stale on backend 1: backend 2 (the existing resilience
-                    // layer) goes first — the self-heal agent also drives
-                    // it; the authority reads the verdict. Only a dead
-                    // token escalates to screencap.
+                } else if (now - frame.timestampMs > MEDIA_PROJECTION_STALE_MS &&
+                    SplendorCaptureRecovery.lastFrameAgeMs() > MEDIA_PROJECTION_STALE_MS
+                ) {
+                    // Truly stale on backend 1 (neither assembled frames nor DEDUP_SKIP
+                    // capture callbacks arrived within MEDIA_PROJECTION_STALE_MS).
                     val verdict = try { OverlayService.requestAutoHealSilent() } catch (_: Throwable) { "EXCEPTION" }
                     when (verdict) {
                         "OK" -> log("CAPTURE_BACKEND backend 1 healed by silent auto-heal (token reuse / reader replace)")
@@ -242,21 +242,12 @@ object CaptureAuthority {
             }
             CaptureBackend.SCREENCAP -> {
                 if (lastScreencapSubmitMs == 0L && now - screencapSinceMs > 60_000L) {
-                    // The shell took the bind but never delivered a frame
-                    // (screencap blocked or failing on this ROM). Give up
-                    // to NONE instead of polling forever; the NONE branch
-                    // keeps retrying the silent heal and re-escalates on
-                    // a dead token, so this is a bounded, logged cycle.
                     stopScreencapPoll()
                     setBackend(CaptureBackend.NONE, "screencap never delivered a frame in 60s")
                 } else if (now - lastScreencapSubmitMs > SCREENCAP_STALE_MS && lastScreencapSubmitMs > 0L) {
                     stopScreencapPoll()
                     setBackend(CaptureBackend.NONE, "no screencap frame for ${SCREENCAP_STALE_MS / 1000}s")
                 } else if (framesThisTick >= SWITCH_BACK_MIN_FRAMES_PER_TICK) {
-                    // Backend 1 is flowing again at full rate (the deferred
-                    // reauth flush restored the token at a break, or the
-                    // projection came back). Screencap can never produce
-                    // this many frames per tick.
                     stopScreencapPoll()
                     setBackend(CaptureBackend.MEDIA_PROJECTION, "backend 1 flowing again ($framesThisTick frames/tick)")
                 } else if (now - lastHealRetryMs > HEAL_RETRY_MS) {
@@ -279,9 +270,6 @@ object CaptureAuthority {
     private fun tryEscalateToScreencap(reason: String) {
         if (currentBackend == CaptureBackend.SCREENCAP) return
         if (!ShizukuShellExecutor.isShellServiceBound()) {
-            // One bounded bind attempt, same shape as ShellInputBackend's
-            // bounded bind wait. No bind, no screencap — fail open, stay
-            // degraded, never popup.
             val ctx = appContext
             if (ctx != null) {
                 try { ShizukuShellExecutor.bindShellService(ctx) } catch (_: Throwable) { }
@@ -331,19 +319,7 @@ object CaptureAuthority {
         }
     }
 
-    /**
-     * One screencap round-trip: shell `screencap -p <file>` (binary PNG
-     * must go to a FILE — executor stdout is a String), decode, scale to
-     * the current capture geometry, convert ARGB to the RGBA byte order
-     * the vision pipeline reads, and submit through the same vision
-     * coroutine as backend 1. Returns true only when the frame was
-     * admitted (vision busy returns false — single-flight drop, same as
-     * backend 1 — and is NOT a failure).
-     */
     private fun captureOneScreencapFrame(): Boolean {
-        // Two poll threads (stale one exiting after a switch, fresh one
-        // starting) serialize here so the shared decode scratch is never
-        // written concurrently.
         synchronized(pollLock) { return captureOneScreencapFrameLocked() }
     }
 
@@ -357,12 +333,15 @@ object CaptureAuthority {
         val decoded = BitmapFactory.decodeFile(SCREENCAP_PATH, opts) ?: return false
         try {
             val (gw, gh) = try { OverlayService.currentCaptureGeometry() } catch (_: Throwable) { 640 to 288 }
-            // Orientation follows the decoded bitmap, not the last
-            // geometry: a portrait screencap against a landscape target
-            // (or vice versa) swaps the target, exactly as the
-            // MediaProjection path's rotation handling does.
             val tw = if ((decoded.width > decoded.height) != (gw > gh)) gh else gw
             val th = if ((decoded.width > decoded.height) != (gw > gh)) gw else gh
+            // Keep CameraProfile and DispatchBounds synchronized with the screencap
+            // source dimensions so SmartAssistAccessibilityEngine scales capture coords
+            // to the real screen instead of injecting raw 640x288 coords.
+            try {
+                com.assistant.vision.CameraProfile.setCaptureScale(tw, th, decoded.width, decoded.height)
+                com.assistant.execution.DispatchBounds.set(tw.toFloat(), th.toFloat())
+            } catch (_: Throwable) { }
             val scaled = if (decoded.width == tw && decoded.height == th) decoded
                 else Bitmap.createScaledBitmap(decoded, tw, th, true)
             try {
@@ -382,8 +361,6 @@ object CaptureAuthority {
                     bytes[bi++] = (p and 0xFF).toByte()
                     bytes[bi++] = 0xFF.toByte()
                 }
-                // Fresh buffer per frame (see the scratch comment above):
-                // the vision coroutine reads it asynchronously.
                 val buf = ByteBuffer.allocateDirect(count * 4)
                 buf.put(bytes)
                 buf.flip()

@@ -57,6 +57,7 @@ object PhysicalTouchState {
         lastDownSource = "getevent"
         geteventAlive = true
         lastEvent = Touch.DOWN
+        try { UserTouchState.onPhysicalTouch(true, now) } catch (_: Throwable) { }
     }
 
     /** getevent poller only. Paired only: an UP with no preceding DOWN
@@ -70,6 +71,7 @@ object PhysicalTouchState {
             lastUpSource = "getevent"
             a11yDownActive = false
             lastEvent = Touch.UP
+            try { UserTouchState.onPhysicalTouch(false, now) } catch (_: Throwable) { }
         }
     }
 

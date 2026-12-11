@@ -44,6 +44,7 @@ object ShotContributor : GameplayContributor {
         if (!frame.goalDetected) return null
         if (frame.goalConfidence < MIN_GOAL_CONFIDENCE) return null
         if (frame.goalWidth <= 1f) return null
+        if (frame.attackDirection != 0 && (frame.goalCenterX - frame.ballX) * frame.attackDirection <= 0f) return null
 
         val range = hypot(
             frame.goalCenterX - frame.ballX,
@@ -61,35 +62,22 @@ object ShotContributor : GameplayContributor {
             frame.goalkeeperX <= frame.goalCenterX -> rightAim
             else -> leftAim
         }
-        // Shot core fix (item 3): default aim is LOW, not mid-height.
-        // Mid-height aims at the keeper's chest and, on far-corner
-        // paths, at the bar line. Low = today's POWER placement;
-        // ShotTypeEngine below keeps CHIP high (its own override).
         val goalHeight = (frame.goalBottomY - frame.goalTopY).coerceAtLeast(1f)
         var aimY = (frame.goalBottomY - goalHeight * 0.15f).coerceIn(frame.goalTopY, frame.goalBottomY)
 
-        // Closer shot + clearer goal sighting = more authority. A keeper we
-        // can actually see (and aim around) is worth more than a blind shot.
         val proximity = (1f - range / maxRange).coerceIn(0f, 1f)
         val keeperBonus = if (frame.goalkeeperVisible) 0.15f else 0f
         var authority =
             (0.35f + 0.35f * proximity + 0.15f * frame.goalConfidence + keeperBonus)
                 .coerceIn(0f, 1f)
 
-        // G-G (batch 4): shot-type selection — chip the advanced keeper,
-        // power it close in, place it (finesse) from range. The type
-        // moves the aim INSIDE the mouth only and adjusts the duration.
-        // The reassigned aimX/aimY keep the No68-F-D34 clamp text below
-        // (targetX = aimX.coerceIn(...)) literal, so that pin still
-        // guards the clamp; the clamp itself is unchanged.
         val shotType = ShotTypeEngine.select(frame, aimX, aimY)
         aimX = shotType?.aimX ?: aimX
         aimY = shotType?.aimY ?: aimY
-        val durationHint = shotType?.durationHintMs ?: 30L
+        val pulse = try { com.assistant.RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
+        val durationHint = (shotType?.durationHintMs ?: 30L) +
+            ((pulse?.holdStretchMs ?: 0f) * 0.08f).toLong().coerceIn(0L, 12L)
 
-        // G-C (batch 4, D12): match-state posture — chase a goal late
-        // (shoot more), protect a lead late (shoot less). Only when the
-        // state is known; an unknown clock changes nothing.
         if (frame.matchStateKnown && frame.matchPhase == MatchPhase.LATE) {
             authority = when {
                 frame.matchScoreFor < frame.matchScoreAgainst -> (authority + 0.10f).coerceIn(0f, 1f)
@@ -101,21 +89,9 @@ object ShotContributor : GameplayContributor {
         return EngineContribution(
             engine = engineName,
             actionClass = ActionClass.SHOT,
-            // No68-F-D34 (completion round): the aim was clamped only
-            // >= 0 — the same one-sided clamp D5 fixed in
-            // ShotAnticipationContributor. The goal box can extend past
-            // the capture edge (the goal sits at an X end), so rightAim /
-            // aimY could exceed captureWidth/captureHeight and the
-            // dispatch would aim off-screen. Clamp both axes to the
-            // capture, same form as D5; unchanged for any on-screen goal.
             targetX = aimX.coerceIn(0f, frame.captureWidth),
             targetY = aimY.coerceIn(0f, frame.captureHeight),
             authority = authority,
-            // No68-F-D13 (closes Q67-18): the product double-discounted
-            // Shot against TrueShot (ConAI scores authority^2 x
-            // confidence, and frame/goal confidence are not independent —
-            // the goal sighting is part of the frame sighting). Weakest
-            // link: min(...).
             confidence = minOf(frame.confidence, frame.goalConfidence).coerceIn(0f, 1f),
             durationHintMs = durationHint
         )

@@ -16,21 +16,17 @@ object TrueShotContributor : GameplayContributor {
     // the dead else-branch is gone.
     private const val ENABLED_BOOST = 0.18f
 
+    private val scratchOut = ThreadLocal.withInitial { FloatArray(5) }
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && frame.hasBall && frame.goalDetected
+
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || !frame.hasBall) return null
-        // No68-F-D11: no detected goal, no shot. Without this gate the
-        // native falls back to aiming at (screenW, ballY) — the right edge
-        // at ball height, not a goal — and the "invalid gate" below could
-        // never fire (the native always writes outBuffer[0] = 1.0), so
-        // TrueShot was the only SHOT contributor that fired blind. The
-        // native's own onTarget signal (outBuffer[4], goalDetMask) exists
-        // but is never read by this file; the frame's goalDetected is the
-        // same input, checked here directly.
         if (!frame.goalDetected) return null
-        // No68-F-D12: per-call local buffer (D34 precedent for
-        // ShotOpportunityAnalysisEngine) instead of shared mutable state
-        // on this singleton.
-        val outBuffer = FloatArray(5)
+        if (frame.attackDirection != 0 && (frame.goalCenterX - frame.ballX) * frame.attackDirection <= 0f) return null
+        val outBuffer = scratchOut.get()!!
+        outBuffer.fill(0f)
 
         com.assistant.NativeBridge.nativeTrueShotCompute(
             frame.ballX, frame.ballY,

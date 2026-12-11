@@ -12,6 +12,7 @@ import com.assistant.render.ChoreographerRenderLoop
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import android.app.Activity
@@ -243,7 +244,16 @@ class OverlayService : Service(), ComponentCallbacks2 {
 
     private var captureState: CaptureState = CaptureState.IDLE
     private val captureLock = ReentrantLock()
-    private val visionScope = CoroutineScope(Dispatchers.Default + Job())
+    // Dedicated single-thread vision dispatcher: eliminates Dispatchers.Default thread
+    // hopping (which thrashed ADPF sessions) and caps Splendor-Assist vision to 1 core
+    // so eFootball's RenderThread and GameThread are never starved on Helio G81-Ultra.
+    private val visionExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "Splendor-Vision").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY
+        }
+    }
+    private val visionScope = CoroutineScope(visionExecutor.asCoroutineDispatcher() + Job())
 
     private fun readCaptureState(): CaptureState {
         captureLock.lock()
@@ -263,53 +273,39 @@ class OverlayService : Service(), ComponentCallbacks2 {
     val isProjectionFailed: Boolean
         get() = readCaptureState() == CaptureState.FAILED
 
+    private var captureIoThread: android.os.HandlerThread? = null
+    private var captureIoHandler: android.os.Handler? = null
     private var ocrIoThread: android.os.HandlerThread? = null
     private var ocrIoHandler: android.os.Handler? = null
+    private val ocrCompletionExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "OverlayOCR-Done").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
+    }
+    private val ocrInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private var lastOcrTime = 0L
-    // SPLENDOR_P12_T4_OCR_SPAM: the last OCR text logged, so identical
-    // text is not re-logged on every 1.5s OCR tick.
     @Volatile private var lastLoggedOcrText = ""
-    private var lastMatchDetectionTime = 0L
-    private val OCR_INTERVAL_MS = 1500L
+    @Volatile private var lastRecreateSurfacesMs = 0L
+    private val RECREATE_COOLDOWN_MS = 15_000L
     private var reusableBitmap: Bitmap? = null
     private val taskExecutionLock = ReentrantLock()
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 
     @Volatile private var lastFrameProcessedMs = 0L
+    private val dedupIgnoreRects = ThreadLocal.withInitial { IntArray(64 * 4) }
     private val visionInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
-    // N4: frame generation. Bumped only by abandonWedgedVision(). A
-    // coroutine captures its generation at launch; if it returns after an
-    // abandon, its finally must NOT clear the new frame's flag and its
-    // late stages must NOT write shared state or dispatch.
     private val visionGeneration = java.util.concurrent.atomic.AtomicInteger(0)
-    // N4: per-stage heartbeat of the in-flight vision coroutine, so the
-    // next wedge names the blocking stage instead of going silent.
     @Volatile private var visionStage = "idle"
     @Volatile private var visionStageStartedMs = 0L
 
-    // V53: Hardware-level locks to prevent HyperOS CPU/Network suspension
     private var wakeLock: android.os.PowerManager.WakeLock? = null
     private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
 
-    // V51: Vision Watchdog to prevent LOOP_FROZEN from coroutine death
-    private var visionStartTimeMs = 0L
-
-    // Queue item 7 (pipeline resilience, F1): the stuck-vision heal
-    // threshold. It used to be 5 s (~100 dropped frames at 20 fps). 5 s
-    // was deliberately generous when the old 500 ms watchdog was removed
-    // for a data race — it unblocked the frame pump while the coroutine
-    // was still reading the shared vision buffer. That race is closed by
-    // the N4 generation guards: abandonWedgedVision() bumps the
-    // generation, the listener allocates a FRESH buffer when the
-    // generation advanced, and late stages return early on a stale
-    // generation — so abandoning at 1 s cannot overwrite a live
-    // coroutine's bytes or clear a fresh frame's flag. 1 s is still ~20
-    // frames at 20 fps and ~20-50x a normal tens-of-ms vision pass, so a
-    // healthy but slow frame is not abandoned. It also matches
-    // VisionStageProfiler.STUCK_STAGE_MS (1000 ms) — the profiler's own
-    // definition of "stuck". Used at both the arm condition and the
-    // posted re-check below; change it in one place.
-    private val VISION_STUCK_HEAL_MS = 1_000L
+    @Volatile private var visionStartTimeMs = 0L
+    // Raised from 1_000L to 2_500L so a transient GC/PostPairReader spike does not
+    // prematurely abandon vision and storm SurfaceFlinger with ImageReader recreations.
+    private val VISION_STUCK_HEAL_MS = 2_500L
 
     // Vision-fix (Gemini vision report, 2026-12-08): a slow-but-not-wedged
     // frame (under the 1 s heal) still dispatched on a stale frame — the
@@ -666,58 +662,43 @@ class OverlayService : Service(), ComponentCallbacks2 {
         }
         // SPLENDOR_V23B_VISION_BUFFER_REUSE_END
         
-        // Queue item 6 (F5): the OCR bitmap copy used to run for every
-        // admitted frame while OCR itself fires at most every 1.5 s
-        // (OCR_INTERVAL_MS, stretched by the load-shed factor) — the copy
-        // is pure cost on the frames OCR never reads. Gate it on the same
-        // due check the trigger below uses, computed here so the copy and
-        // the trigger agree on one instant. The copy must still happen in
-        // the listener, before image.close() below.
-        // LIGHTWEIGHT-2C: no load shed anymore (LoadShedGovernor deleted
-        // in 2A) — the shed factor is always the base interval.
-        val shedFactor = 1L
-        val ocrDue = System.currentTimeMillis() - lastOcrTime >= OCR_INTERVAL_MS * shedFactor
+        val ocrNowMs = System.currentTimeMillis()
+        val ocrIntervalMs = com.assistant.GameCoexistenceGovernor.recommendedOcrIntervalMs()
+        val ocrDue = !ocrInFlight.get() &&
+            (ocrNowMs - lastOcrTime >= ocrIntervalMs) &&
+            com.assistant.GameCoexistenceGovernor.shouldRunOcr()
 
-        // Deep copy for OCR (sync safe via reusableBitmap) — only when OCR
-        // is due; otherwise the bitmap keeps its last frame and no copy
-        // is spent.
-        val ocrReady = if (ocrDue) try {
-            if (reusableBitmap == null || reusableBitmap!!.width != width || reusableBitmap!!.height != height) {
-                reusableBitmap?.recycle()
-                reusableBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        // Deep copy for OCR (serialized under taskExecutionLock so onTrimMemory()
+        // can never recycle reusableBitmap mid-copy) — only when OCR is due.
+        val ocrReady = if (ocrDue && taskExecutionLock.tryLock()) {
+            try {
+                if (reusableBitmap == null || reusableBitmap!!.isRecycled ||
+                    reusableBitmap!!.width != width || reusableBitmap!!.height != height
+                ) {
+                    reusableBitmap?.recycle()
+                    reusableBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                }
+                reusableBitmap!!.copyPixelsFromBuffer(originalBuffer)
+                true
+            } catch (_: Throwable) {
+                false
+            } finally {
+                taskExecutionLock.unlock()
             }
-            reusableBitmap!!.copyPixelsFromBuffer(originalBuffer)
-            true
-        } catch (_: Throwable) { false } else false
+        } else false
 
         // CLOSE IMAGE IMMEDIATELY: Frees native surface, prevents queue backup and faults
         image.close()
 
         // Launch Vision Coroutine with SAFE copied buffer
         if (startVision) {
-            // FIX 2: the previous frame's buffer is the slot NOT just
-            // written — read AFTER the copy above, so it is the other
-            // slot's bytes. Null on the first frame (dedup skipped).
             val priorBuffer: java.nio.ByteBuffer? = if (visionLatestInPrevious) reusableVisionBuffer else previousVisionBuffer
             launchVisionFrame(visionBuffer, priorBuffer, width, height, rowStride, pixelStride, capturedAtNanos)
         }
 
-        // Trigger OCR if interval met (uses already-populated reusableBitmap).
-        // Queue item 6 (F5): the due check already ran at the copy above
-        // (ocrDue, same instant) — ocrReady is true only when the copy ran
-        // for a due OCR, so no time re-check is needed here.
-
-        // No68-C-D19: OCR used to run inline at the end of the capture
-        // listener, on the same thread that must acquire the next frame —
-        // the bitmap snapshot copy blocked the next acquireLatestImage.
-        // Post it to the OCR handler instead so the listener returns and
-        // the next frame can be acquired; processBitmapForOCR then reads
-        // the latest bitmap, which is the right frame for advisory OCR at
-        // a 1.5 s cadence.
-        // Letter G: advisory OCR is non-critical work — under RED pressure
-        // the governor skips it for this frame (YELLOW: every 4th frame).
-        if (ocrReady && com.assistant.GameCoexistenceGovernor.shouldRunOcr()) {
-            lastOcrTime = System.currentTimeMillis()
+        // Dispatch OCR onto dedicated low-priority ocrIoHandler (separate from captureIoHandler).
+        if (ocrReady) {
+            lastOcrTime = ocrNowMs
             val ocrHandler = ocrIoHandler ?: ocrIoThread?.looper?.let { Handler(it) }
             if (ocrHandler != null) ocrHandler.post { processBitmapForOCR() } else processBitmapForOCR()
         }
@@ -784,12 +765,33 @@ class OverlayService : Service(), ComponentCallbacks2 {
             }
             try {
                 com.assistant.CrashForensics.mark(3, 2, captureFrameCount)
-                // Exact byte comparison: repeated capture content must not trigger another action.
-                if (previousVisionLayout == Triple(width, height, rowStride) && previousBuffer?.let { prior ->
-                    com.assistant.runtime.CaptureContent.same(visionBuffer, prior, width, height, rowStride, pixelStride) { x, y ->
-                        com.assistant.vision.OverlaySelfMask.isSelfDrawnCapture(x, y)
+                // Exact RGB comparison: repeated capture content must not trigger another action.
+                // Prefer zero-alloc C/NEON nativeFrameSame with packed capture-space self-mask rects;
+                // fall back cleanly to Kotlin CaptureContent.same on non-direct buffers or >64 rects.
+                val isDuplicateFrame = previousVisionLayout == Triple(width, height, rowStride) && previousBuffer?.let { prior ->
+                    val nativeResult = if (com.assistant.NativeBridge.isNativeReady()) {
+                        val rectBuf = dedupIgnoreRects.get() ?: IntArray(64 * 4)
+                        val rectCount = com.assistant.vision.OverlaySelfMask.exportCaptureRects(rectBuf)
+                        if (rectCount >= 0) {
+                            try {
+                                com.assistant.NativeBridge.nativeFrameSame(
+                                    visionBuffer, prior, width, height, rowStride, pixelStride,
+                                    if (rectCount > 0) rectBuf else null, rectCount
+                                )
+                            } catch (_: Throwable) {
+                                -1
+                            }
+                        } else -1
+                    } else -1
+                    when (nativeResult) {
+                        1 -> true
+                        0 -> false
+                        else -> com.assistant.runtime.CaptureContent.same(visionBuffer, prior, width, height, rowStride, pixelStride) { x, y ->
+                            com.assistant.vision.OverlaySelfMask.isSelfDrawnCapture(x, y)
+                        }
                     }
-                } == true) {
+                } == true
+                if (isDuplicateFrame) {
                     // SPLENDOR_P6_DEDUP_DIAG_BEGIN
                     // A duplicate frame skips VisionCore/FrameAssembler/onFrame,
                     // so the decision counter does not advance even though
@@ -1201,17 +1203,13 @@ class OverlayService : Service(), ComponentCallbacks2 {
         try { RuntimeLogger.log("VISION_STUCK source=$source inFlightMs=${busyNow - visionStartTimeMs} busySkips=$visionBusySkips stage=$visionStage stageMs=${busyNow - visionStageStartedMs} (recreating capture surfaces)", "OVERLAY") } catch (t: Throwable) { try { android.util.Log.w("OverlayService", "VISION_STUCK field log failed ($t)") } catch (_: Throwable) {} }
         keepAliveHandler.post {
             try {
-                // N4: cancelChildren() alone cannot stop the wedged
-                // coroutine (zero suspension points in its body), so
-                // abandon it first — generation bump + flag reset — then
-                // recreate. Guarded by the same staleness re-check: if
-                // the old coroutine already returned and a fresh one
-                // started, its visionStartTimeMs is fresh and must NOT be
-                // abandoned.
+                // Only abandon AND recreate if the frame is STILL wedged when this runs.
+                // Previously recreateCaptureSurfaces() sat outside this guard and tore down
+                // ImageReader unconditionally even after a transient slow frame recovered.
                 if (visionStartTimeMs > 0L && System.currentTimeMillis() - visionStartTimeMs > VISION_STUCK_HEAL_MS) {
                     abandonWedgedVision()
+                    recreateCaptureSurfaces()
                 }
-                recreateCaptureSurfaces()
             } catch (t: Throwable) {
                 try { android.util.Log.w("OverlayService", "VISION_STUCK heal failed ($t)") } catch (_: Throwable) {}
             }
@@ -1221,14 +1219,10 @@ class OverlayService : Service(), ComponentCallbacks2 {
     private fun abandonWedgedVision() {
         if (!visionInFlight.compareAndSet(true, false)) return
         val generation = visionGeneration.incrementAndGet()
-        visionStuckHealArmed = false
-        // Item 15 (Letter B): the wedged generation's smoothed ball
-        // state belongs to the dead generation — its last position and
-        // coast budget must not pull the next generation's first
-        // detections toward a stale point. BallDetector.reset() is the
-        // production caller the no53 hook was waiting for.
-        try { BallDetector.reset() } catch (_: Throwable) { }
         val stuckMs = if (visionStartTimeMs > 0L) System.currentTimeMillis() - visionStartTimeMs else -1L
+        visionStartTimeMs = 0L
+        visionStuckHealArmed = false
+        try { BallDetector.reset() } catch (_: Throwable) { }
         try { RuntimeLogger.log("VISION_ABANDONED generation=$generation stage=$visionStage stageMs=${if (visionStageStartedMs > 0L) System.currentTimeMillis() - visionStageStartedMs else -1L} inFlightMs=$stuckMs busySkips=$visionBusySkips (wedged coroutine abandoned; next frame may start)", "OVERLAY") } catch (_: Throwable) {}
     }
 
@@ -1359,7 +1353,9 @@ class OverlayService : Service(), ComponentCallbacks2 {
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
         ChoreographerRenderLoop.start()
-        ocrIoThread = android.os.HandlerThread("OverlayOCRThread", android.os.Process.THREAD_PRIORITY_DEFAULT).apply { start() }
+        captureIoThread = android.os.HandlerThread("OverlayCaptureIO", android.os.Process.THREAD_PRIORITY_DEFAULT).apply { start() }
+        captureIoHandler = android.os.Handler(captureIoThread!!.looper)
+        ocrIoThread = android.os.HandlerThread("OverlayOCRThread", android.os.Process.THREAD_PRIORITY_BACKGROUND).apply { start() }
         ocrIoHandler = android.os.Handler(ocrIoThread!!.looper)
         initializeOverlayUI()
         interceptionBridge = com.assistant.overlay.bridge.InterceptionControlRoomBridge(com.assistant.overlay.repository.InterceptionRepository.shared(this)).also { it.start() }
@@ -1484,30 +1480,21 @@ class OverlayService : Service(), ComponentCallbacks2 {
 
     @SuppressLint("InflateParams")
     private fun initializeOverlayUI() {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        // No65-D1 (THE CRASH): the inflater used to come from the raw
-        // service context, whose theme is the system
-        // Theme.DeviceDefault.Light.DarkActionBar — it cannot resolve the
-        // app's ?attr/colorTertiary, so TextView construction threw
-        // UnsupportedOperationException and onCreate died (6 crashes in
-        // ~21 s, 23:53:19–23:53:40). Inflate with a ContextThemeWrapper
-        // carrying Theme.SplendorAssist instead; the service context
-        // never gets <application android:theme> (Activities only).
         val themedContext = ContextThemeWrapper(this, com.assistant.overlay.R.style.Theme_SplendorAssist)
         val inflater = LayoutInflater.from(themedContext)
         overlayView = inflater.inflate(com.assistant.overlay.R.layout.overlay_layout, null)
         txtEngineStatus = overlayView.findViewById(com.assistant.overlay.R.id.overlay_status_text)
 
+        // Compact non-HW-accelerated overlay: avoids a 14 MB fullscreen translucent
+        // GPU/gralloc surface that forced SurfaceFlinger alpha-blending over eFootball.
         val layoutParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
             PixelFormat.TRANSLUCENT
         )
         windowManager.addView(overlayView, layoutParams)
-        
-        // REMOVED: Panic indicator painting to guarantee zero app-owned pixels in MediaProjection capture surface
         
         overlayView.post {
             com.assistant.vision.OverlaySelfMask.publishHierarchy("hud", overlayView)
@@ -1517,16 +1504,30 @@ class OverlayService : Service(), ComponentCallbacks2 {
         }
         overlayView.viewTreeObserver.addOnGlobalLayoutListener(globalLayoutListener)
         OverlaySurvivalEngine.attached()
-        // SPLENDOR_F34_TRUTH: truthful status instead of decorative claim.
         updateOverlayVisuals("🕶️ SPLENDOR ASSIST ACTIVE", Color.GREEN)
-        startTrajectoryWatchdog()
+    }
+
+    private fun collapseOverlaySurfaceForGameplay() {
+        if (!::overlayView.isInitialized) return
+        val collapse = Runnable {
+            try {
+                txtEngineStatus.visibility = View.GONE
+                panicIndicator?.visibility = View.GONE
+                overlayView.setBackgroundColor(Color.TRANSPARENT)
+                val lp = overlayView.layoutParams as? WindowManager.LayoutParams
+                if (lp != null && (lp.width != 1 || lp.height != 1)) {
+                    lp.width = 1
+                    lp.height = 1
+                    lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED.inv()
+                    windowManager.updateViewLayout(overlayView, lp)
+                }
+            } catch (_: Throwable) { }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) collapse.run()
+        else keepAliveHandler.post(collapse)
     }
 
     private fun updateOverlayVisuals(text: String, color: Int) {
-        // No68-C-D20: txtEngineStatus is GONE from the first capture start
-        // (capture purity: zero app-owned pixels in the MediaProjection
-        // surface), so every later update posted Choreographer work that
-        // painted nothing. Skip it; the pre-capture call still paints.
         if (!::txtEngineStatus.isInitialized) return
         if (txtEngineStatus.visibility != View.VISIBLE) return
         ChoreographerRenderLoop.postUpdate {
@@ -1547,12 +1548,10 @@ class OverlayService : Service(), ComponentCallbacks2 {
 
     private fun setupMediaProjectionInternal(code: Int, intent: Intent) {
         com.assistant.PerformanceHintEngine.beginCapture()
-        // Clear transient panic state on fresh capture start to prevent stale contamination
         SmartAssistRepository.clearPanic()
         
-        // Guarantee zero app-painted pixels enter MediaProjection capture surface
-        try { txtEngineStatus.visibility = View.GONE } catch (_: Throwable) {}
-        try { panicIndicator?.visibility = View.GONE } catch (_: Throwable) {}
+        // Guarantee zero app-painted pixels & zero fullscreen GPU blend during live matches
+        collapseOverlaySurfaceForGameplay()
         
         if (captureState == CaptureState.ACTIVE || captureState == CaptureState.AUTHORIZED) {
             teardownCaptureResourcesInternal()
@@ -1564,7 +1563,6 @@ class OverlayService : Service(), ComponentCallbacks2 {
 
         if (mp == null) {
             captureState = CaptureState.FAILED
-            // f5: failed capture must not leave the mod menu up.
             modMenuController?.hideLauncher()
             modMenuController?.hide()
             RuntimeLogger.log("MediaProjection setup failed: getMediaProjection returned null", "OVERLAY")
@@ -1573,34 +1571,20 @@ class OverlayService : Service(), ComponentCallbacks2 {
 
         mediaProjection = mp
 
-        // SPLENDOR_V42_AUTOHEAL_TOKENSAVE_BEGIN
         savedProjectionCode = code
         savedProjectionData = intent
-        // SPLENDOR_V42_AUTOHEAL_TOKENSAVE_END
 
         val cb = object : MediaProjection.Callback() {
             override fun onStop() {
                 super.onStop()
                 val stoppedMp = mediaProjection
                 Handler(Looper.getMainLooper()).post {
-                    // SPLENDOR_V42_AUTOHEAL_ONSTOP_BEGIN
-                    // Ignore transient stops during re-setup (a newer projection
-                    // already replaced this one) — prevents a heal loop.
                     if (stoppedMp != null && stoppedMp !== mediaProjection) return@post
-                    // SPLENDOR_V42_AUTOHEAL_ONSTOP_END
                     teardownCaptureResources(CaptureState.REVOKED)
                     RuntimeLogger.log("MediaProjection.onStop(): projection revoked; auto-healing capture.", "OVERLAY")
-                    // SPLENDOR_V42_AUTOHEAL_ONSTOP_BEGIN
-                    // Auto-recover instead of waiting for a manual tap. Small
-                    // delay lets the system settle after the revoke.
-                    // CAPTUREFIX-2: silent variant — onStop can fire
-                    // mid-match, so no reauth activity and no prompt here;
-                    // a dead token defers reauth to the next non-match
-                    // moment instead.
                     Handler(Looper.getMainLooper()).postDelayed({
                         try { autoHealCaptureSilent() } catch (_: Throwable) {}
                     }, 2000L)
-                    // SPLENDOR_V42_AUTOHEAL_ONSTOP_END
                 }
             }
         }
@@ -1611,8 +1595,6 @@ class OverlayService : Service(), ComponentCallbacks2 {
         recreateCaptureSurfacesInternal()
     }
 
-    // No68-C-D16: the wrapper used to discard recreateCaptureSurfacesInternal's
-    // CaptureResult, so the keepalive could not tell success from failure.
     private fun recreateCaptureSurfaces(): CaptureResult {
         captureLock.lock()
         try {
@@ -1649,11 +1631,6 @@ class OverlayService : Service(), ComponentCallbacks2 {
             finalHeight = (metrics.heightPixels * scale).toInt() and 0xFFFFFFFE.toInt()
         }
 
-        // SPLENDOR_V42_ZERO_CAPTURE_GUARD_BEGIN
-        // Field log 2026-10-02 15:47: capture=0x0 source=0x0 -> ImageReader
-        // created with 0x0 dimensions -> no frame ever delivered -> COLLECT_ZERO
-        // spam + EARLY DEATH. windowManager.currentWindowMetrics.bounds can
-        // return 0x0 when the service starts before the display is ready.
         if (finalWidth <= 0 || finalHeight <= 0) {
             @Suppress("DEPRECATION")
             windowManager.defaultDisplay.getRealMetrics(metrics)
@@ -1662,15 +1639,22 @@ class OverlayService : Service(), ComponentCallbacks2 {
             RuntimeLogger.log("ZERO_CAPTURE_GUARD: window metrics 0x0, fell back to display " + finalWidth + "x" + finalHeight, "OVERLAY")
         }
         if (finalWidth <= 0 || finalHeight <= 0) {
-            // Last resort: fixed 288x640 (0.4x of 720x1600) so capture can never be 0x0.
             finalWidth = 288
             finalHeight = 640
             RuntimeLogger.log("ZERO_CAPTURE_GUARD: display metrics also 0x0, forced 288x640", "OVERLAY")
         }
-        // SPLENDOR_V42_ZERO_CAPTURE_GUARD_END
+
+        val isInitial = virtualDisplay == null
+        val dimensionsChanged = finalWidth != currentWidth || finalHeight != currentHeight || metrics.densityDpi != currentDpi
+        val nowMs = System.currentTimeMillis()
+        // Shared cooldown: prevents 2-3x ImageReader recreates within 500ms from
+        // uncoordinated callers stalling SurfaceFlinger & eFootball.
+        if (!isInitial && !dimensionsChanged && nowMs - lastRecreateSurfacesMs < RECREATE_COOLDOWN_MS) {
+            return CaptureResult.SUCCESS
+        }
+        lastRecreateSurfacesMs = nowMs
 
         com.assistant.vision.OverlaySelfMask.setCaptureScale(finalWidth, finalHeight, if (scale > 0f) (finalWidth / scale).toInt() else finalWidth, if (scale > 0f) (finalHeight / scale).toInt() else finalHeight)
-        // SPLENDOR_V12A_CAMERA_PROFILE_BEGIN
         com.assistant.vision.CameraProfile.setCaptureScale(
             finalWidth,
             finalHeight,
@@ -1678,32 +1662,24 @@ class OverlayService : Service(), ComponentCallbacks2 {
             if (scale > 0f) (finalHeight / scale).toInt() else finalHeight
         )
         com.assistant.vision.CameraProfile.logDiagnosticsOnce()
-        // SPLENDOR_V12A_CAMERA_PROFILE_END
-        // N5: publish the live capture bounds to core so the dispatch
-        // choke point (HybridExecutionTerminal.route) can clamp requests
-        // to this frame — core cannot read CameraProfile (app module).
         try { com.assistant.execution.DispatchBounds.set(finalWidth.toFloat(), finalHeight.toFloat()) } catch (_: Throwable) {}
 
-        val isInitial = virtualDisplay == null
-        val dimensionsChanged = finalWidth != currentWidth || finalHeight != currentHeight || metrics.densityDpi != currentDpi
-
-        // SPLENDOR_P6_GEOMETRY_LOG_BEGIN
-        // Log live geometry + orientation on every (re)create so the
-        // 288x640-vs-640x288 question is answerable from the log alone.
         if (isInitial || dimensionsChanged) {
             RuntimeLogger.log("CAPTURE_GEOMETRY " + finalWidth + "x" + finalHeight + " orientation=" + (if (finalWidth < finalHeight) "PORTRAIT" else "LANDSCAPE") + " source=" + (if (scale > 0f) (finalWidth / scale).toInt() else finalWidth) + "x" + (if (scale > 0f) (finalHeight / scale).toInt() else finalHeight), "OVERLAY")
         }
-        // SPLENDOR_P6_GEOMETRY_LOG_END
+
+        // Bind ImageReader exclusively to captureIoHandler (NEVER shared with ML Kit OCR).
+        val readerHandler = captureIoHandler ?: captureIoThread?.looper?.let { Handler(it) } ?: Handler(Looper.getMainLooper())
 
         if (isInitial) {
             val reader = ImageReader.newInstance(finalWidth, finalHeight, PixelFormat.RGBA_8888, 2)
-            reader.setOnImageAvailableListener(imageAvailableListener, ocrIoHandler ?: ocrIoThread?.looper?.let { Handler(it) } ?: Handler(Looper.getMainLooper()))
+            reader.setOnImageAvailableListener(imageAvailableListener, readerHandler)
             imageReader = reader
             virtualDisplay = mediaProjection?.createVirtualDisplay("HybridCoachScreen", finalWidth, finalHeight, metrics.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY, reader.surface, null, null)
         } else {
             val oldReader = imageReader
             val newReader = ImageReader.newInstance(finalWidth, finalHeight, PixelFormat.RGBA_8888, 2)
-            newReader.setOnImageAvailableListener(imageAvailableListener, ocrIoHandler ?: Handler(Looper.getMainLooper()))
+            newReader.setOnImageAvailableListener(imageAvailableListener, readerHandler)
             
             imageReader = newReader
             
@@ -1712,38 +1688,16 @@ class OverlayService : Service(), ComponentCallbacks2 {
             }
             virtualDisplay?.setSurface(newReader.surface)
             
-            // CRASH-FIX (2026-12-10): do NOT close the old reader inline
-            // here — the listener may be mid-copy from its native plane
-            // buffer on the OCR-handler thread. Drain the close onto the
-            // same handler the listener runs on, so it executes only
-            // after every queued listener invocation has finished its
-            // copy; the captureLock in the listener is the primary
-            // serialization, this is the belt-and-braces for the
-            // main-looper fallback path. If the post fails (handler
-            // dead), close inline — under captureLock the listener
-            // cannot be mid-copy, and a dead handler means no listener
-            // can run.
-            val closeHandler = ocrIoHandler ?: ocrIoThread?.looper?.let { Handler(it) } ?: Handler(Looper.getMainLooper())
-            val closePosted = try { closeHandler.post { try { oldReader?.close() } catch (_: Throwable) {} } } catch (_: Throwable) { false }
+            val closePosted = try { readerHandler.post { try { oldReader?.close() } catch (_: Throwable) {} } } catch (_: Throwable) { false }
             if (!closePosted) { try { oldReader?.close() } catch (_: Throwable) {} }
 
-            // CRASH-FIX (2026-12-10): the V38 cancelChildren() line is
-            // deleted — it cannot stop the wedged coroutine (zero
-            // suspension points; see the comment at abandonWedgedVision),
-            // so it was a no-op masquerading as a force-kill. The
-            // protection is abandonWedgedVision() before recreate plus
-            // the captureLock in the listener, not cancellation.
-            // N6: a rotation changes the frame space (288x640 <-> 640x288).
-            // The ball-velocity bridge keeps its previous position across
-            // publishes with no space tag, so one velocity sample straddles
-            // the rotation. Reset it when the dimensions change so the next
-            // publish has no previous frame instead of a cross-era delta.
             if (dimensionsChanged) {
+                try { BallDetector.reset() } catch (_: Throwable) {}
+                try { MotionTracker.reset() } catch (_: Throwable) {}
+                try { resetFrameHistory() } catch (_: Throwable) {}
             }
-            // Do NOT prematurely force visionInFlight = false while background coroutine is still reading/assembling
-            // visionInFlight resets cleanly in the coroutine finally block
             
-            RuntimeLogger.log("recreateCaptureSurfaces: ImageReader replaced via setSurface (resize=$dimensionsChanged). Vision pipeline force-reset.", "OVERLAY")
+            RuntimeLogger.log("recreateCaptureSurfaces: ImageReader replaced via setSurface (resize=$dimensionsChanged).", "OVERLAY")
         }
         
         currentWidth = finalWidth
@@ -1840,156 +1794,90 @@ class OverlayService : Service(), ComponentCallbacks2 {
     }
 
     private fun processBitmapForOCR() {
-        if (reusableBitmap == null || reusableBitmap!!.isRecycled) return
-        if (taskExecutionLock.tryLock()) {
-            try {
-                // P1: reuse a pooled snapshot bitmap instead of
-                // allocating + recycling one per 1.5 s tick. The pool
-                // fill is an exact byte copy (same pixels the fresh
-                // copy held); on any pool failure fall back to the
-                // legacy copy + recycle so OCR never loses a tick.
-                val source = reusableBitmap!!
-                var pooledSnapshot: Bitmap? = null
-                var pooled = false
+        if (!ocrInFlight.compareAndSet(false, true)) return
+        var handedToRecognizer = false
+        try {
+            var snapshot: Bitmap? = null
+            var pooled = false
+            var snapW = 0
+            var snapH = 0
+            if (taskExecutionLock.tryLock()) {
                 try {
-                    val acquired = com.assistant.SnapshotBufferPool.acquire(source.width, source.height, source.config ?: Bitmap.Config.ARGB_8888)
-                    if (com.assistant.SnapshotBufferPool.fill(acquired, source)) {
-                        pooledSnapshot = acquired
-                        pooled = true
-                    } else {
-                        try { acquired.recycle() } catch (_: Throwable) {}
+                    val source = reusableBitmap
+                    if (source != null && !source.isRecycled) {
+                        snapW = source.width
+                        snapH = source.height
+                        var pooledSnapshot: Bitmap? = null
+                        try {
+                            val acquired = com.assistant.SnapshotBufferPool.acquire(snapW, snapH, source.config ?: Bitmap.Config.ARGB_8888)
+                            if (com.assistant.SnapshotBufferPool.fill(acquired, source)) {
+                                pooledSnapshot = acquired
+                                pooled = true
+                            } else {
+                                try { acquired.recycle() } catch (_: Throwable) {}
+                            }
+                        } catch (_: Throwable) {}
+                        snapshot = pooledSnapshot ?: source.copy(source.config ?: Bitmap.Config.ARGB_8888, false)
                     }
+                } finally {
+                    taskExecutionLock.unlock()
+                }
+            }
+            val snap = snapshot ?: return
+            if (snapW <= 0 || snapH <= 0) {
+                try {
+                    if (pooled) com.assistant.SnapshotBufferPool.release(snap) else snap.recycle()
                 } catch (_: Throwable) {}
-                val snapshot = pooledSnapshot ?: source.copy(source.config ?: Bitmap.Config.ARGB_8888, false)
-                val snapshotForClosure = snapshot
-                val pooledForClosure = pooled
-                
-                recognizer.process(InputImage.fromBitmap(snapshot, 0))
-                    .addOnCompleteListener { task ->
+                return
+            }
+            val snapshotForClosure = snap
+            val pooledForClosure = pooled
+            val widthForClosure = snapW.toFloat()
+            val heightForClosure = snapH.toFloat()
+            handedToRecognizer = true
+
+            recognizer.process(InputImage.fromBitmap(snap, 0))
+                .addOnCompleteListener(ocrCompletionExecutor) { task ->
+                    try {
                         try {
                             if (pooledForClosure) com.assistant.SnapshotBufferPool.release(snapshotForClosure)
                             else snapshotForClosure.recycle()
                         } catch (_: Throwable) {}
-                        
+
                         if (task.isSuccessful) {
                             val visionText = task.result
-                        val keptBlocks = visionText.textBlocks.filterNot {
-                            com.assistant.vision.OverlaySelfMask.isSelfDrawnCapture(it.boundingBox)
-                        }
-                        val detectedText = keptBlocks.joinToString(" ") { it.text }
-                            .replace("\n", " ")
-                        // OCR page-gate (Ed 2026-12-06): thread the blocks
-                        // through with centre fractions; blocks with a null
-                        // box are dropped here only (their text still reaches
-                        // MatchStateEngine via the joined string).
-                        val gateBlocks = keptBlocks.mapNotNull { b ->
-                            b.boundingBox?.let { box ->
-                                GamePlanGate.GateBlock(
-                                    b.text,
-                                    box.centerX().toFloat() / snapshotForClosure.width.toFloat(),
-                                    box.centerY().toFloat() / snapshotForClosure.height.toFloat()
-                                )
+                            val keptBlocks = visionText.textBlocks.filterNot {
+                                com.assistant.vision.OverlaySelfMask.isSelfDrawnCapture(it.boundingBox)
                             }
-                        }
+                            val detectedText = keptBlocks.joinToString(" ") { it.text }
+                                .replace("\n", " ")
+                            val gateBlocks = keptBlocks.mapNotNull { b ->
+                                b.boundingBox?.let { box ->
+                                    GamePlanGate.GateBlock(
+                                        b.text,
+                                        box.centerX().toFloat() / widthForClosure,
+                                        box.centerY().toFloat() / heightForClosure
+                                    )
+                                }
+                            }
 
-                        UiStateObserver.observeText(detectedText, gateBlocks)
-                        com.assistant.vision.OverlaySelfMask.tickAndLog()
+                            UiStateObserver.observeText(detectedText, gateBlocks)
+                            com.assistant.vision.OverlaySelfMask.tickAndLog()
 
-                        if (detectedText.isNotBlank() && detectedText != lastLoggedOcrText) {
-                            lastLoggedOcrText = detectedText
-                            RuntimeMetricsRegistry.ocrDetections.incrementAndGet()
-                            RuntimeLogger.log("OCR: ${detectedText.take(120)}", "OCR")
+                            if (detectedText.isNotBlank() && detectedText != lastLoggedOcrText) {
+                                lastLoggedOcrText = detectedText
+                                RuntimeMetricsRegistry.ocrDetections.incrementAndGet()
+                                RuntimeLogger.log("OCR: ${detectedText.take(120)}", "OCR")
+                            }
                         }
-
-                        if (
-                            detectedText.isNotBlank() &&
-                            !detectedText.contains("SPLENDOR ASSIST", true) &&
-                            !detectedText.contains("Runtime Summary", true) &&
-                            !detectedText.contains("Runtime Nodes", true) &&
-                            !detectedText.contains("Start Engine", true) &&
-                            !detectedText.contains("View Logs", true) &&
-                            !detectedText.contains("Activate All Adapters", true) &&
-                            !detectedText.contains("🕶️", true) &&
-                            !detectedText.contains("ENGINE READY", true) &&
-                            !detectedText.contains("BLOCKED:", true) &&
-                            !detectedText.contains("Audit :", true) &&
-                            !detectedText.contains("Verified :", true) &&
-                            (
-                                detectedText.contains("time", true) ||
-                                detectedText.contains("match", true) ||
-                                detectedText.contains("vs", true) ||
-                                detectedText.contains("score", true)
-                            ) &&
-                            System.currentTimeMillis() - lastMatchDetectionTime >= 5000L
-                        ) {
-                            lastMatchDetectionTime = System.currentTimeMillis()
-                            // AUTO-PANIC GATE: the OCR match-detection may
-                            // only sustain panic the user enabled. It must
-                            // never turn panic on by itself — before this
-                            // gate it re-activated panic every ~5s after
-                            // match detection even when the user had the
-                            // Panic switch OFF (panic 90-99.7% despite the
-                            // switches being OFF), feeding the panic flood.
-                            // panicUserEnabled is set only by the user's
-                            // Panic toggle, so with the switch OFF this
-                            // block still routes the OCR vector below but
-                            // leaves panic alone.
-                            if (SmartAssistRepository.panicUserEnabled()) {
-                                SmartAssistRepository.activatePanic()
-                            }
-                            val lv = com.assistant.LiveVectorResolver.resolve(
-                                reusableBitmap?.width?.toFloat() ?: 1080f,
-                                reusableBitmap?.height?.toFloat() ?: 2400f
-                            )
-                            val pipe = com.assistant.SmartAssistPipeline()
-                            val vectorDx = lv.endX - lv.startX
-                            val vectorDy = lv.endY - lv.startY
-                            val vectorDistance = kotlin.math.hypot(vectorDx, vectorDy)
-                            val dec = if (lv.hasRealData) {
-                                pipe.computeOptimalVector(lv.startX, lv.startY, lv.endX, lv.endY, lv.duration)
-                            } else {
-                                null
-                            }
-                            // The OCR decision used to be only logged ("submitted" was
-                            // just a boolean). Route it into the bus when shouldAct:
-                            // the bus still gates it (reservations, UiExecutionGate),
-                            // and the 5s match-detection cooldown above limits the rate.
-                            // G2 (item 20): bind the request so its actionId is
-                            // available for the timing-feedback submit leg.
-                            val submitted = if (dec?.shouldAct == true) {
-                                val ocrRequest = pipe.createExecutionRequest(dec)
-                                val ok = com.assistant.execution.HybridExecutionTerminal.route(ocrRequest)
-                                if (ok) GestureTimingFeedbackEngine.recordSubmission(ocrRequest.actionId)
-                                // PULSE-3: OCR submit leg (measurement only;
-                                // no frame timestamp in scope — 0L = unknown).
-                                if (ok) try { com.assistant.RuntimePulseEngine.recordSubmit(ocrRequest.actionId.hashCode(), 0L, System.nanoTime()) } catch (_: Throwable) { }
-                                ok
-                            } else {
-                                false
-                            }
-                            RuntimeLogger.log(
-                                "SMART_ASSIST_GATE real=${lv.hasRealData} distance=${vectorDistance.toInt()} duration=${lv.duration} action=${dec?.actionType ?: "NO_REAL_DATA"} shouldAct=${dec?.shouldAct ?: false} submitted=$submitted",
-                                "SMART_ASSIST"
-                            )
-                            RuntimeMetricsRegistry.matchDetections.incrementAndGet()
-                            // No63-D19: recording/saved parameters removed
-                            // — no recording/saved state exists in the repo,
-                            // so they were always false here and their text
-                            // segments could never appear.
-                            RuntimeNotificationCoordinator.update(
-                                context = applicationContext,
-                                antiban = true,
-                                matchDetected = true
-                            )
-                            RuntimeLogger.log("SMART_ASSIST_GATE match detected, overlay active", "SMART_ASSIST")
-                            updateOverlayVisuals("🕶️", Color.GREEN)
-                            // Delayed empty runnable removed
-                        }
+                    } finally {
+                        ocrInFlight.set(false)
                     }
                 }
-            } finally {
-                taskExecutionLock.unlock()
-            }
+        } catch (_: Throwable) {
+            if (!handedToRecognizer) ocrInFlight.set(false)
+        } finally {
+            if (!handedToRecognizer) ocrInFlight.set(false)
         }
     }
 
@@ -1997,22 +1885,17 @@ class OverlayService : Service(), ComponentCallbacks2 {
         isRunning = true
     }
 
-    private fun startTrajectoryWatchdog() {
-        trajectoryRunnable = object : Runnable {
-            override fun run() {
-                if (!::overlayView.isInitialized) return
-                val panicActive = SmartAssistRepository.panicActive()
-                if (lastPanicState != panicActive) {
-                    lastPanicState = panicActive
-                    // overlayView MUST remain fully transparent to prevent MediaProjection pixel contamination.
-                    overlayView.setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                    // Never paint app-owned pixels (red indicator) into the capture surface
-                    panicIndicator?.visibility = View.GONE
-                }
-                trajectoryHandler.postDelayed(this, 250L)
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Immediately resize MediaProjection & refresh CameraProfile/DispatchBounds on
+        // portrait <-> landscape switch instead of waiting up to 45 s for keepalive.
+        if (captureState == CaptureState.ACTIVE || captureState == CaptureState.AUTHORIZED) {
+            keepAliveHandler.post {
+                try {
+                    recreateCaptureSurfaces()
+                } catch (_: Throwable) { }
             }
         }
-        trajectoryHandler.post(trajectoryRunnable!!)
     }
 
     @Suppress("DEPRECATION")
@@ -2031,37 +1914,15 @@ class OverlayService : Service(), ComponentCallbacks2 {
     }
 
     override fun onDestroy() {
-        // CAPTUREAUTHORITY: stop the capture-backend monitor and the
-        // screencap poll before the surfaces go away.
         com.assistant.CaptureAuthority.stop()
-        // Tear down both surfaces so engine shutdown cannot leave a stale
-        // control surface floating over the game.
         modMenuController?.hideLauncher()
         modMenuController?.hide()
         modMenuController = null
-        // No66-D19: stop the interception bridge next to the ModMenu
-        // teardown — the bridge's collector writes the registry for the
-        // life of the process unless stop() cancels its scope, so a
-        // START_STICKY stop/start cycle used to leave the old collector
-        // running beside the new one.
         interceptionBridge?.stop()
         interceptionBridge = null
         SmartAssistRepository.clearPanic()
-        // No62-D7: clearAll() covers every published tag (hud, modmenu,
-        // any future publisher) instead of only "hud" — the mask must
-        // not outlive the service under any tag. clearPrefix("hud") is
-        // subsumed: clearAll() clears each key through clear(), which
-        // is what clearPrefix did per key.
         com.assistant.vision.OverlaySelfMask.clearAll()
-        // L4 (batch 1): teardown attribution — the service destroy is a
-        // system teardown event; record it BEFORE shutdown() so the
-        // TEARDOWN line can correlate this shutdown to the destroy.
         com.assistant.TeardownAttributionEngine.noteServiceDestroy()
-        // FOLLOW-UP (2026-11-29): AOV session-end dump — MUST precede
-        // shutdown(): RuntimeCoordinator.shutdown() zeroes every AOV
-        // counter via ActionOutcomeVerifier.reset(), so a dump after it
-        // would read all zeros like the boot snapshot. Same format and
-        // tag as boot so the two dumps compare by grep.
         try { RuntimeLogger.log(AppContributorRegistration.dumpRuntimeProof(), "RUNTIME") } catch (_: Throwable) { }
         com.assistant.RuntimeCoordinator.shutdown(caller = "OverlayService.onDestroy")
         OverlaySurvivalEngine.destroyed()
@@ -2088,39 +1949,36 @@ class OverlayService : Service(), ComponentCallbacks2 {
         processingThread?.interrupt()
         processingThread = null
         visionScope.cancel()
+        try { visionExecutor.shutdownNow() } catch (_: Throwable) {}
 
         teardownCaptureResources(CaptureState.IDLE)
 
-        // CRASH-FIX (2026-12-10): quit the OCR thread BEFORE closing
-        // the recognizer — close() while an in-flight recognizer.process()
-        // is still inside ML Kit native code is a native teardown race.
-        // quitSafely() drains already-queued OCR work first; join() is
-        // bounded (2 s) so a wedged thread cannot hang destroy.
+        try { captureIoThread?.quitSafely(); captureIoThread?.join(1000L) } catch (_: Throwable) {}
+        captureIoThread = null
+        captureIoHandler = null
         try { ocrIoThread?.quitSafely(); ocrIoThread?.join(2000L) } catch (_: Throwable) {}
         ocrIoThread = null
+        ocrIoHandler = null
+        try { ocrCompletionExecutor.shutdownNow() } catch (_: Throwable) {}
         try { recognizer.close() } catch (_: Throwable) {}
-        reusableBitmap?.recycle()
-        reusableBitmap = null
+        if (taskExecutionLock.tryLock()) {
+            try {
+                reusableBitmap?.recycle()
+                reusableBitmap = null
+            } finally {
+                taskExecutionLock.unlock()
+            }
+        }
 
         ChoreographerRenderLoop.stop()
 
-        
-        // V53: Release hardware locks
         try {
             wakeLock?.let { if (it.isHeld) it.release() }
             wifiLock?.let { if (it.isHeld) it.release() }
         } catch (_: Throwable) {}
 
-        // SPLENDOR_P6_ZOMBIE_CLEANUP_BEGIN
-        // The self-heal agent is started in onCreate but was never stopped
-        // here, and the static instance was never cleared: after stopSelf
-        // the agent kept running against a destroyed service (session-2
-        // zombie: 5,205x COLLECT_ZERO over 2h25m). Stop the agent and clear
-        // the instance so later captureState()/deliver() calls cannot act
-        // on a dead service. onCreate re-inits both on the next start.
         try { com.assistant.RuntimeSelfHealEngine.stop() } catch (_: Throwable) {}
         instance = null
-        // SPLENDOR_P6_ZOMBIE_CLEANUP_END
 
         super.onDestroy()
     }

@@ -104,6 +104,7 @@ class App : Application() {
                         15 -> {
                             RuntimePulseEngine.onMemoryTrim(level)
                             MemoryCaptureGateEngine.onTierChange("CRITICAL", memoryAvailMb())
+                            try { NonEssentialCacheEvictor.evictIfDue() } catch (_: Throwable) { }
                         }
                         else -> { /* 20 UI_HIDDEN, 40/60/80: not pressure, ignore */ }
                     }
@@ -114,22 +115,19 @@ class App : Application() {
                     if (getCurrentProcessName() != packageName) return
                     RuntimePulseEngine.onLowMemory()
                     MemoryCaptureGateEngine.onTierChange("CRITICAL", memoryAvailMb())
+                    try { NonEssentialCacheEvictor.evictIfDue() } catch (_: Throwable) { }
                 } catch (_: Throwable) { }
             }
         })
-        try { CrashForensics.install() } catch (t: Throwable) { android.util.Log.e("App", "CrashForensics.install failed, no crash forensics this session", t) }
-        // NATIVE-CRASH-LOGGER (Dec 10 crash round): point the in-process
-        // signal handler at filesDir/native_sig_crash.txt (preferred over
-        // the /sdcard default). Guarded; a missing symbol on an old .so
-        // throws UnsatisfiedLinkError here and is swallowed — never blocks
-        // boot. Calling NativeBridge also triggers the library load, which
-        // installs the handler via JNI_OnLoad before this setter runs.
-        try { NativeBridge.nativeSetCrashLogPath(java.io.File(filesDir, "native_sig_crash.txt").absolutePath) } catch (_: Throwable) { }
-
         val currentProcess = getCurrentProcessName()
         val isMainProcess = currentProcess == packageName
-        // FIX #5: Use centralized constants to prevent silent role drift
         val isBackgroundProcess = currentProcess.endsWith(ROLE_SUFFIX_SURVIVAL) || currentProcess.endsWith(ROLE_SUFFIX_TELEMETRY)
+
+        if (isMainProcess) {
+            try { CrashForensics.install() } catch (t: Throwable) { android.util.Log.e("App", "CrashForensics.install failed, no crash forensics this session", t) }
+            // Load libsplendor_native.so ONLY in main process (never :survival — saves ~13MB PSS).
+            try { NativeBridge.nativeSetCrashLogPath(java.io.File(filesDir, "native_sig_crash.txt").absolutePath) } catch (_: Throwable) { }
+        }
 
         // FIX #2: Capture storage initialization result to detect degraded bootstrap state
         val storageReady = SplendorStorageRoot.initialize()

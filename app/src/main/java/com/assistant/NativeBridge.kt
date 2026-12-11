@@ -198,6 +198,34 @@ object NativeBridge {
         out: BooleanArray
     ): Int
 
+    // Full zero-alloc native PostPairReader (steps 1..3 in one JNI call).
+    // Returns 1 if a post pair was found (16 floats written into outResult),
+    // 0 if no pair qualified, or a negative error code (triggers Kotlin fallback).
+    @JvmStatic
+    external fun nativePostPairRead(
+        buffer: java.nio.ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        outResult: FloatArray
+    ): Int
+
+    // Native C/NEON frame deduplication with packed capture-space self-mask
+    // ignore rectangles [left, top, right, bottom]. Returns 1 if identical,
+    // 0 if differing, or <0 on error (triggers Kotlin CaptureContent fallback).
+    @JvmStatic
+    external fun nativeFrameSame(
+        bufA: java.nio.ByteBuffer,
+        bufB: java.nio.ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        ignoreRects: IntArray?,
+        rectCount: Int
+    ): Int
+
     // #127 (gap 8, second native piece): the ring reader's scan
     // (ControlledRingReader.read step 1) in native C/NEON — one call
     // per frame, never per-pixel. Fills the per-row arrays in place
@@ -349,6 +377,7 @@ init {
 
 
 
+    @JvmStatic
     external fun nativeBuildUpPressCompute(
         hasBall: Boolean,
         trusted: Boolean,

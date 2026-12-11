@@ -46,39 +46,12 @@ object SpeedCompensationContributor : GameplayContributor {
             authority = authority,
             confidence = frame.confidence,
             durationHintMs = run {
-                // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted —
-                // the cross-process aggression channel died with it.
-                // FilterEngine deleted Dec 10 — no live aggression
-                // signal exists anywhere. Fixed 1.0f: the gameplay
-                // push is inert at 1.0x until a gameplay-side signal
-                // drives it. The registry's own no-file default was
-                // also 1.0f.
-                val aggro = 1.0f
-                val p = when {
-                    // #138: the verdict/tier shortening branches are deleted
-                    // the same way as the brake (#119). Thermal, battery,
-                    // CHOKING/memory, input-lagging, SEIZURE and
-                    // JITTERY/PRESSURE are all strain signals, not gameplay
-                    // signals — shortening the gesture for them buys
-                    // smoothness by weakening a gameplay engine (Ed's
-                    // standing rule). Under strain alone the window now
-                    // falls through to full strength (1.0x, or the 1.2x
-                    // extremist branch). The shed sheds capture rate
-                    // (#116), vision work (#115) and OCR/analytics (#118)
-                    // instead. The bus snapshot + its seven local vals are
-                    // deleted with the branches (now dead).
-                    // #119 (gap 6): the shed brake is deliberately NOT read
-                    // here. A live brake must never shorten a gesture (Ed's
-                    // standing rule: never buy smoothness by weakening a
-                    // gameplay engine). The brake's old shortening branches
-                    // are deleted; under brake alone the window now falls
-                    // through to full strength (1.0x, or the 1.2x extremist
-                    // branch). The shed sheds capture rate (#116), vision
-                    // work (#115) and OCR/analytics (#118) instead.
-                    aggro > 1.5f -> 1.2f // EXTREMIST OVERRIDE: Force longer holds for guaranteed execution
-                    else -> 1.0f
-                }
-                (30L * p).toLong().coerceIn(12L, if (aggro > 1.5f) 90L else 60L)
+                // Embedded per-engine congestion adaptation (no separate perf service):
+                // never shorten under strain; stretch modestly under server congestion
+                // so inputs stay registered across slow Konami ticks.
+                val pulse = try { RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
+                val stretchMs = ((pulse?.holdStretchMs ?: 0f) * 0.12f).toLong().coerceIn(0L, 18L)
+                (30L + stretchMs).coerceIn(24L, 60L)
             }
         )
     }

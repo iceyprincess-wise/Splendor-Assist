@@ -135,13 +135,13 @@ object TransitionContributor : GameplayContributor {
             }
             return EngineContribution(
                 engine = engineName,
-                actionClass = ActionClass.DEFEND,
+                actionClass = ActionClass.MOVE,
                 targetX = lineX,
                 targetY = controlledY,
                 authority = coverScaledAuthority(0.50f),
                 confidence = frame.confidence,
                 durationHintMs = 40L,
-                targetEntityId = controlled.id,
+                targetEntityId = frame.ownerId ?: controlled.id,
                 defenseMode = DefenseMode.HOLD
             )
         }
@@ -162,11 +162,6 @@ object TransitionContributor : GameplayContributor {
             val lo = minOf(defX, midX)
             val hi = maxOf(defX, midX)
             var targetX = (defX + midX) * 0.5f
-            // Goalside nudge, detected goal only: toward the goal
-            // centre, only when it lies on the DEFENSIVE side of the
-            // midpoint (the defensiveLineX side — low X when attacking
-            // right, high X when attacking left), at most 10% of the
-            // inter-line gap, clamped in-interval.
             if (frame.goalDetected && frame.goalCenterX.isFinite()) {
                 val goalX = frame.goalCenterX.coerceIn(0f, frame.captureWidth)
                 val goalOnDefensiveSide = if (defX < midX) goalX < targetX else goalX > targetX
@@ -177,13 +172,13 @@ object TransitionContributor : GameplayContributor {
             }
             return EngineContribution(
                 engine = engineName,
-                actionClass = ActionClass.DEFEND,
+                actionClass = ActionClass.MOVE,
                 targetX = targetX.coerceIn(lo, hi).coerceIn(0f, frame.captureWidth),
                 targetY = controlledY,
                 authority = 0.45f,
                 confidence = frame.confidence,
                 durationHintMs = 40L,
-                targetEntityId = controlled.id,
+                targetEntityId = frame.ownerId ?: controlled.id,
                 defenseMode = DefenseMode.HOLD
             )
         }

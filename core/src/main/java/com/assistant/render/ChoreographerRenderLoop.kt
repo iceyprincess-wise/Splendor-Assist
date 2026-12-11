@@ -13,60 +13,87 @@ object ChoreographerRenderLoop : Choreographer.FrameCallback {
     private val pendingUpdates = mutableListOf<() -> Unit>()
     @Volatile
     private var isRunning = false
+    @Volatile
+    private var frameScheduled = false
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
-    // CRL-D4: @Synchronized makes the idempotence check-and-set atomic —
-    // two concurrent start() calls can no longer both pass the guard and
-    // post the callback twice.
     @Synchronized
     fun start() {
         if (isRunning) return
         choreographer = Choreographer.getInstance()
         isRunning = true
-        choreographer?.postFrameCallback(this)
+        val hasPending = synchronized(pendingUpdates) { pendingUpdates.isNotEmpty() }
+        if (hasPending && !frameScheduled) {
+            frameScheduled = true
+            choreographer?.postFrameCallback(this)
+        }
     }
 
     @Synchronized
     fun stop() {
         isRunning = false
+        frameScheduled = false
         choreographer?.removeFrameCallback(this)
         choreographer = null
         synchronized(pendingUpdates) { pendingUpdates.clear() }
     }
 
     fun postUpdate(update: () -> Unit) {
-        synchronized(pendingUpdates) { pendingUpdates.add(update) }
+        val shouldSchedule = synchronized(pendingUpdates) {
+            pendingUpdates.add(update)
+            if (isRunning && !frameScheduled) {
+                frameScheduled = true
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldSchedule) {
+            val ch = choreographer
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                ch?.postFrameCallback(this)
+            } else {
+                mainHandler.post {
+                    if (isRunning) choreographer?.postFrameCallback(this)
+                }
+            }
+        }
     }
 
-    // Framework callback: Choreographer.FrameCallback fixes this
-    // signature, so the parameter stays — the underscore marks it
-    // explicitly unused (the loop never reads the frame timestamp).
     override fun doFrame(_frameTimeNanos: Long) {
-        if (!isRunning) return
-        try {
-            val updatesToRun = synchronized(pendingUpdates) {
+        if (!isRunning) {
+            frameScheduled = false
+            return
+        }
+        val updatesToRun = synchronized(pendingUpdates) {
+            frameScheduled = false
+            if (pendingUpdates.isEmpty()) emptyList()
+            else {
                 val copy = pendingUpdates.toList()
                 pendingUpdates.clear()
                 copy
             }
-            for (update in updatesToRun) {
+        }
+        for (update in updatesToRun) {
+            try {
+                update()
+            } catch (e: Throwable) {
                 try {
-                    update()
-                } catch (e: Throwable) {
-                    // CRL-D1: the log call itself must never kill the loop
-                    // or skip the rest of this frame's batch.
-                    try {
-                        RuntimeLogger.log("ChoreographerRenderLoop dropped failing overlay update: ${e.javaClass.simpleName}: ${e.message}", "ChoreographerRenderLoop")
-                    } catch (_: Throwable) {
-                    }
+                    RuntimeLogger.log("ChoreographerRenderLoop dropped failing overlay update: ${e.javaClass.simpleName}: ${e.message}", "ChoreographerRenderLoop")
+                } catch (_: Throwable) {
                 }
             }
-        } finally {
-            // CRL-D1: re-post in finally. Previously any Throwable escaping
-            // the loop above (only possible from the log call in the catch)
-            // skipped this line and the loop died silently forever — no
-            // further overlay update ever ran, and nothing restarts it.
-            // The choreographer-null path still stops the loop: stop()
-            // nulls choreographer, so this is a no-op after stop().
+        }
+        // Re-schedule ONLY if new updates arrived while running this batch.
+        val scheduleAgain = synchronized(pendingUpdates) {
+            if (isRunning && pendingUpdates.isNotEmpty() && !frameScheduled) {
+                frameScheduled = true
+                true
+            } else {
+                false
+            }
+        }
+        if (scheduleAgain) {
             choreographer?.postFrameCallback(this)
         }
     }
