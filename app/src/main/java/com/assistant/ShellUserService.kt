@@ -52,6 +52,9 @@ class ShellUserService : IShellService.Stub {
         internal const val ABS_MT_POSITION_Y = 0x36
         internal const val ABS_MT_TRACKING_ID = 0x39
         private const val DOWN_HEARTBEAT_MS = 2_000L
+        private const val MOVE_NOTIFY_MIN_MS = 25L
+        private const val MOVE_NOTIFY_DELTA_RAW = 18
+        internal const val MAX_MT_SLOTS = 10
         private const val INPUT_SERVICE_NAME = "input"
         private const val INPUT_MANAGER_DESCRIPTOR = "android.hardware.input.IInputManager"
         // android.hardware.input.InputManager.INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT.
@@ -62,19 +65,45 @@ class ShellUserService : IShellService.Stub {
     }
 
     /**
-     * Pure multi-touch evdev packet tracker (testable on the JVM). Tracks
-     * active MT slots and BTN_TOUCH and commits DOWN/UP only on SYN_REPORT
-     * so a second finger lifting never reports global UP while the first
-     * finger is still held on screen.
+     * Pure multi-touch evdev packet tracker (testable on the JVM, zero hot-path
+     * allocations). Tracks active MT slots, per-slot hardware (x, y) coordinates,
+     * and BTN_TOUCH, committing state only on SYN_REPORT so:
+     *  - a second finger lifting never reports global UP while the first finger stays down;
+     *  - a second finger tapping Pass/Shoot/Through/Dash while the left thumb holds the
+     *    joystick changes [activeCount] immediately instead of being hidden inside DOWN;
+     *  - live joystick drag coordinates reach the app in <25 ms without pixel guessing.
      */
     internal class EvdevTouchTracker {
         private var currentSlot = 0
-        private val activeSlots = HashSet<Int>()
+        private val slotActive = BooleanArray(MAX_MT_SLOTS)
+        private val slotHasCoord = BooleanArray(MAX_MT_SLOTS)
+        private val slotX = IntArray(MAX_MT_SLOTS)
+        private val slotY = IntArray(MAX_MT_SLOTS)
+        private var activeCount = 0
         private var btnTouchDown = false
         private var sawTrackingId = false
         private var sawBtnTouch = false
         private var sawPosInFrame = false
         private var reportedDown: Boolean? = null
+        private var lastEventX = 0
+        private var lastEventY = 0
+        private var hasLastEventCoord = false
+
+        private fun recountActive(): Int {
+            var c = 0
+            for (i in 0 until MAX_MT_SLOTS) {
+                if (slotActive[i]) c++
+            }
+            activeCount = c
+            return c
+        }
+
+        private fun clearAllSlots() {
+            for (i in 0 until MAX_MT_SLOTS) {
+                slotActive[i] = false
+            }
+            activeCount = 0
+        }
 
         fun onEvent(type: Int, code: Int, value: Int): Boolean? {
             when (type) {
@@ -85,41 +114,68 @@ class ShellUserService : IShellService.Stub {
                             btnTouchDown = true
                         } else {
                             btnTouchDown = false
-                            activeSlots.clear()
+                            clearAllSlots()
                         }
                     }
                 }
                 EV_ABS -> {
                     when (code) {
-                        ABS_MT_SLOT -> currentSlot = value
+                        ABS_MT_SLOT -> currentSlot = value.coerceIn(0, MAX_MT_SLOTS - 1)
                         ABS_MT_TRACKING_ID -> {
                             sawTrackingId = true
+                            val s = currentSlot
                             if (value == -1) {
-                                activeSlots.remove(currentSlot)
-                                if (activeSlots.isEmpty()) btnTouchDown = false
+                                if (slotHasCoord[s]) {
+                                    lastEventX = slotX[s]
+                                    lastEventY = slotY[s]
+                                    hasLastEventCoord = true
+                                }
+                                slotActive[s] = false
+                                if (recountActive() == 0) btnTouchDown = false
                             } else {
-                                activeSlots.add(currentSlot)
+                                slotActive[s] = true
+                                recountActive()
                             }
                         }
-                        ABS_MT_POSITION_X, ABS_MT_POSITION_Y -> {
+                        ABS_MT_POSITION_X -> {
+                            val s = currentSlot
                             sawPosInFrame = true
-                            activeSlots.add(currentSlot)
+                            slotX[s] = value
+                            slotHasCoord[s] = true
+                            if (!slotActive[s]) {
+                                slotActive[s] = true
+                                recountActive()
+                            }
+                            lastEventX = value
+                            hasLastEventCoord = true
+                        }
+                        ABS_MT_POSITION_Y -> {
+                            val s = currentSlot
+                            sawPosInFrame = true
+                            slotY[s] = value
+                            slotHasCoord[s] = true
+                            if (!slotActive[s]) {
+                                slotActive[s] = true
+                                recountActive()
+                            }
+                            lastEventY = value
+                            hasLastEventCoord = true
                         }
                     }
                 }
                 EV_SYN -> {
                     if (code == SYN_DROPPED) {
-                        activeSlots.clear()
+                        clearAllSlots()
                         btnTouchDown = false
                         sawPosInFrame = false
                         return null
                     }
                     if (code == SYN_REPORT) {
                         if (!sawTrackingId && !sawBtnTouch && !sawPosInFrame) {
-                            activeSlots.clear()
+                            clearAllSlots()
                         }
                         sawPosInFrame = false
-                        val nowDown = btnTouchDown || activeSlots.isNotEmpty()
+                        val nowDown = btnTouchDown || activeCount > 0
                         reportedDown = nowDown
                         return nowDown
                     }
@@ -129,6 +185,48 @@ class ShellUserService : IShellService.Stub {
         }
 
         fun isDown(): Boolean = reportedDown == true
+
+        fun activeSlotCount(): Int = activeCount
+
+        fun formatActiveSlots(sb: StringBuilder): String {
+            sb.setLength(0)
+            var written = 0
+            for (i in 0 until MAX_MT_SLOTS) {
+                if (slotActive[i] && slotHasCoord[i]) {
+                    if (written > 0) sb.append(';')
+                    sb.append(slotX[i]).append(',').append(slotY[i])
+                    written++
+                }
+            }
+            return if (written == 0) "-" else sb.toString()
+        }
+
+        fun formatLastEvent(sb: StringBuilder): String {
+            if (!hasLastEventCoord) return "-"
+            sb.setLength(0)
+            sb.append(lastEventX).append(',').append(lastEventY)
+            return sb.toString()
+        }
+
+        fun movedBeyond(prevX: IntArray, prevY: IntArray, prevActive: BooleanArray, threshold: Int): Boolean {
+            for (i in 0 until MAX_MT_SLOTS) {
+                if (slotActive[i] != prevActive[i]) return true
+                if (slotActive[i] && slotHasCoord[i]) {
+                    val dx = kotlin.math.abs(slotX[i] - prevX[i])
+                    val dy = kotlin.math.abs(slotY[i] - prevY[i])
+                    if (dx >= threshold || dy >= threshold) return true
+                }
+            }
+            return false
+        }
+
+        fun copyNotifiedState(dstX: IntArray, dstY: IntArray, dstActive: BooleanArray) {
+            for (i in 0 until MAX_MT_SLOTS) {
+                dstActive[i] = slotActive[i]
+                dstX[i] = slotX[i]
+                dstY[i] = slotY[i]
+            }
+        }
     }
 
     private val touchLock = ReentrantLock()
@@ -142,6 +240,9 @@ class ShellUserService : IShellService.Stub {
     private var touchState = "UNKNOWN"
     private var touchDownCount = 0L
     private var touchUpCount = 0L
+    private var touchActiveCount = 0
+    private var touchSlotsPayload = "-"
+    private var touchLastEventPayload = "-"
     private var lastTouchNotifyMs = 0L
 
     override fun runCommand(
@@ -456,7 +557,7 @@ class ShellUserService : IShellService.Stub {
                     return 1
                 }
                 if (stdout != null && stdout.isNotEmpty()) {
-                    stdout[0] = "$touchSeq $touchState $touchDownCount $touchUpCount"
+                    stdout[0] = "$touchSeq $touchState $touchDownCount $touchUpCount $touchActiveCount $touchSlotsPayload $touchLastEventPayload"
                 }
                 0
             } finally {
@@ -488,12 +589,20 @@ class ShellUserService : IShellService.Stub {
         touchReaderInitializing = true
         touchReaderError = null
         touchState = "UNKNOWN"
+        touchActiveCount = 0
+        touchSlotsPayload = "-"
+        touchLastEventPayload = "-"
         Thread({
             val is64Bit = Process.is64Bit()
             val eventSize = if (is64Bit) 24 else 16
             val headerOffset = if (is64Bit) 16 else 8
             val buf = ByteArray(eventSize * 64)
             val tracker = EvdevTouchTracker()
+            val lastNotifiedX = IntArray(MAX_MT_SLOTS)
+            val lastNotifiedY = IntArray(MAX_MT_SLOTS)
+            val lastNotifiedActive = BooleanArray(MAX_MT_SLOTS)
+            val slotsSb = StringBuilder(64)
+            val lastSb = StringBuilder(24)
             var stream: FileInputStream? = null
             try {
                 stream = FileInputStream(devicePath)
@@ -538,21 +647,30 @@ class ShellUserService : IShellService.Stub {
                         val nowDown = tracker.onEvent(type, code, value)
                         if (nowDown != null) {
                             val nowMs = System.currentTimeMillis()
+                            val curActive = tracker.activeSlotCount()
                             touchLock.lock()
                             try {
                                 if (touchReaderDevice != devicePath) return@Thread
                                 val prevState = touchState
                                 val changed = (nowDown && prevState != "DOWN") ||
                                     (!nowDown && prevState == "DOWN")
+                                val slotCountChanged = curActive != touchActiveCount
+                                val moveReady = nowDown &&
+                                    (nowMs - lastTouchNotifyMs >= MOVE_NOTIFY_MIN_MS) &&
+                                    tracker.movedBeyond(lastNotifiedX, lastNotifiedY, lastNotifiedActive, MOVE_NOTIFY_DELTA_RAW)
                                 val heartbeat = nowDown && (nowMs - lastTouchNotifyMs >= DOWN_HEARTBEAT_MS)
-                                if (changed || heartbeat) {
+                                if (changed || slotCountChanged || moveReady || heartbeat) {
                                     if (nowDown) {
                                         touchState = "DOWN"
-                                        touchDownCount++
+                                        if (changed || heartbeat) touchDownCount++
                                     } else {
                                         touchState = "UP"
                                         touchUpCount++
                                     }
+                                    touchActiveCount = curActive
+                                    touchSlotsPayload = tracker.formatActiveSlots(slotsSb)
+                                    touchLastEventPayload = tracker.formatLastEvent(lastSb)
+                                    tracker.copyNotifiedState(lastNotifiedX, lastNotifiedY, lastNotifiedActive)
                                     touchSeq++
                                     lastTouchNotifyMs = nowMs
                                     touchCond.signalAll()

@@ -38,9 +38,9 @@ object TouchSourceDiscriminator {
 
     // Guard margin after a gesture ends, to cover the event-delivery lag
     // between the OS finishing our gesture and the accessibility event
-    // arriving. Small on purpose: 50 ms is ~1 frame at the 20 fps
-    // processed rate.
-    private const val GESTURE_END_GUARD_MS = 50L
+    // arriving. 20 ms keeps self-echo discrimination tight without blinding
+    // rapid real finger taps across 2 full 30 fps frames.
+    private const val GESTURE_END_GUARD_MS = 20L
 
     // Max age for a dispatch window with no completion callback. A gesture
     // whose callback is lost must not claim "app gesture active" forever.

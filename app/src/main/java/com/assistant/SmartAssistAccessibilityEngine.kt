@@ -64,7 +64,7 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
         // SPLENDOR_POLL_FIX: Aligned poll rate from aggressive 2ms wakeup to 16ms frame boundary
         // No68-H-D10: 9L, not 8.33 — a Long-ms poll cannot express 8.33ms;
         // 9ms is the ceiling of the 8.33ms event-wake backstop.
-        private const val BUS_POLL_RATE_MS = 9L // active stroke / non-empty queue cadence
+        private const val BUS_POLL_RATE_MS = 5L // active stroke / non-empty queue cadence
         private const val BUS_IDLE_POLL_RATE_MS = 50L // idle backstop (woken immediately via CentralExecutionBus.onSubmitWake)
         private const val DISPATCH_RATE_WINDOW_MS = 10_000L
     }
@@ -98,6 +98,9 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
         reportedStallActionId = null
         latchStuckSinceMs = 0L
         isDispatching = false
+        if (CentralExecutionBus.pendingCount() > 0) {
+            wakeBusConsumer()
+        }
     }
 
     private lateinit var dispatcher: ActiveGestureController

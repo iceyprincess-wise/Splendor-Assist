@@ -55,7 +55,8 @@ object ShizukuShellExecutor {
     // prove 147 valid v1 requests all timed out with no binder delivered, so
     // the v1 record is presumed stale/stuck server-side; v2 forces recreation.
     // Bumped 2 -> 3 for ShellUserService's in-process __touch_watch__ evdev reader.
-    private const val SERVICE_VERSION = 3
+    // Bumped 3 -> 4 for multi-touch coordinate & instant slot-change reporting in __touch_watch__.
+    private const val SERVICE_VERSION = 4
     private const val SERVICE_TAG = "splendor-shell-service"
     private const val PROCESS_NAME_SUFFIX = "shell"
     private const val DEFAULT_TIMEOUT_MS = 10_000L

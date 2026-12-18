@@ -89,7 +89,8 @@ object RuntimeDecisionLoop {
     // frame for the first 20 ramp frames, then every 2nd for the next
     // 20, then every frame. Frame-skipping so arbitration is never
     // biased toward particular engines.
-    private const val COLLECT_RAMP_FRAMES = 40
+    private const val COLLECT_RAMP_FRAMES = 12
+    private const val COLLECT_RAMP_MIN_STARVED_FRAMES = 15L
     @Volatile private var rampFramesRemaining = 0
     @Volatile private var rampFrameIndex = 0
     private val idleFgSinceCollect = AtomicLong(0L)
@@ -185,10 +186,9 @@ object RuntimeDecisionLoop {
             return false
         }
 
-        // COLLECT_ZERO ramp (Ed 22:36 WAT): engines are pre-warmed
-        // before the match; when the gate re-opens after starvation the
-        // full load is released GRADUALLY, never as a massive spike.
-        if (idleFgSinceCollect.get() > 0L && rampFramesRemaining <= 0) {
+        // COLLECT_ZERO ramp: only engage after real prolonged fg absence (>= 15 frames / 0.5 s),
+        // and finish in 12 frames so transient UI flickers never stall decisions for 1.3 seconds.
+        if (idleFgSinceCollect.get() >= COLLECT_RAMP_MIN_STARVED_FRAMES && rampFramesRemaining <= 0) {
             rampFramesRemaining = COLLECT_RAMP_FRAMES
             rampFrameIndex = 0
             try { com.assistant.diagnostic.RuntimeLogger.log("COLLECT_RAMP start frames=$COLLECT_RAMP_FRAMES", "FGATE") } catch (_: Throwable) { }
@@ -197,8 +197,7 @@ object RuntimeDecisionLoop {
             rampFrameIndex++
             rampFramesRemaining--
             val collectThisFrame = when {
-                rampFrameIndex <= 20 -> rampFrameIndex % 4 == 1
-                rampFrameIndex < COLLECT_RAMP_FRAMES -> rampFrameIndex % 2 == 1
+                rampFrameIndex <= 6 -> rampFrameIndex % 2 == 1
                 else -> true
             }
             if (rampFrameIndex >= COLLECT_RAMP_FRAMES) {
@@ -308,11 +307,10 @@ object RuntimeDecisionLoop {
 
         // ── Captaincy Skill amplification ────────────────────────────────
         // Compatibility timing policy driven by a local fatigue proxy.
-        // This changes gesture duration; it cannot modify in-game fatigue.
+        // Do NOT stretch PASS gestures: in eFootball, holding Pass charges
+        // the power bar and makes the carrier hold the ball until tackled.
         val captaincy = CaptaincySkillEngine.evaluate(frame)
-        // teamLiftFactor: multiplicative duration scale — real terminal effect.
-        // composureBoostMs: additive on top — both reach HybridExecutionTerminal.
-        val resolvedRequest = if (captaincy.active) {
+        val resolvedRequest = if (captaincy.active && finalRequest.actionClass != ActionClass.PASS) {
             val liftedDuration = (finalRequest.duration * captaincy.teamLiftFactor).toLong()
             finalRequest.copy(
                 duration = (liftedDuration + captaincy.composureBoostMs)
@@ -327,50 +325,12 @@ object RuntimeDecisionLoop {
             resolvedRequest.copy(duration = resolvedRequest.duration.coerceAtMost(45L))
         } else resolvedRequest
 
-        // GHOST-TOUCH (batch G): a MOVE/EVADE request is a joystick
-        // hold / escape drag. Routing it while the user is not touching
-        // a control is the app moving the phone on its own — the loop
-        // routes a MOVE hold on nearly every frame (MOVE is never
-        // cooled), so hands-off this is a continuous autonomous drag.
-        // Hold it: PASS/SHOT/CROSS/DEFEND/KEEPER are discrete/event
-        // actions and are NOT gated here (the keeper must save while
-        // the user is not touching). The touch gate is deliberately
-        // NOT the bypass: bypass ON is Ed's working config, and it
-        // must not re-open autonomous movement. isUserTouchAuthorizing()
-        // (Phase 0 #2) expires shortly after lift and is withdrawn if
-        // the touch flag sticks true without a fresh START, so a hold
-        // extends briefly after release instead of cutting dead. Checked
-        // BEFORE recordDispatch so a held request leaves no pending entry.
-        // Phase 1 piece 3, as amended by G3 (v341): the touch check is
-        // PerSourceTouchPolicy.isAuthorizationSatisfied(terminalRequest.source)
-        // — live authorisation only (exempt source, touch-authorizing,
-        // or the 200..2000 ms post-lift window from the real finger
-        // signal). The old shell leg (a bound shell satisfies the touch
-        // requirement) is DELETED; shell availability authorises nothing.
-        // NOT the bypass: the bypass switch still plays no role here.
         if (HybridExecutionTerminal.isMovementHold(terminalRequest) && !PerSourceTouchPolicy.isAuthorizationSatisfied(terminalRequest.source)) {
             moveHeldNoTouch.incrementAndGet()
             lastAction = "idle-no-touch-move"
             return false
         }
 
-        // USER-INTENT (UserIntentVision, Tier 2): never fight a control
-        // the user is holding. If this request's slot is in the frame's
-        // hold mask, hold it — the user's own press/drag does that job
-        // (a second assist gesture on the same control would double-fire
-        // or steer against their drag). Slot map is requiredControlSlot's
-        // (THROUGH=1, SHOT=2, PASS/CROSS/SWITCH=3, MOVE/EVADE=0 joystick);
-        // DEFEND/KEEPER have no slot and are never held here (the keeper
-        // must save while the user holds a button). CONSEQUENCE: a MOVE
-        // is held whenever the joystick is held — the assist steers only
-        // when the user's hands are off the stick (the ghost-touch gate
-        // above already holds MOVE when not touching at all). The knob's
-        // drag direction IS pixel-readable while held (JoystickKnobReader
-        // — the finger never appears in a screen recording); the
-        // direction gate below adds to this hold gate. Fail-open: mask 0
-        // suppresses nothing.
-        // Checked BEFORE recordDispatch so a held request leaves no
-        // pending entry.
         val requestSlot = slotForRequest(terminalRequest.actionClass)
         if (requestSlot >= 0 && frame.userIntentMask and UserIntentVision.slotBit(requestSlot) != 0) {
             intentHeld.incrementAndGet()
@@ -378,21 +338,17 @@ object RuntimeDecisionLoop {
             return false
         }
 
-        // KNOB DIRECTION (JoystickKnobReader): never dispatch AGAINST
-        // the user's held direction. This gate is ADDITIVE — the hold
-        // gate above stays exactly as it is; this one only adds
-        // suppression, never removes it. It fires where the hold gate
-        // cannot: a confidently segmented deflected knob suppresses an
-        // opposing joystick request on a single frame, without waiting
-        // for the hold's 2-frame confirmation and without the touch
-        // flag. Slot 0 only (MOVE/EVADE — the joystick-driven
-        // requests): a button request's swipe direction is a flick from
-        // a button centre, not a joystick direction, so the knob says
-        // nothing about it. Opposing = dot < 0 (angle > 90°);
-        // perpendicular (dot = 0) is not opposing. Fail-open: null
-        // direction, or magnitude below the reader's deadzone,
-        // suppresses nothing. Checked BEFORE recordDispatch so a held
-        // request leaves no pending entry.
+        // User Pass-tap channeling: if the user just tapped Pass (Slot 3) on hardware
+        // evdev within 160 ms, never queue a second delayed assist PASS tap on top of
+        // theirs (a duplicate Pass tap re-charges the power bar and causes dispossession).
+        if (terminalRequest.actionClass == ActionClass.PASS &&
+            PhysicalTouchState.wasSlotRecentlyTapped(UserIntentVision.SLOT_PASS, 160L)
+        ) {
+            intentHeld.incrementAndGet()
+            lastAction = "idle-user-pass-channel"
+            return false
+        }
+
         if (requestSlot == 0) {
             val userDir = frame.userIntentDirection
             if (userDir != null && userDir.magnitude >= com.assistant.overlay.interceptor.JoystickKnobReader.MIN_DIRECTION_MAGNITUDE) {
@@ -410,14 +366,10 @@ object RuntimeDecisionLoop {
             }
         }
 
-        // SHOT AIM STEER (shot core fix, item 1): pre-steer the stick
-        // toward the shot's aim before the shoot tap lands — see
-        // routeShotAimSteer. The MOVE is routed immediately before the
-        // SHOT in this same frame; the bus consumes FIFO (MOVE first,
-        // SHOT second — different (source, phase) reservations, so no
-        // collision), and the DIRECT_DISPATCH lines show the MOVE to
-        // the aim direction immediately before each SHOT dispatch.
-        if (terminalRequest.actionClass == ActionClass.SHOT && best != null) {
+        // SHOT / PASS AIM STEER: pre-steer the stick toward the shot or pass aim
+        // before the button tap lands so the carrier opens hips cleanly instead of
+        // firing off-balance along a stale stick angle.
+        if ((terminalRequest.actionClass == ActionClass.SHOT || terminalRequest.actionClass == ActionClass.PASS) && best != null) {
             routeShotAimSteer(best, terminalRequest, frame)
         }
 
@@ -480,31 +432,16 @@ object RuntimeDecisionLoop {
         return distance.coerceIn(0f, ceiling)
     }
 
-    // SLEW LIMITER tuning (design parameters for this new engine; the
-    // deflection ceiling above is the only measured value in this
-    // stage): deadband 5° (ignore sub-5° jitter), max 45°/frame settled
-    // (a full 180° reversal takes ~8 frames / ~400 ms at the 20 fps
-    // processed rate — the clamp alone would allow 4 frames / 200 ms,
-    // but the EMA halves the effective swing), EMA alpha 0.5 (halve
-    // the remaining angle each frame). The slew clamp is an upper
-    // bound — the EMA makes the effective per-frame swing smaller,
-    // which is the safe direction.
-    //
-    // URGENCY-AWARE SLEW (step 4, 2026-11-24): a reactive winner turns
-    // the stick twice as fast. The effective swing per frame is
-    // ~clamp/2 (EMA alpha 0.5 halves the clamped swing), so a 180°
-    // reversal takes 180/(90/2) = 4 frames / 200 ms at the urgent
-    // 90° clamp vs 180/(45/2) = 8 frames / 400 ms at the settled
-    // 45° clamp (20 fps processed rate). 90° — not a bypass — keeps
-    // the turn slewed: the stick still cannot snap in one frame, and
-    // the EMA still smooths every step. INVARIANT: the clamp only
-    // ever WIDENS with urgency, never narrows below today's 45° —
-    // an unknown or missing urgency signal falls back to the settled
-    // clamp (fail-open; see isUrgentTurn).
-    private const val SLEW_DEADBAND_DEG = 5f
-    private const val SLEW_MAX_DEG_PER_FRAME = 45f
-    private const val SLEW_MAX_DEG_PER_FRAME_URGENT = 90f
-    private const val SLEW_EMA_ALPHA = 0.5f
+    // SLEW LIMITER tuning (30 fps capture / 30 fps eFootball baseline):
+    // deadband 3.5° (fine micro-adjustments register without jitter),
+    // max 75°/frame settled (~54°/frame effective with EMA 0.72 -> 180° in ~3 frames / ~100 ms),
+    // max 120°/frame urgent (~86°/frame effective -> 180° in ~2 frames / ~66 ms while still
+    // smoothly slewed, never teleport-snapping in a single frame).
+    // INVARIANT: the urgent clamp always widens relative to settled.
+    private const val SLEW_DEADBAND_DEG = 3.5f
+    private const val SLEW_MAX_DEG_PER_FRAME = 75f
+    private const val SLEW_MAX_DEG_PER_FRAME_URGENT = 120f
+    private const val SLEW_EMA_ALPHA = 0.72f
 
     // Urgency signal for the slew limiter: the winning contribution's
     // action class (typed enum, read at the chooseRequest call site
@@ -513,21 +450,10 @@ object RuntimeDecisionLoop {
     // DEFEND = interception and defensive engagement (InstantIntercept
     // :164/:170, InterceptMatrix, ShotAnticipation :22, Defense
     // Contributor — all DEFEND); EVADE = dodging an opponent
-    // (EvadeContributor); SWITCH = the cursor-switch flick (Phase 5,
-    // step 2) — its flick direction selects the player, so a tight
-    // clamp would bend the flick toward the wrong player. All four
+    // (EvadeContributor / Agility burst / urgent MagneticFeet trap);
+    // SWITCH = the cursor-switch flick (Phase 5, step 2). All of these
     // are reactive: the situation changed under the player, so the
-    // stick must catch up. MOVE / PASS / SHOT / CROSS / THROUGH /
-    // NONE are settled-possession moves and keep the 45° clamp.
-    // REJECTED signals: frame.panic (RuntimeFrame.kt:93) is the
-    // user's panic-mode toggle (FrameAssembler.kt:211,
-    // SmartAssistRepository.panicActive()), a global setting, not
-    // per-request urgency; best.weight (authority x confidence) is
-    // arbitration strength, not urgency — a settled MOVE can win at
-    // 0.95; best.engine is a free-form string ("PanicSave",
-    // "InstantIntercept") — fragile matching for what the typed
-    // action class already says. A future action class lands in
-    // `else` and keeps the settled clamp.
+    // stick must catch up quickly.
     private fun isUrgentTurn(actionClass: ActionClass): Boolean = when (actionClass) {
         ActionClass.KEEPER, ActionClass.DEFEND, ActionClass.EVADE, ActionClass.SWITCH,
         ActionClass.TACKLE, ActionClass.PRESSURE_CALL -> true
@@ -538,9 +464,8 @@ object RuntimeDecisionLoop {
     // newDirX/newDirY must already be a unit vector. A possession flip
     // resets the limiter so the stick snaps to the new situation
     // instead of slewing through the flip. `urgent` widens the
-    // per-frame clamp (90° vs 45°) — it never narrows it; false keeps
-    // exactly today's behaviour.
-    private fun slewLimitDirection(newDirX: Float, newDirY: Float, hasBall: Boolean, urgent: Boolean = false): Pair<Float, Float> {
+    // per-frame clamp (120° vs 75°) — it never narrows it.
+    internal fun slewLimitDirection(newDirX: Float, newDirY: Float, hasBall: Boolean, urgent: Boolean = false): Pair<Float, Float> {
         if (slewHasPrevBall && slewPrevHasBall != hasBall) slewHasPrev = false
         slewPrevHasBall = hasBall
         slewHasPrevBall = true
@@ -560,8 +485,8 @@ object RuntimeDecisionLoop {
         // accumulated angle exceeds the deadband.
         if (angleDeg < SLEW_DEADBAND_DEG) return prevX to prevY
         // Slew clamp: rotate the previous direction toward the new one
-        // by at most the per-frame maximum — 90° on an urgent turn,
-        // 45° settled. The wide value is never below the settled one.
+        // by at most the per-frame maximum — 120° on an urgent turn,
+        // 75° settled. The wide value is never below the settled one.
         val maxDeg = if (urgent) SLEW_MAX_DEG_PER_FRAME_URGENT else SLEW_MAX_DEG_PER_FRAME
         val clamped = rotateToward(prevX, prevY, newDirX, newDirY, maxDeg)
         // EMA: blend the previous direction toward the clamped target.
@@ -592,32 +517,14 @@ object RuntimeDecisionLoop {
         return if (rlen > 0f) (rx / rlen) to (ry / rlen) else (toX to toY)
     }
 
-    // SHOT AIM STEER (shot core fix, item 1): the game's real aim input is
-    // the left stick, and a SHOT routes only a shoot-button tap — the stick
-    // stays wherever the last MOVE left it (or centred), so the shot goes
-    // in the stick's direction, not toward the app's far-corner target.
-    // When a SHOT wins, pre-steer the stick toward the same ball→target
-    // direction (a MOVE hold through the same slew + deflection path) and
-    // hold it through the shoot tap: the MOVE is routed immediately
-    // before the SHOT in this same frame, and the bus consumes in FIFO
-    // order (MOVE first, SHOT second — different (source, phase)
-    // reservations, so no collision). The pre-steer is a movement hold,
-    // so it obeys the same two gates as any MOVE — the ghost-touch gate
-    // (no autonomous stick while Ed is not touching) and the never-fight
-    // gate (never steer against Ed's own drag on the joystick). When
-    // either gate holds it, the shot fires unsteered, exactly as today
-    // (fail-open). The MOVE is an auxiliary steering gesture, not a
-    // decision, so it is routed through the terminal (clamp + dedup +
-    // dispatch line) but not recorded with ActionOutcomeVerifier; the
-    // DIRECT_DISPATCH line is its record — a MOVE to the aim direction
-    // immediately before each SHOT dispatch is the falsifier.
+    // SHOT / PASS AIM STEER: the game's real aim input is the left stick,
+    // and a SHOT/PASS routes only a button tap — the stick stays wherever
+    // the last MOVE left it (or centred), so the kick goes in the stick's
+    // stale direction unless pre-steered. Pre-steer obeys the live touch
+    // authorization gate and never fights the user's held joystick or stick
+    // direction. Duration is capped to 16..24 ms so the button tap fires
+    // crisply on the very next gesture tick without delaying release.
     private fun routeShotAimSteer(best: EngineContribution, shotRequest: ExecutionRequest, frame: RuntimeFrame) {
-        // Phase 1 piece 3, as amended by G3 (v341): backend-aware
-        // authorization — live authorisation only (exempt source,
-        // touch-authorizing, or the 200..2000 ms post-lift window).
-        // The old shell leg is DELETED; shell availability authorises
-        // nothing. The pre-steer MOVE is
-        // SMART_ASSIST-sourced (see the ExecutionRequest below).
         if (!PerSourceTouchPolicy.isAuthorizationSatisfied(ExecutionSource.SMART_ASSIST)) return
         if (frame.userIntentMask and UserIntentVision.slotBit(0) != 0) return
         val originX = best.aimOriginX ?: frame.ballX
@@ -628,10 +535,15 @@ object RuntimeDecisionLoop {
         if (!distance.isFinite() || distance <= 0f) return
         val dirX = dx / distance
         val dirY = dy / distance
-        val (slewX, slewY) = slewLimitDirection(dirX, dirY, frame.hasBall, isUrgentTurn(best.actionClass))
+        val userDir = frame.userIntentDirection
+        if (userDir != null && userDir.magnitude >= com.assistant.overlay.interceptor.JoystickKnobReader.MIN_DIRECTION_MAGNITUDE) {
+            if (dirX * userDir.dirX + dirY * userDir.dirY < 0f) return
+        }
+        val (slewX, slewY) = slewLimitDirection(dirX, dirY, frame.hasBall, urgent = true)
         val deflection = analogDeflectionRadius(distance)
         val joyX = frameWidth() * ControlMappingTrainer.joystickCenterX()
         val joyY = frameHeight() * ControlMappingTrainer.joystickCenterY()
+        val preSteerDuration = shotRequest.duration.coerceIn(16L, 24L)
         val move = ExecutionRequest(
             source = ExecutionSource.SMART_ASSIST,
             phase = ActionClass.MOVE.ordinal,
@@ -639,7 +551,7 @@ object RuntimeDecisionLoop {
             startY = joyY,
             endX = (joyX + slewX * deflection).coerceIn(0f, frameWidth() - 1f),
             endY = (joyY + slewY * deflection).coerceIn(0f, frameHeight() - 1f),
-            duration = shotRequest.duration,
+            duration = preSteerDuration,
             gestureEnvelope = shotRequest.gestureEnvelope,
             aimMotion = null,
             actionClass = ActionClass.MOVE,
@@ -648,7 +560,7 @@ object RuntimeDecisionLoop {
         HybridExecutionTerminal.route(move)
     }
 
-    private fun chooseRequest(
+    internal fun chooseRequest(
         best: EngineContribution?,
         parked: ExecutionRequest?,
         frame: RuntimeFrame
@@ -773,10 +685,17 @@ object RuntimeDecisionLoop {
             if (!distance.isFinite() || distance <= 0f) { chooseNull.incrementAndGet(); return null }
             val dirX = dx / distance
             val dirY = dy / distance
-            val (slewX, slewY) = slewLimitDirection(dirX, dirY, frame.hasBall, isUrgentTurn(best.actionClass))
+            // Discrete action buttons (PASS/SHOT/THROUGH/CROSS/TACKLE/SWITCH) must aim
+            // directly at their target without being slewed onto the stale joystick heading
+            // or polluting joystick slew state.
+            val (aimDirX, aimDirY) = if (controlSlot == 0) {
+                slewLimitDirection(dirX, dirY, frame.hasBall, isUrgentTurn(best.actionClass))
+            } else {
+                dirX to dirY
+            }
             deflectionRadius = analogDeflectionRadius(distance)
-            leadX = (startX + slewX * deflectionRadius).coerceIn(0f, frameWidth() - 1f)
-            leadY = (startY + slewY * deflectionRadius).coerceIn(0f, frameHeight() - 1f)
+            leadX = (startX + aimDirX * deflectionRadius).coerceIn(0f, frameWidth() - 1f)
+            leadY = (startY + aimDirY * deflectionRadius).coerceIn(0f, frameHeight() - 1f)
             if (controlSlot == 0 && hypot(leadX - startX, leadY - startY) < 2f) {
                 chooseNull.incrementAndGet(); return null
             }
@@ -791,10 +710,15 @@ object RuntimeDecisionLoop {
         val originVy = origin?.velocityYPerSecond ?: frame.ballVelocityYPerSecond
         // Embedded per-engine latency & congestion adaptation (no separate perf service):
         // forwardLeadMs feeds AimMotion's velocity lead (capped 0..120ms); holdStretchMs
-        // extends duration modestly under server congestion (capped 0..15ms).
+        // extends duration modestly under server congestion (capped 0..15ms) EXCEPT on
+        // PASS, where extra hold time charges eFootball's power bar and delays ball release.
         val pulse = try { RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
         val forwardLatencyNanos = (pulse?.forwardLeadMs?.coerceIn(0L, 120L) ?: 0L) * 1_000_000L
-        val congestionStretchMs = ((pulse?.holdStretchMs ?: 0f) * 0.10f).toLong().coerceIn(0L, 15L)
+        val congestionStretchMs = if (best.actionClass == ActionClass.PASS) {
+            0L
+        } else {
+            ((pulse?.holdStretchMs ?: 0f) * 0.10f).toLong().coerceIn(0L, 15L)
+        }
         val motion = com.assistant.execution.AimMotion(aimOriginX, aimOriginY, best.targetX, best.targetY,
             (target?.velocityXPerSecond ?: 0f) - originVx, (target?.velocityYPerSecond ?: 0f) - originVy,
             frame.predictedAtNanos, deflectionRadius, frameWidth(), frameHeight(),

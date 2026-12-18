@@ -118,20 +118,21 @@ object PerSourceTouchPolicy {
      * isUserTouchAuthorizing()), "post-lift" (200..2000 ms after a
      * lift, from the real finger signal). "none" authorises nothing.
      */
+    /** Post-lift authorization opens right after the 35 ms (1 30fps tick) InputDispatcher settle guard. */
+    const val POST_LIFT_MIN_MS = 35L
+    const val POST_LIFT_MAX_MS = 2000L
+
     fun authorizationLeg(source: ExecutionSource): String {
         if (!requiresTouch(source)) return "exempt"
         if (UserTouchState.isUserTouchAuthorizing()) return "touch-authorizing"
-        // G3 (v341): leg 3 (shell bound authorises) DELETED. A bound shell
-        // is a setup-time fact, not a live touch signal. Replacement leg:
-        // the post-lift window from the REAL finger signal. DOWN is
-        // deliberately NOT authorising here: G2 drops every dispatch
-        // while a finger is down, so listing DOWN would be dead code.
-        // The dispatch window is liftAge 200..2000 ms: after the G2
-        // 200 ms hold-off, before the signal goes stale.
+        // G3 (v341) + 30fps latency fix: post-lift window from the REAL finger
+        // signal opens at 35 ms (matching GestureExecutionAuthority's 35 ms
+        // settle hold-off — previously 200 ms blocked 6 full 30 fps frames
+        // after every tap/flick).
         val liftMs = com.assistant.PhysicalTouchState.lastLiftMs()
         if (liftMs != 0L) {
             val ageMs = System.currentTimeMillis() - liftMs
-            if (ageMs in 200L..2000L) return "post-lift"
+            if (ageMs in POST_LIFT_MIN_MS..POST_LIFT_MAX_MS) return "post-lift"
         }
         return "none"
     }

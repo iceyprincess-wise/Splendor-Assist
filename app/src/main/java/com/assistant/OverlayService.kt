@@ -1661,6 +1661,14 @@ class OverlayService : Service(), ComponentCallbacks2 {
             if (scale > 0f) (finalWidth / scale).toInt() else finalWidth,
             if (scale > 0f) (finalHeight / scale).toInt() else finalHeight
         )
+        try {
+            val liveRotation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display?.rotation ?: @Suppress("DEPRECATION") windowManager.defaultDisplay?.rotation ?: 0
+            } else {
+                @Suppress("DEPRECATION") windowManager.defaultDisplay?.rotation ?: 0
+            }
+            com.assistant.vision.CameraProfile.setDisplayRotation(liveRotation)
+        } catch (_: Throwable) { }
         com.assistant.vision.CameraProfile.logDiagnosticsOnce()
         try { com.assistant.execution.DispatchBounds.set(finalWidth.toFloat(), finalHeight.toFloat()) } catch (_: Throwable) {}
 

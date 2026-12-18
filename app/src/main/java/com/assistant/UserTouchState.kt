@@ -103,6 +103,15 @@ object UserTouchState {
         // (1) Source discrimination: our own injected gesture is not a
         // user touch. While our gesture is live, no authorization.
         if (TouchSourceDiscriminator.isAppGestureActive(now)) return false
+        // (1b) Recover a real physical finger that landed during our previous stroke's
+        // guard window: evdev only sees physical glass touches (never injected strokes),
+        // so once our stroke window closes, a still-down physical finger re-syncs
+        // immediately instead of waiting for the 2 s evdev heartbeat.
+        if (!touching.get() && PhysicalTouchState.isDown(now)) {
+            touching.set(true)
+            lastTouchTimeMs.set(now)
+            lastTouchStartMs.set(now)
+        }
         // (2) Stuck-true guard: the flag may be continuously true for at
         // most MAX_CONTINUOUS_AUTHORIZATION_MS without a fresh START.
         // Past that, the END event was lost — stop authorizing.

@@ -56,28 +56,43 @@ class FormationsAnchorEngine : ObservedGameplayEngine() {
 class AbsoluteMagneticFeetEngine : ObservedGameplayEngine() {
     override val engineName = "MAGNETIC_FEET"
     override val capabilities = setOf(EngineCapability.DEFENSE, EngineCapability.MOVEMENT)
+
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!fastGate(frame) || frame.hasBall) return null
         val vx = frame.ballVelocityX; val vy = frame.ballVelocityY
         val speedSquared = vx * vx + vy * vy
-        if (!speedSquared.isFinite() || speedSquared < 25f) return null
-        // Use the estimated defender only. There is no observed selected-player signal to
-        // justify steering an unselected teammate or asserting that a switch succeeded.
-        val defender = entity(frame, frame.defenderId)?.takeIf { it.teammate } ?: return null
+        // 30 fps ground pass floor: 3.0 px/frame (speedSquared >= 9f, 1.5x above the
+        // 2 px/frame jitter floor — catches incoming passes 1-2 frames earlier than 5 px/frame).
+        if (!speedSquared.isFinite() || speedSquared < 9f) return null
+        val defender = entity(frame, frame.defenderId)?.takeIf { it.teammate }
+            ?: entity(frame, frame.cursorId)?.takeIf { it.teammate && !it.isGoalkeeper }
+            ?: return null
         val t = ((defender.x - frame.ballX) * vx + (defender.y - frame.ballY) * vy) / speedSquared
         if (t !in 0f..6f) return null // forward ray, bounded prediction horizon
-        val x = frame.ballX + vx * t; val y = frame.ballY + vy * t
-        // SPLENDOR_P9_MAGNETIC_AUTHORITY: authority was a constant 0.94f
-        // regardless of intercept quality. Derive it from the observed
-        // geometry instead: how close the defender gets to the predicted
-        // intercept point, and how soon the interception happens.
-        val miss = hypot(defender.x - x, defender.y - y)
-        val allowed = 25f + margin(frame)
+        val rawX = frame.ballX + vx * t
+        val rawY = frame.ballY + vy * t
+        if (!rawX.isFinite() || !rawY.isFinite()) return null
+        val x = rawX.coerceIn(0f, frame.captureWidth)
+        val y = rawY.coerceIn(0f, frame.captureHeight)
+        val dx = x - defender.x
+        val dy = y - defender.y
+        val miss = hypot(dx, dy)
+        // Factor in defender's own velocity already carrying them toward the intercept line.
+        val closingBonus = if (miss > 0.5f && defender.velocityX.isFinite() && defender.velocityY.isFinite()) {
+            val toward = (defender.velocityX * dx + defender.velocityY * dy) / miss
+            (toward * minOf(t, 3f) * 0.5f).coerceIn(0f, 15f)
+        } else 0f
+        val allowed = 28f + margin(frame) + closingBonus
         if (miss > allowed) return null
         val interceptQuality = (1f - miss / allowed).coerceIn(0f, 1f)
         val horizonQuality = (1f - t / 6f).coerceIn(0f, 1f)
-        val interceptAuthority = (0.55f + 0.45f * interceptQuality * horizonQuality).coerceIn(0f, 1f)
-        return candidate(frame, ActionClass.DEFEND, defender, x, y, interceptAuthority, 90L)
+        val interceptAuthority = (0.58f + 0.40f * interceptQuality * horizonQuality).coerceIn(0f, 0.98f)
+        // 30 fps tick-aligned crisp intercept duration (34..52 ms instead of 90 ms latch lock).
+        val durationMs = (34L + (t / 6f * 18f).toLong()).coerceIn(34L, 52L)
+        // Close-lock targetId prevents AimMotion subtracting defender velocity and reversing
+        // the intercept stick when the defender is already within 18 px of the cut point.
+        val lockTargetId = if (miss <= 18f) defender.id else null
+        return candidate(frame, ActionClass.DEFEND, defender, x, y, interceptAuthority, durationMs, 0, lockTargetId)
     }
 }
 
@@ -87,9 +102,20 @@ class LaserPassDirectorEngine : ObservedGameplayEngine() {
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!fastGate(frame) || !frame.hasBall || frame.attackDirection == 0) return null
         val passer = entity(frame, frame.ownerId)?.takeIf { it.teammate } ?: return null
-        val opponents = frame.entities.filter { !it.teammate }
-        if (opponents.isEmpty()) return null // absence of detections is not proof of a clear lane
-        val targets = frame.entities.filter { it.teammate && it.id != passer.id }
+        var hasOpponent = false
+        var nearestDefDist = Float.MAX_VALUE
+        val entities = frame.entities
+        for (i in 0 until entities.size) {
+            val e = entities[i]
+            if (!e.teammate) {
+                hasOpponent = true
+                val d = hypot(e.x - passer.x, e.y - passer.y)
+                if (d < nearestDefDist) nearestDefDist = d
+            }
+        }
+        if (!hasOpponent) return null // absence of detections is not proof of a clear lane
+        val marginVal = margin(frame)
+        val targets = entities.filter { it.teammate && it.id != passer.id }
             .sortedByDescending { (it.x - passer.x) * frame.attackDirection }
         for (target in targets) {
             val x = target.x
@@ -97,11 +123,27 @@ class LaserPassDirectorEngine : ObservedGameplayEngine() {
             if ((x - passer.x) * frame.attackDirection <= 0f) continue
             val dx = x - passer.x; val dy = y - passer.y; val length = dx * dx + dy * dy
             if (length <= 0f) continue
-            val obstructed = opponents.any { opponent ->
+            var obstructed = false
+            for (i in 0 until entities.size) {
+                val opponent = entities[i]
+                if (opponent.teammate) continue
                 val t = (((opponent.x - passer.x) * dx + (opponent.y - passer.y) * dy) / length).coerceIn(0f, 1f)
-                hypot(opponent.x - passer.x - t * dx, opponent.y - passer.y - t * dy) < 18f + margin(frame)
+                if (hypot(opponent.x - passer.x - t * dx, opponent.y - passer.y - t * dy) < 18f + marginVal) {
+                    obstructed = true
+                    break
+                }
             }
-            if (!obstructed) return candidate(frame, ActionClass.PASS, passer, x, y, 0.91f, 100L, 1, target.id)
+            if (!obstructed) {
+                // Crisp release: 22 ms under close press (<=55 px), else 26..44 ms by distance
+                // (old 100 ms duration charged the pass bar for 3+ ticks and caused dispossessions).
+                val passDist = hypot(dx, dy)
+                val durationMs = if (nearestDefDist <= 55f) {
+                    22L
+                } else {
+                    (26L + (passDist / 260f * 18f).toLong()).coerceIn(26L, 44L)
+                }
+                return candidate(frame, ActionClass.PASS, passer, x, y, 0.91f, durationMs, 1, target.id)
+            }
         }
         return null
     }

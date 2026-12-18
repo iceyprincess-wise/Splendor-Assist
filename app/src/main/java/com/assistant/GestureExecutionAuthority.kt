@@ -228,6 +228,7 @@ object GestureExecutionAuthority {
     // phrases, touch and injection-lock gates stay in front of it.
     // MATCH_STATE_MAX_AGE_MS now bounds FRAME freshness only.
     private const val MATCH_STATE_MAX_AGE_MS = 10_000L
+    const val HOLD_OFF_AFTER_LIFT_MS = 35L
 
     internal fun isLiveMatchPlay(nowMs: Long): Boolean {
         // Deny immediately while the user is still sitting on the Game Plan menu
@@ -491,14 +492,12 @@ object GestureExecutionAuthority {
             emitTouchTrace(actionId, traceSeq, state = "rejected", reason = "over-finger", backend = "none", evidence = "none", sourceName = traceSource)
             return false
         }
-        // Hold-off after lift: a finger that lifted <200 ms ago is still
-        // settling (200 ms is inside the 150-250 ms brief; ~4 frames at the
-        // 20 fps processed rate). UNKNOWN state has no lift time, so no
-        // hold-off applies there — UNKNOWN keeper fire is the labelled
-        // residual in G1.
+        // Hold-off after lift: 35 ms (~1 tick at 30 fps) lets Android InputDispatcher
+        // finalize the hardware ACTION_UP packet without stalling every assist gesture
+        // for 6 full frames (old 200 ms hold-off caused visible pass/dribble reaction lag).
         val liftAgeMs = nowMs - PhysicalTouchState.lastLiftMs()
         if (PhysicalTouchState.state(nowMs) == PhysicalTouchState.Touch.UP
-            && PhysicalTouchState.lastLiftMs() != 0L && liftAgeMs in 0..200L) {
+            && PhysicalTouchState.lastLiftMs() != 0L && liftAgeMs in 0 until HOLD_OFF_AFTER_LIFT_MS) {
             rejected.incrementAndGet()
             rejectedHoldOff.incrementAndGet()
             lastRejectReason = "hold-off"

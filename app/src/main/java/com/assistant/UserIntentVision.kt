@@ -87,7 +87,7 @@ object UserIntentVision {
     fun slotBit(slot: Int): Int = 1 shl slot
 
     private const val OCCLUDED_FRAMES_TO_CONFIRM = 2
-    private const val CANDIDATE_FRESH_MS = 250L
+    private const val CANDIDATE_FRESH_MS = 95L
     private const val LOG_MIN_INTERVAL_MS = 60_000L
     /** KNOB log throttle: 1 Hz, the CURSOR-log precedent. */
     private const val DIRECTION_LOG_MIN_INTERVAL_MS = 1_000L
@@ -113,14 +113,6 @@ object UserIntentVision {
         abs(rgb[0] - rgb[1]) <= 14 && abs(rgb[1] - rgb[2]) <= 14 && rgb[0] in 110..215
     private fun isJoystickRgb(rgb: IntArray) = isGreenRgb(rgb) || isGrayRgb(rgb)
 
-    /**
-     * The joystick READ point: the measured disc centre in landscape
-     * (ButtonMappingEngine — the true centre; the dispatch anchor sits
-     * 52 source px low on the top edge, so reading there would straddle
-     * the disc boundary). Portrait falls back to the trainer anchor —
-     * the portrait rotation is not recorded anywhere, so the engine
-     * never guesses a rotated measured centre.
-     */
     private fun joystickReadCenter(w: Int, h: Int): Pair<Float, Float> =
         if (w > h) ButtonMappingEngine.center(
             ButtonMappingEngine.Button.JOYSTICK,
@@ -130,7 +122,7 @@ object UserIntentVision {
             ControlMappingTrainer.joystickCenterY()
         )
 
-    /** One hold update: 2 consecutive occluded frames confirm, 250 ms freshness, 60 s log throttle. */
+    /** One hold update: 2 consecutive occluded frames confirm, 95 ms freshness, instant clear on hardware lift. */
     private fun updateHold(state: HoldState, occluded: Boolean, now: Long) {
         if (occluded) state.occludedFrames++ else state.occludedFrames = 0
         if (state.occludedFrames >= OCCLUDED_FRAMES_TO_CONFIRM) {
@@ -145,14 +137,17 @@ object UserIntentVision {
                     )
                 } catch (_: Throwable) { }
             }
-        } else if (now - state.lastMs > CANDIDATE_FRESH_MS) {
+        } else if (now - state.lastMs > CANDIDATE_FRESH_MS || isClearedByHardwareLift(state.lastMs, now)) {
             state.active = false
         }
     }
 
-    // ProximityHold PROX log (button half): 1 Hz throttle, shared by
-    // slots 2/3. confirmMs is the ms from the START event to this
-    // frame's confirm.
+    private fun isClearedByHardwareLift(lastConfirmMs: Long, now: Long): Boolean {
+        if (PhysicalTouchState.state(now) != PhysicalTouchState.Touch.UP) return false
+        val liftMs = PhysicalTouchState.lastLiftMs()
+        return liftMs > 0L && liftMs >= lastConfirmMs
+    }
+
     private var lastProxLogMs = 0L
 
     private fun logProx(slot: Int, vote: Float, now: Long) {
@@ -166,25 +161,21 @@ object UserIntentVision {
         } catch (_: Throwable) { }
     }
 
-    private fun HoldState.fresh(now: Long): Boolean = active && now - lastMs <= CANDIDATE_FRESH_MS
+    private fun HoldState.fresh(now: Long): Boolean {
+        if (!active) return false
+        if (isClearedByHardwareLift(lastMs, now)) {
+            active = false
+            return false
+        }
+        return now - lastMs <= CANDIDATE_FRESH_MS
+    }
 
     /** Per-frame pixel observation. Called only from the trainer's IN_MATCH branch. */
     fun observeFrame(b: ByteBuffer, w: Int, h: Int, stride: Int, pixelStride: Int) {
         if (w <= 0 || h <= 0) return
         val now = System.currentTimeMillis()
-        // TOUCHSOURCE-DISCRIMINATOR (Phase 0 #1): our own injected gesture
-        // renders the joystick/buttons pressed identically to a real finger.
-        // If we counted occlusion during our own dispatch, we would confirm
-        // a hold on the slot we are driving and the RDL would suppress our
-        // own next request (A3 autopilot self-suppression). Skip hold
-        // confirmation while our own gesture is live. Pre-existing holds
-        // are untouched (their freshness is time-based), and a genuine user
-        // hold is confirmed on the frames after our gesture ends.
         if (TouchSourceDiscriminator.isAppGestureActive(now)) return
-        val touching = UserTouchState.isTouching()
-        // Slots 2 (Shoot) and 3 (Pass): centre pixel leaving its
-        // at-rest green while touching. A failed probe is "unknown",
-        // never "held" — the counter resets (fail-open).
+        val touching = UserTouchState.isTouching() || PhysicalTouchState.isDown(now)
         for ((slot, state) in arrayOf(
             SLOT_SHOOT to shootHold,
             SLOT_PASS to passHold
@@ -193,16 +184,6 @@ object UserIntentVision {
             val rgb = ControlMappingTrainer.probePixel(b, w, h, stride, cx, cy, pixelStride)
             val occluded = rgb != null && !isGreenRgb(rgb) && touching
             updateHold(state, occluded, now)
-            // ProximityHold (button half): a strong window vote while
-            // touching confirms on THIS frame — set the counter to the
-            // confirm bar. Runs whenever touching and not already
-            // confirmed, so it also catches an edge press the centre
-            // pixel missed. The joystick hold below is untouched (its
-            // fast-confirm rides the staged knob reader, not this
-            // piece). active/lastMs are set here so the hold is
-            // visible in THIS frame's mask (heldSlotMask is read when
-            // the frame is assembled); updateHold's own confirm block
-            // re-asserts them on the following frames exactly as today.
             if (touching && state.occludedFrames < OCCLUDED_FRAMES_TO_CONFIRM) {
                 val vote = ControlMappingTrainer.probeWindow(b, w, h, stride, cx, cy, pixelStride)
                 if (vote >= ControlMappingTrainer.PROXIMITY_VOTE_THRESHOLD) {
@@ -213,21 +194,10 @@ object UserIntentVision {
                 }
             }
         }
-        // Joystick: measured-centre pixel leaving grey-or-green while
-        // touching (the knob moves off-centre when dragged). Same
-        // 2-frame rule.
         val (jx, jy) = joystickReadCenter(w, h)
         val jrgb = ControlMappingTrainer.probePixel(b, w, h, stride, jx, jy, pixelStride)
         val joyOccluded = jrgb != null && !isJoystickRgb(jrgb) && touching
         updateHold(joystickHold, joyOccluded, now)
-        // KNOB DEFLECTION (JoystickKnobReader): the live deflection
-        // angle + magnitude, read from the same buffer. Runs after the
-        // TouchSourceDiscriminator skip above, so our own injected
-        // gesture never feeds a direction back into the gate (A3
-        // self-suppression). A null reading leaves the last direction
-        // untouched — its 250 ms freshness expires on its own — and
-        // the hold inference above is the fallback, never replaced.
-        // Centre is in capture px here (jx/jy are normalized).
         val knob = com.assistant.overlay.interceptor.JoystickKnobReader.read(
             b, w, h, stride, pixelStride, jx * w, jy * h
         )
@@ -247,43 +217,89 @@ object UserIntentVision {
         }
     }
 
-    /** True while a Shoot-hold candidate is fresh (within 250 ms). */
+    /** True while a Shoot-hold candidate is active (hardware evdev authoritative when live, else pixel fallback). */
     fun shootHoldCandidateFresh(nowMs: Long = System.currentTimeMillis()): Boolean =
-        shootHold.fresh(nowMs)
+        if (PhysicalTouchState.hasAuthoritativeHardwareSlots(nowMs)) {
+            PhysicalTouchState.isHardwareSlotHeld(SLOT_SHOOT, nowMs)
+        } else {
+            PhysicalTouchState.isHardwareSlotHeld(SLOT_SHOOT, nowMs) || shootHold.fresh(nowMs)
+        }
 
-    /** True while a Pass-hold candidate is fresh (within 250 ms). */
+    /** True while a Pass-hold candidate is active (hardware evdev authoritative when live, else pixel fallback). */
     fun passHoldCandidateFresh(nowMs: Long = System.currentTimeMillis()): Boolean =
-        passHold.fresh(nowMs)
+        if (PhysicalTouchState.hasAuthoritativeHardwareSlots(nowMs)) {
+            PhysicalTouchState.isHardwareSlotHeld(SLOT_PASS, nowMs)
+        } else {
+            PhysicalTouchState.isHardwareSlotHeld(SLOT_PASS, nowMs) || passHold.fresh(nowMs)
+        }
 
-    /** True while a joystick-hold candidate is fresh (within 250 ms). */
+    /** True while a joystick-hold candidate is active (hardware evdev authoritative when live, else pixel fallback). */
     fun joystickHoldCandidateFresh(nowMs: Long = System.currentTimeMillis()): Boolean =
-        joystickHold.fresh(nowMs)
+        if (PhysicalTouchState.hasAuthoritativeHardwareSlots(nowMs)) {
+            PhysicalTouchState.isHardwareSlotHeld(SLOT_JOYSTICK, nowMs)
+        } else {
+            PhysicalTouchState.isHardwareSlotHeld(SLOT_JOYSTICK, nowMs) || joystickHold.fresh(nowMs)
+        }
+
+    /** True when the user is holding OR just tapped Pass (Slot 3) within [windowMs]. */
+    fun isPassJustRequested(windowMs: Long = 160L, nowMs: Long = System.currentTimeMillis()): Boolean =
+        if (PhysicalTouchState.hasAuthoritativeHardwareSlots(nowMs)) {
+            PhysicalTouchState.wasSlotRecentlyTapped(SLOT_PASS, windowMs, nowMs)
+        } else {
+            PhysicalTouchState.wasSlotRecentlyTapped(SLOT_PASS, windowMs, nowMs) || passHold.fresh(nowMs)
+        }
+
+    /** True when the user is holding OR just tapped Shoot (Slot 2) within [windowMs]. */
+    fun isShootJustRequested(windowMs: Long = 160L, nowMs: Long = System.currentTimeMillis()): Boolean =
+        if (PhysicalTouchState.hasAuthoritativeHardwareSlots(nowMs)) {
+            PhysicalTouchState.wasSlotRecentlyTapped(SLOT_SHOOT, windowMs, nowMs)
+        } else {
+            PhysicalTouchState.wasSlotRecentlyTapped(SLOT_SHOOT, windowMs, nowMs) || shootHold.fresh(nowMs)
+        }
 
     /**
-     * The latest knob deflection, fresh within 250 ms — the same
-     * freshness as the hold mask. Null = no direction known (at rest,
-     * occluded, unsegmentable); consumers must treat null as "nothing
-     * to suppress on". Read by FrameAssembler onto
-     * RuntimeFrame.userIntentDirection.
+     * The latest joystick deflection: prefers instant hardware evdev (<2 ms)
+     * when live, falling back to pixel-read [JoystickKnobReader] within 95 ms
+     * (cleared immediately on verified hardware lift or when hardware confirms
+     * no finger is on the joystick zone).
      */
     fun currentDirection(nowMs: Long = System.currentTimeMillis()): com.assistant.runtime.UserIntentDirection? {
+        PhysicalTouchState.hardwareJoystickDirection(nowMs)?.let { return it }
+        if (PhysicalTouchState.hasAuthoritativeHardwareSlots(nowMs) &&
+            !PhysicalTouchState.isHardwareSlotHeld(SLOT_JOYSTICK, nowMs)
+        ) {
+            return null
+        }
         val d = lastDirection
-        return if (d != null && nowMs - lastDirectionMs <= CANDIDATE_FRESH_MS) d else null
+        if (d == null || isClearedByHardwareLift(lastDirectionMs, nowMs)) return null
+        return if (nowMs - lastDirectionMs <= CANDIDATE_FRESH_MS) d else null
     }
 
     /**
-     * Bitmask of currently-held slots: bit 0 = joystick, bits 1-4 =
-     * buttons 1-4. Slots 1 and 4 come from the trainer's existing
-     * candidates; slots 2, 3 and the joystick from this engine. 0 =
-     * no hold detected (fail-open).
+     * Bitmask of currently-held slots: bit 0 = joystick, bits 1-4 = buttons 1-4.
+     * Uses authoritative hardware evdev slots when live (eliminating false pixel
+     * holds from moving kits behind translucent buttons), with pixel fallback otherwise.
      */
     fun heldSlotMask(nowMs: Long = System.currentTimeMillis()): Int {
-        var mask = 0
+        if (PhysicalTouchState.hasAuthoritativeHardwareSlots(nowMs)) {
+            return PhysicalTouchState.hardwareHeldSlotMask(nowMs)
+        }
+        var mask = PhysicalTouchState.hardwareHeldSlotMask(nowMs)
         if (joystickHold.fresh(nowMs)) mask = mask or slotBit(SLOT_JOYSTICK)
         if (ControlMappingTrainer.throughPressCandidateFresh(nowMs)) mask = mask or slotBit(SLOT_THROUGH)
         if (shootHold.fresh(nowMs)) mask = mask or slotBit(SLOT_SHOOT)
         if (passHold.fresh(nowMs)) mask = mask or slotBit(SLOT_PASS)
         if (ControlMappingTrainer.dashHoldCandidateFresh(nowMs)) mask = mask or slotBit(SLOT_DASH)
         return mask
+    }
+
+    fun reset() {
+        shootHold.occludedFrames = 0; shootHold.active = false; shootHold.lastMs = 0L
+        passHold.occludedFrames = 0; passHold.active = false; passHold.lastMs = 0L
+        joystickHold.occludedFrames = 0; joystickHold.active = false; joystickHold.lastMs = 0L
+        lastDirection = null
+        lastDirectionMs = 0L
+        lastDirectionLogMs = 0L
+        lastProxLogMs = 0L
     }
 }

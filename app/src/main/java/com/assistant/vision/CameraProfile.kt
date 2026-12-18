@@ -52,6 +52,16 @@ object CameraProfile {
     var sourceHeight: Int = 0
         private set
 
+    /** Live Surface.ROTATION_* (0=0deg, 1=90deg CCW, 2=180deg, 3=270deg CW). Pure int, no Android import. */
+    @Volatile
+    var displayRotation: Int = 0
+        private set
+
+    @JvmStatic
+    fun setDisplayRotation(rotation: Int) {
+        displayRotation = rotation and 3
+    }
+
     @JvmStatic
     fun setCaptureScale(
         captureWidth: Int,

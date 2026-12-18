@@ -82,21 +82,41 @@ object HybridExecutionTerminal {
     // The dedup lock is a leaf: only the key compare/update happens
     // inside it, never logging or bus calls, so it cannot cycle with
     // the ContributionRegistry monitor.
-    private const val DEDUP_WINDOW_MS = 500L
+    // Action-aware dedup windows (30 fps calibrated):
+    // - Discrete actions (PASS/SHOT/THROUGH/CROSS/TACKLE/SWITCH/PRESSURE_CALL): 90 ms
+    //   prevents same-frame double-submit while allowing rapid one-two tiki-taka passes.
+    // - Continuous holds (MOVE/EVADE/DEFEND/KEEPER): 140 ms (~4 frames @ 30 fps)
+    //   prevents identical static spam without freezing adjustments for 500 ms.
+    internal const val DISCRETE_DEDUP_WINDOW_MS = 90L
+    internal const val HOLD_DEDUP_WINDOW_MS = 140L
     private val dedupLock = Any()
     @Volatile private var lastVectorKey: String? = null
     @Volatile private var lastVectorMs: Long = 0L
 
-    // Returns true if this request is an identical vector to the last
-    // one routed within the window (and records this one as the last
-    // when it is not a duplicate). The key uses integer (pixel) coords,
-    // matching dispatchLine's truncation: two gestures to the same pixel
-    // are the same physical swipe.
+    private fun dedupWindowMs(request: ExecutionRequest): Long = when (request.actionClass) {
+        com.assistant.runtime.ActionClass.PASS,
+        com.assistant.runtime.ActionClass.SHOT,
+        com.assistant.runtime.ActionClass.THROUGH,
+        com.assistant.runtime.ActionClass.CROSS,
+        com.assistant.runtime.ActionClass.TACKLE,
+        com.assistant.runtime.ActionClass.SWITCH,
+        com.assistant.runtime.ActionClass.PRESSURE_CALL -> DISCRETE_DEDUP_WINDOW_MS
+        else -> HOLD_DEDUP_WINDOW_MS
+    }
+
+    fun resetDedupForTest() {
+        synchronized(dedupLock) {
+            lastVectorKey = null
+            lastVectorMs = 0L
+        }
+    }
+
     private fun isDuplicateVector(request: ExecutionRequest): Boolean {
-        val key = "${request.source}|${request.startX.toInt()},${request.startY.toInt()}->${request.endX.toInt()},${request.endY.toInt()}|${request.duration}"
+        val key = "${request.source}|${request.actionClass?.ordinal ?: -1}|${request.startX.toInt()},${request.startY.toInt()}->${request.endX.toInt()},${request.endY.toInt()}|${request.duration}"
         val now = System.currentTimeMillis()
+        val windowMs = dedupWindowMs(request)
         return synchronized(dedupLock) {
-            val dup = (key == lastVectorKey && now - lastVectorMs < DEDUP_WINDOW_MS)
+            val dup = (key == lastVectorKey && now - lastVectorMs < windowMs)
             if (!dup) {
                 lastVectorKey = key
                 lastVectorMs = now

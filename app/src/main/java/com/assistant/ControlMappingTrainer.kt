@@ -329,12 +329,13 @@ object ControlMappingTrainer {
     private var slot1OccludedFrames = 0
     private var lastThroughCandidateLogMs = 0L
 
-    /** Wall time of the last through-press candidate, or 0 when none. */
-    fun lastThroughPressMs(): Long = lastThroughPressMs
+    /** Wall time of the last through-press candidate (hardware evdev or pixel), or 0 when none. */
+    fun lastThroughPressMs(): Long = maxOf(lastThroughPressMs, PhysicalTouchState.lastSlotTapMs(1))
 
-    /** True while a press candidate is fresh (within 250 ms). */
+    /** True while a press candidate is fresh (hardware evdev slot 1 or within 120 ms pixel tail). */
     fun throughPressCandidateFresh(nowMs: Long = System.currentTimeMillis()): Boolean =
-        throughPressCandidateActive && nowMs - lastThroughPressMs <= 250L
+        PhysicalTouchState.wasSlotRecentlyTapped(1, 140L, nowMs) ||
+            (throughPressCandidateActive && nowMs - lastThroughPressMs <= 120L)
 
     private fun recordThroughPressState(
         b: java.nio.ByteBuffer, w: Int, h: Int, stride: Int, pixelStride: Int
@@ -343,14 +344,9 @@ object ControlMappingTrainer {
         // D7: probe the resolved slot-1 centre (measured Through).
         val (c1x, c1y) = d7SlotCenter(1, w, h)
         val slot1Green = probe(b, w, h, stride, c1x, c1y, pixelStride) && isGreen()
-        if (!slot1Green && UserTouchState.isTouching()) slot1OccludedFrames++ else slot1OccludedFrames = 0
-        // ProximityHold (button half): a strong window vote while
-        // touching confirms on THIS frame — set the counter to the
-        // confirm bar instead of incrementing by 1. Runs whenever
-        // touching and not already confirmed, so it also catches an
-        // edge press the centre pixel missed (counter still 0). Weak
-        // votes keep the 2-frame rule above; a zero vote resets it.
-        if (UserTouchState.isTouching() && slot1OccludedFrames < 2) {
+        val touching = UserTouchState.isTouching() || PhysicalTouchState.isDown(now)
+        if (!slot1Green && touching) slot1OccludedFrames++ else slot1OccludedFrames = 0
+        if (touching && slot1OccludedFrames < 2) {
             val vote = probeWindow(b, w, h, stride, c1x, c1y, pixelStride)
             if (vote >= PROXIMITY_VOTE_THRESHOLD) {
                 slot1OccludedFrames = 2
@@ -369,31 +365,19 @@ object ControlMappingTrainer {
                     )
                 } catch (_: Throwable) { }
             }
-        } else if (now - lastThroughPressMs > 250L) {
+        } else if (now - lastThroughPressMs > 120L || PhysicalTouchState.state(now) == PhysicalTouchState.Touch.UP) {
             throughPressCandidateActive = false
         }
     }
-    // G-P (batch 4, D11): dash+pressure HOLD recording. Same honest
-    // pattern as the D13 through press: the app cannot see a hardware
-    // press, so the observable signal is the slot-4 (Dash & Pressure)
-    // centre pixel leaving its at-rest green while the user is
-    // touching: the finger occludes the Dash button (or the game
-    // highlights it while held). Two consecutive occluded in-match
-    // frames = a hold CANDIDATE — an inference, never a confirmed
-    // press. Read by UserIntentVision (the dash slot in the hold mask) via
-    // dashHoldCandidateFresh(). The through press (slot 1) is untouched.
     @Volatile private var lastDashHoldMs = 0L
     @Volatile private var dashHoldCandidateActive = false
     private var slot4OccludedFrames = 0
     private var lastDashHoldCandidateLogMs = 0L
 
-    // B2 (item 16): the lastDashHoldMs() raw getter is DELETED — zero
-    // callers outside this file (grep-proven). The field stays: it backs
-    // the live dashHoldCandidateFresh() reader (UserIntentVision).
-
-    /** True while a dash-hold candidate is fresh (within 250 ms). */
+    /** True while a dash-hold candidate is active (hardware evdev slot 4 or within 120 ms pixel tail). */
     fun dashHoldCandidateFresh(nowMs: Long = System.currentTimeMillis()): Boolean =
-        dashHoldCandidateActive && nowMs - lastDashHoldMs <= 250L
+        PhysicalTouchState.isHardwareSlotHeld(4, nowMs) ||
+            (dashHoldCandidateActive && nowMs - lastDashHoldMs <= 120L)
 
     private fun recordDashHoldState(
         b: java.nio.ByteBuffer, w: Int, h: Int, stride: Int, pixelStride: Int
@@ -916,13 +900,18 @@ object ControlMappingTrainer {
             val (cx, cy) = d7SlotCenter(s.id, w, h)
             if (probe(buffer, w, h, rowStride, cx, cy, pixelStride) && isGreen()) green++
         }
-        val joyGray = probe(buffer, w, h, rowStride, JOY_NX, JOY_NY, pixelStride) && (isGray() || isGreen())
+        val (joyReadX, joyReadY) = d7JoystickCenter(w, h)
+        val joyGray = probe(buffer, w, h, rowStride, joyReadX, joyReadY, pixelStride) && (isGray() || isGreen())
         val pillsPresent = if (green >= 2 && !(tabGray && backBlue)) {
             pillPairPresent(buffer, w, h, rowStride, pixelStride)
         } else false
+        // Dragging the joystick knob off-centre clears the rest grey pixel at the
+        // centre; if 2+ green action buttons are still on screen while touching
+        // (and not on the Settings config page), stay IN_MATCH so UserIntentVision
+        // and slot probes never go blind mid-dribble.
         val next = when {
             tabGray && backBlue || pillsPresent && green >= 2 -> UiMode.SETTINGS
-            green >= 2 && joyGray -> UiMode.IN_MATCH
+            green >= 2 && (joyGray || UserTouchState.isTouching() || PhysicalTouchState.isDown()) -> UiMode.IN_MATCH
             else -> UiMode.UNKNOWN
         }
         uiMode = next
