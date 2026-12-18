@@ -530,106 +530,83 @@ class ActiveGestureController(
         val safeAngleRatio = if (angle.isNaN() || angle.isInfinite()) 0f else (kotlin.math.abs(angle) / 180f).coerceIn(0f, 1f)
         val safeConfidence = if (scene.confidence.isNaN() || scene.confidence.isInfinite()) 0.5f else scene.confidence.coerceIn(0f, 1f)
 
-        // SPLENDOR_AGILITY_AGC_TELEMETRY_V1 - live carrier/opponent telemetry.
-        // Nearest opponent to the carrier (the earlier scan in this method).
-        val agilityOpponent = nearestOppEarly
-        val agilityOppX = (agilityOpponent?.x ?: scene.trackedBallX).let { if (it.isFinite()) it else 0f }
-        val agilityOppY = (agilityOpponent?.y ?: scene.trackedBallY).let { if (it.isFinite()) it else 0f }
-        val agilityPlayerX = scene.trackedBallX.let { if (it.isFinite()) it else 0f }
-        val agilityPlayerY = scene.trackedBallY.let { if (it.isFinite()) it else 0f }
-        // Real carrier-to-opponent distance for the shield engine. safeDistance is the
-        // drag-vector length, not a defender distance. No opponent -> 9999f, which the
-        // native layer clamps to farUnits so the proximity masks go to zero.
-        val agilityOpponentDistance: Float =
-            if (agilityOpponent != null) {
-                val odx = agilityOppX - agilityPlayerX
-                val ody = agilityOppY - agilityPlayerY
-                kotlin.math.hypot(odx.toDouble(), ody.toDouble()).toFloat()
-                    .let { if (it.isFinite()) it else 9999f }
-            } else {
-                9999f
-            }
+        // SPLENDOR_AGILITY_AGC_TELEMETRY_V5 - live carrier/opponent telemetry.
+        // Select the highest-threat opponent relative to the CARRIER/BALL in pitch space
+        // (nearestOppEarly at top of method measured distance from startX/startY, which is
+        // the bottom-left HUD joystick pixel — wrong whenever the carrier is mid/right pitch).
+        val agilityOwn = worldState.ownership
+        val agilityCarrier =
+            (if (agilityOwn.hasOwner) scene.trackedPlayers.getOrNull(agilityOwn.ownerIndex)?.takeIf { it.isUserTeam } else null)
+                ?: scene.trackedPlayers.firstOrNull { it.isUserTeam && it.isControlled }
+        val agilityPlayerX = (agilityCarrier?.x ?: scene.trackedBallX).let { if (it.isFinite()) it else 0f }
+        val agilityPlayerY = (agilityCarrier?.y ?: scene.trackedBallY).let { if (it.isFinite()) it else 0f }
+        val agilityCarrierVx = agilityCarrier?.velocityXPerSecond?.takeIf { it.isFinite() } ?: 0f
+        val agilityCarrierVy = agilityCarrier?.velocityYPerSecond?.takeIf { it.isFinite() } ?: 0f
 
-        // V4: 10-float outBuffer (escapeAngle [6], burstIntensity [7],
-        // threatLevel [8], predictedDist [9] added). Opponent velocity is
-        // passed as 0f/0f below — see the call-site note: TrackedPlayer
-        // velocity is a per-frame EMA displacement, not px/s, and there is
-        // no principled conversion into this call site's normalised 0..15
-        // velocity space, so the V4 prediction here uses the player's own
-        // motion and degrades gracefully. The full V4 prediction lives on
-        // the AgilityContributor path, where RuntimeEntity
-        // velocityXPerSecond is real px/s.
+        var agilityOpponent: TrackedPlayer? = null
+        var bestAgilityThreat = Float.POSITIVE_INFINITY
+        var agilityOpponentDistance = 9999f
+        var agilityClosingSpeed = 0f
+        for (i in scene.trackedPlayers.indices) {
+            val opp = scene.trackedPlayers[i]
+            if (opp.isUserTeam || !opp.x.isFinite() || !opp.y.isFinite()) continue
+            val odx = opp.x - agilityPlayerX
+            val ody = opp.y - agilityPlayerY
+            val rawDist = kotlin.math.hypot(odx.toDouble(), ody.toDouble()).toFloat()
+            val ovx = if (opp.velocityXPerSecond.isFinite()) opp.velocityXPerSecond else 0f
+            val ovy = if (opp.velocityYPerSecond.isFinite()) opp.velocityYPerSecond else 0f
+            val closing = if (rawDist > 0f) {
+                -(((ovx - agilityCarrierVx) * odx + (ovy - agilityCarrierVy) * ody) / rawDist)
+            } else 0f
+            val isoDist = kotlin.math.hypot(odx.toDouble(), (ody * DEFAULT_PERSPECTIVE_STRETCH_Y).toDouble()).toFloat()
+            val threat = isoDist - closing * THREAT_LOOKAHEAD_SEC
+            if (threat.isFinite() && threat < bestAgilityThreat) {
+                bestAgilityThreat = threat
+                agilityOpponent = opp
+                agilityOpponentDistance = if (isoDist.isFinite()) isoDist else 9999f
+                agilityClosingSpeed = if (closing.isFinite()) closing else 0f
+            }
+        }
+        val agilityOppX = (agilityOpponent?.x ?: agilityPlayerX).let { if (it.isFinite()) it else 0f }
+        val agilityOppY = (agilityOpponent?.y ?: agilityPlayerY).let { if (it.isFinite()) it else 0f }
+        val agilityOppVx = agilityOpponent?.velocityXPerSecond?.takeIf { it.isFinite() } ?: 0f
+        val agilityOppVy = agilityOpponent?.velocityYPerSecond?.takeIf { it.isFinite() } ?: 0f
+
+        // V5 unified capture-px / px-per-second kinematics: matches AgilityContributor so
+        // oppX + oppVx * leadTimeSec operates in consistent pixel units (previous 0..15
+        // normalised velocities were 33.3x too small relative to 640x288 pixel positions).
         val agilityBuffer = FloatArray(10)
-        /* SPLENDOR_AGILITY_VELOCITY_UNITS_V1 - the native engine declares a
-           0..15 velocity space, but speedComp.executionBoost is a 10..35 boost
-           value. Feeding it raw pinned the engine's speed term at its 1.0
-           ceiling (speed = playerVelocity*0.06666667 saturates at 15), so the
-           carrier's speed carried almost no information. Normalise to the
-           declared contract. */
+        val agilitySprintCeiling = AgilityContributor.sprintVelocityCeiling(captureWidthSafe, captureHeightSafe)
+        val agilityGeomScale = (minOf(captureWidthSafe, captureHeightSafe) / AgilityContributor.REFERENCE_MIN_DIM_PX).coerceIn(0.5f, 4.0f)
         val safeExecutionBoost =
             if (speedComp.executionBoost.isFinite() && speedComp.executionBoost > 0f) {
                 speedComp.executionBoost
             } else {
                 1f
             }
-        val agilityVelocityUnits =
-            (((safeExecutionBoost - 10f) / 25f) * 15f).coerceIn(0f, 15f)
-        // Gate on native readiness: with the library unloaded the buffer
-        // stays all zeros. Use an explicit neutral result instead of
-        // reading fabricated zeros as a real measurement.
-        // B6: oppVx/oppVy are the NEAREST OPPONENT's real velocity now
-        // — TrackedPlayer.velocityXPerSecond/YPerSecond (px/s, measured
-        // dt via PlayerMotionProducer) mapped into this call site's
-        // normalised 0..15 space by the same producer. The old 0f/0f
-        // made the closing-speed dot product compute against zero; the
-        // per-frame EMA displacement (velocityX/Y) is still NOT used
-        // here — it is not px/s. No opponent → 0f/0f (no motion
-        // claimed), exactly as before.
-        // leadTimeSec 0.18s / aggressionFactor 1.35 are the V4 defaults —
-        // read from AgilityContributor (single Kotlin source of truth);
-        // the C fallbacks in native_agility_physics.c must still match.
-        val oppVelocityNorm = PlayerMotionProducer.toNormalised(
-            agilityOpponent?.velocityXPerSecond ?: 0f,
-            agilityOpponent?.velocityYPerSecond ?: 0f
-        )
-        // CLOSING-SPEED GATE (aligns with AgilityContributor): the contributor
-        // bursts only when the selected defender is actually closing
-        // (latched && closingSpeed > 0f). AgilityResult carries no closing
-        // speed from native, so AGC burst on burstIntensity alone — a close
-        // but receding defender could burst here while the contributor
-        // refused. Same formula as AgilityObservation.closingOf:
-        // -((relV . d) / |d|), relV = opponent - carrier, d = opponent -
-        // carrier, px/s. Carrier = ball owner (same idiom as the hasBall
-        // check above); no carrier or no opponent -> 0f (no burst — the
-        // safe direction). Carrier/opponent velocities are real px/s
-        // (TrackedPlayer.velocityXPerSecond, measured dt).
-        val agilityClosingSpeed: Float = run {
-            val own = Phase3WorldStateStore.current().ownership
-            val carrier = if (own.hasOwner) scene.trackedPlayers.getOrNull(own.ownerIndex)?.takeIf { it.isUserTeam } else null
-            val opp = agilityOpponent
-            if (carrier == null || opp == null) return@run 0f
-            if (!carrier.x.isFinite() || !carrier.y.isFinite()) return@run 0f
-            val dx = agilityOppX - carrier.x
-            val dy = agilityOppY - carrier.y
-            val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
-            if (!dist.isFinite() || dist <= 0f) return@run 0f
-            val relVx = (if (opp.velocityXPerSecond.isFinite()) opp.velocityXPerSecond else 0f) -
-                (if (carrier.velocityXPerSecond.isFinite()) carrier.velocityXPerSecond else 0f)
-            val relVy = (if (opp.velocityYPerSecond.isFinite()) opp.velocityYPerSecond else 0f) -
-                (if (carrier.velocityYPerSecond.isFinite()) carrier.velocityYPerSecond else 0f)
-            val cs = -((relVx * dx + relVy * dy) / dist)
-            if (cs.isFinite()) cs else 0f
+        val carrierMeasuredSpeed = kotlin.math.hypot(agilityCarrierVx.toDouble(), agilityCarrierVy.toDouble()).toFloat()
+        val agilityPlayerSpeedPxPerSec = if (carrierMeasuredSpeed.isFinite() && carrierMeasuredSpeed > 1f) {
+            carrierMeasuredSpeed
+        } else {
+            (((safeExecutionBoost - 10f) / 25f).coerceIn(0f, 1f)) * agilitySprintCeiling
+        }
+        val agilityHeadingDeg = if (carrierMeasuredSpeed.isFinite() && carrierMeasuredSpeed > 1f) {
+            Math.toDegrees(atan2(agilityCarrierVy.toDouble(), agilityCarrierVx.toDouble())).toFloat()
+        } else {
+            movementAngleDegrees
         }
         val agilityReady = NativeBridge.nativeAgilityPhysics(
-            agilityVelocityUnits, agilityOpponentDistance, movementAngleDegrees,
+            agilityPlayerSpeedPxPerSec, agilityOpponentDistance, agilityHeadingDeg,
             safeConfidence, safeAngleRatio,
             agilityPlayerX, agilityPlayerY, agilityOppX, agilityOppY,
-            oppVelocityNorm.first, oppVelocityNorm.second,
+            agilityOppVx, agilityOppVy,
             AgilityContributor.LEAD_TIME_SEC, AgilityContributor.AGGRESSION_FACTOR,
             agilityBuffer,
-            AgilityContributor.NEAR_UNITS, AgilityContributor.PROX_UNITS,
-            AgilityContributor.SOFT_UNITS, AgilityContributor.FAR_UNITS,
-            15.0f,
+            AgilityContributor.NEAR_UNITS * agilityGeomScale,
+            AgilityContributor.PROX_UNITS * agilityGeomScale,
+            AgilityContributor.SOFT_UNITS * agilityGeomScale,
+            AgilityContributor.FAR_UNITS * agilityGeomScale,
+            agilitySprintCeiling,
             AgilityContributor.SHIELD_BASE, AgilityContributor.SHIELD_PROX,
             AgilityContributor.SHIELD_SPEED, AgilityContributor.SHIELD_CONF,
             AgilityContributor.DURATION_BASE, AgilityContributor.CONF_FLOOR,
