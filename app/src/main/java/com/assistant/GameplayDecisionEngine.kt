@@ -94,6 +94,7 @@ import kotlin.math.min
 
 
 object GameplayDecisionEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "GameplayDecisionEngine")
     data class GameplayActivationDiagnostics(
         val adaptiveModeCalls: Long,
         val decideCalls: Long,

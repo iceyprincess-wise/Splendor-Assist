@@ -39,6 +39,7 @@ import kotlin.math.hypot
  *    or just tapped Pass/Shoot), zero hot-path allocations, and throttled diagnostics.
  */
 object MagneticFeetContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "MagneticFeetContributor", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = true, emergencyExempt = false)
 
     override val engineName: String = "MagneticFeet"
 

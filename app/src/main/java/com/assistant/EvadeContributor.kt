@@ -96,6 +96,14 @@ import kotlin.math.*
 object EvadeContributor : GameplayContributor {
     override val engineName = "Evade"
     override val capabilities = setOf(EngineCapability.MOVEMENT)
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "Evade",
+        maxFrameAgeMs = 110L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = true
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean = frame.trusted && frame.hasBall
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || !frame.hasBall) return null

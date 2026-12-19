@@ -3,6 +3,7 @@ package com.assistant
 import kotlin.math.sqrt
 
 object PressureFieldEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "PressureFieldEngine")
 
     private const val GRID_COLUMNS = 8
     private const val GRID_ROWS = 6

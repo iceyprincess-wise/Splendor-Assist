@@ -142,7 +142,7 @@ class ShellUserService : IShellService.Stub {
                             sawPosInFrame = true
                             slotX[s] = value
                             slotHasCoord[s] = true
-                            if (!slotActive[s]) {
+                            if (!sawTrackingId && !slotActive[s]) {
                                 slotActive[s] = true
                                 recountActive()
                             }
@@ -154,7 +154,7 @@ class ShellUserService : IShellService.Stub {
                             sawPosInFrame = true
                             slotY[s] = value
                             slotHasCoord[s] = true
-                            if (!slotActive[s]) {
+                            if (!sawTrackingId && !slotActive[s]) {
                                 slotActive[s] = true
                                 recountActive()
                             }
@@ -405,32 +405,57 @@ class ShellUserService : IShellService.Stub {
 
     private fun injectGesture(gesture: InjectGesture): Boolean {
         val downTime = android.os.SystemClock.uptimeMillis()
-        val events = ArrayList<MotionEvent>()
-        try {
-            if (gesture.kind == "tap") {
-                events += newTouchEvent(downTime, downTime, MotionEvent.ACTION_DOWN, gesture.x0, gesture.y0)
-                events += newTouchEvent(downTime, downTime + TAP_UP_DELAY_MS, MotionEvent.ACTION_UP, gesture.x0, gesture.y0)
-            } else {
-                val stepMs = (gesture.durationMs / SWIPE_STEPS).coerceAtLeast(1L)
-                events += newTouchEvent(downTime, downTime, MotionEvent.ACTION_DOWN, gesture.x0, gesture.y0)
-                for (i in 1 until SWIPE_STEPS) {
-                    val f = i.toFloat() / SWIPE_STEPS
-                    val x = (gesture.x0 + (gesture.x1 - gesture.x0) * f).roundToInt()
-                    val y = (gesture.y0 + (gesture.y1 - gesture.y0) * f).roundToInt()
-                    events += newTouchEvent(downTime, downTime + i * stepMs, MotionEvent.ACTION_MOVE, x, y)
-                }
-                events += newTouchEvent(downTime, downTime + gesture.durationMs, MotionEvent.ACTION_UP, gesture.x1, gesture.y1)
+        var ok = true
+        if (gesture.kind == "tap") {
+            val down = newTouchEvent(downTime, downTime, MotionEvent.ACTION_DOWN, gesture.x0, gesture.y0)
+            try {
+                if (!injectInputEvent(down)) ok = false
+            } finally {
+                try { down.recycle() } catch (_: Throwable) {}
             }
-            var ok = true
-            for (event in events) {
-                if (!injectInputEvent(event)) ok = false
+            android.os.SystemClock.sleep(TAP_UP_DELAY_MS)
+            val upTime = android.os.SystemClock.uptimeMillis()
+            val up = newTouchEvent(downTime, upTime, MotionEvent.ACTION_UP, gesture.x0, gesture.y0)
+            try {
+                if (!injectInputEvent(up)) ok = false
+            } finally {
+                try { up.recycle() } catch (_: Throwable) {}
             }
             return ok
+        }
+
+        val totalMs = gesture.durationMs.coerceIn(12L, 180L)
+        val steps = (totalMs / 6L).toInt().coerceIn(2, SWIPE_STEPS)
+        val stepMs = (totalMs / steps).coerceAtLeast(2L)
+        val down = newTouchEvent(downTime, downTime, MotionEvent.ACTION_DOWN, gesture.x0, gesture.y0)
+        try {
+            if (!injectInputEvent(down)) ok = false
         } finally {
-            for (event in events) {
-                try { event.recycle() } catch (_: Throwable) {}
+            try { down.recycle() } catch (_: Throwable) {}
+        }
+        for (i in 1 until steps) {
+            android.os.SystemClock.sleep(stepMs)
+            val f = i.toFloat() / steps
+            val x = (gesture.x0 + (gesture.x1 - gesture.x0) * f).roundToInt()
+            val y = (gesture.y0 + (gesture.y1 - gesture.y0) * f).roundToInt()
+            val evTime = android.os.SystemClock.uptimeMillis()
+            val move = newTouchEvent(downTime, evTime, MotionEvent.ACTION_MOVE, x, y)
+            try {
+                if (!injectInputEvent(move)) ok = false
+            } finally {
+                try { move.recycle() } catch (_: Throwable) {}
             }
         }
+        val remaining = (downTime + totalMs) - android.os.SystemClock.uptimeMillis()
+        if (remaining > 1L) android.os.SystemClock.sleep(remaining.coerceAtMost(stepMs))
+        val upTime = android.os.SystemClock.uptimeMillis()
+        val up = newTouchEvent(downTime, upTime, MotionEvent.ACTION_UP, gesture.x1, gesture.y1)
+        try {
+            if (!injectInputEvent(up)) ok = false
+        } finally {
+            try { up.recycle() } catch (_: Throwable) {}
+        }
+        return ok
     }
 
     private fun newTouchEvent(downTime: Long, eventTime: Long, action: Int, x: Int, y: Int): MotionEvent {

@@ -11,6 +11,15 @@ object OverloadPlaystyleContributor : GameplayContributor {
     override val capabilities =
         setOf(EngineCapability.DEFENSE, EngineCapability.MOVEMENT, EngineCapability.PASSING)
 
+    override fun fastGate(frame: RuntimeFrame): Boolean = frame.trusted && frame.playerCount > 0
+
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "OverloadPlaystyle",
+        maxFrameAgeMs = 125L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = true
+    )
+
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted) return null
         if (frame.playerCount <= 0) return null

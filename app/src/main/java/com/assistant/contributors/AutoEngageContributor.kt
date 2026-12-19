@@ -79,6 +79,12 @@ import kotlin.math.hypot
 object AutoEngageContributor : GameplayContributor {
     override val engineName = "AutoEngage"
     override val capabilities = setOf(EngineCapability.DEFENSE)
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "AutoEngage",
+        maxFrameAgeMs = 120L,
+        maxComputeBudgetMs = 3f,
+        emergencyExempt = true
+    )
 
     // Cadence constants — CHOSEN, stated as such; frames are the
     // 20 fps processed rate (PlayerSwitchContributor, same values).
@@ -86,9 +92,9 @@ object AutoEngageContributor : GameplayContributor {
     private const val VERIFY_WINDOW_FRAMES = 6L // 300 ms to see the cursor move
     private const val MAX_SWITCH_ATTEMPTS = 3 // per target, then suppress
     private const val SUPPRESS_RESET_FRAMES = 60L // 3 s cooldown before retrying a suppressed target
-    private const val SWITCH_DURATION_MS = 40L // PlayerSwitch precedent
-    private const val DRIVE_DURATION_MS = 16L // InstantIntercept precedent
-    private const val DRIVE_MIN_INTERVAL_MS = 50L // one drive per processed frame max
+    private const val SWITCH_DURATION_MS = 24L
+    private const val DRIVE_DURATION_MS = 20L
+    private const val DRIVE_MIN_INTERVAL_MS = 115L // paced to prevent over-finger flooding
 
     // Engagement range, referenced from the repo's own possession rule.
     private val engageDistanceSq: Float
@@ -108,12 +114,15 @@ object AutoEngageContributor : GameplayContributor {
     @Volatile private var lastDriveMs: Long = 0L
 
     override fun fastGate(frame: RuntimeFrame): Boolean =
-        frame.trusted && !frame.hasBall && !frame.panic
+        frame.trusted && !frame.hasBall && !frame.panic &&
+            com.assistant.overlay.interceptor.InterceptionRuntimeRegistry.enabled &&
+            com.assistant.overlay.interceptor.InterceptionRuntimeRegistry.autoIntercept &&
+            !com.assistant.PhysicalTouchState.isDown()
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         try {
             verifyPendingSwitch(frame)
-            if (!frame.trusted || frame.hasBall || frame.panic) return null
+            if (!fastGate(frame)) return null
             val w = CameraProfile.captureWidthOrFallback()
             val h = CameraProfile.captureHeightOrFallback()
             if (w <= 0f || h <= 0f) return null
@@ -133,8 +142,11 @@ object AutoEngageContributor : GameplayContributor {
                 frame.userIntentMask and UserIntentVision.slotBit(0) != 0
             if (best.id == controlled.id) {
                 // Arm D: controlled player already the best engager — drive him.
-                if (!holdingStick && offerDrive(frame, controlled, w, h)) {
-                    GameplayEngineRegistry.recordDirectContribution(engineName)
+                if (!holdingStick) {
+                    val driveContrib = offerDrive(frame, controlled, w, h)
+                    if (driveContrib != null) {
+                        GameplayEngineRegistry.recordDirectContribution(engineName, driveContrib)
+                    }
                 }
                 return null
             }
@@ -142,8 +154,11 @@ object AutoEngageContributor : GameplayContributor {
             if (distSq(best.x, best.y, frame.ballX, frame.ballY) > engageSq) return null
             if (distSq(controlled.x, controlled.y, frame.ballX, frame.ballY) <= engageSq) {
                 // Controlled player can engage — drive him instead of switching.
-                if (!holdingStick && offerDrive(frame, controlled, w, h)) {
-                    GameplayEngineRegistry.recordDirectContribution(engineName)
+                if (!holdingStick) {
+                    val driveContrib = offerDrive(frame, controlled, w, h)
+                    if (driveContrib != null) {
+                        GameplayEngineRegistry.recordDirectContribution(engineName, driveContrib)
+                    }
                 }
                 return null
             }
@@ -179,13 +194,12 @@ object AutoEngageContributor : GameplayContributor {
             if (!dist.isFinite() || dist <= 0f) return null
             val ceiling = DispatchBounds.maxDragPx
                 ?: (minOf(w, h) * 0.08f)
-            val radius = dist.coerceIn(0f, ceiling)
+            val radius = dist.coerceIn(18f, maxOf(18f, ceiling))
             val ux = dx / dist
             val uy = dy / dist
             val ex = (sx + ux * radius).coerceIn(0f, w - 1f)
             val ey = (sy + uy * radius).coerceIn(0f, h - 1f)
-            val pulse = try { com.assistant.RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
-            val switchDur = (SWITCH_DURATION_MS + ((pulse?.holdStretchMs ?: 0f) * 0.10f).toLong().coerceIn(0L, 15L))
+            val switchDur = antiLatency.cleanseDuration(SWITCH_DURATION_MS, isDiscreteTap = true)
             val offered = ContributionRegistry.offer(
                 ExecutionRequest(
                     source = ExecutionSource.INTERCEPTION,
@@ -200,7 +214,21 @@ object AutoEngageContributor : GameplayContributor {
                 )
             )
             if (!offered) return null
-            GameplayEngineRegistry.recordDirectContribution(engineName)
+            GameplayEngineRegistry.recordDirectContribution(
+                engineName,
+                EngineContribution(
+                    engine = engineName,
+                    actionClass = ActionClass.SWITCH,
+                    targetX = best.x,
+                    targetY = best.y,
+                    authority = 0.85f,
+                    confidence = frame.confidence,
+                    durationHintMs = switchDur,
+                    controlSlot = 3,
+                    targetEntityId = best.id,
+                    latencyCompensated = true
+                )
+            )
             pendingTargetId = best.id
             pendingSinceFrameId = frame.frameId
             lastSwitchFrameId = frame.frameId
@@ -258,19 +286,18 @@ object AutoEngageContributor : GameplayContributor {
 
     // Arm D: drive the mover (cursor or defenderId fallback) to the cut,
     // or to the ball when already engaged. Cut from the MOVER's position —
-    // the steered player and the geometry agree. Throttled to one drive per
-    // processed frame; caller already applied the never-fight (stick) gate.
+    // the steered player and the geometry agree. Throttled to prevent flood;
+    // caller already applied the never-fight (stick) and physical-finger gates.
     private fun offerDrive(
         frame: RuntimeFrame,
         mover: com.assistant.runtime.RuntimeEntity,
         w: Float,
         h: Float
-    ): Boolean {
+    ): EngineContribution? {
         return try {
             val now = System.currentTimeMillis()
-            if (now - lastDriveMs < DRIVE_MIN_INTERVAL_MS) return false
-            val pulse = try { com.assistant.RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
-            val leadSec = (pulse?.forwardLeadMs?.coerceIn(0L, 80L) ?: 0L) / 1000f
+            if (now - lastDriveMs < DRIVE_MIN_INTERVAL_MS) return null
+            val leadSec = antiLatency.computeLeadSeconds()
             val pred = BallTrajectoryPredictor.current()
             val cut = if (pred.valid) {
                 BallPathInterceptEngine.interceptPoint(
@@ -286,20 +313,20 @@ object AutoEngageContributor : GameplayContributor {
                 (frame.ballX + frame.ballVelocityXPerSecond * leadSec).coerceIn(0f, w - 1f) to
                     (frame.ballY + frame.ballVelocityYPerSecond * leadSec).coerceIn(0f, h - 1f)
             } else {
-                return false
+                return null
             }
             val jx = ControlMappingTrainer.joystickCenterX() * w
             val jy = ControlMappingTrainer.joystickCenterY() * h
             val dx = tx - mover.x
             val dy = ty - mover.y
             val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
-            if (!dist.isFinite() || dist <= 0f) return false
+            if (!dist.isFinite() || dist <= 0f) return null
             val ceiling = DispatchBounds.maxDragPx
                 ?: (minOf(w, h) * 0.08f)
             val radius = dist.coerceIn(0f, ceiling)
             val ux = dx / dist
             val uy = dy / dist
-            val driveDur = (DRIVE_DURATION_MS + ((pulse?.holdStretchMs ?: 0f) * 0.08f).toLong().coerceIn(0L, 12L))
+            val driveDur = antiLatency.cleanseDuration(DRIVE_DURATION_MS, isDiscreteTap = false)
             val offered = ContributionRegistry.offer(
                 ExecutionRequest(
                     source = ExecutionSource.INTERCEPTION,
@@ -313,11 +340,24 @@ object AutoEngageContributor : GameplayContributor {
                     duration = driveDur
                 )
             )
-            if (offered) lastDriveMs = now
-            offered
+            if (!offered) return null
+            lastDriveMs = now
+            EngineContribution(
+                engine = engineName,
+                actionClass = ActionClass.DEFEND,
+                targetX = tx,
+                targetY = ty,
+                authority = 0.85f,
+                confidence = frame.confidence,
+                durationHintMs = driveDur,
+                aimOriginX = mover.x,
+                aimOriginY = mover.y,
+                aimEntityId = mover.id,
+                latencyCompensated = true
+            )
         } catch (_: Throwable) {
             // Fail-open: a failed drive offer never breaks the collect loop.
-            false
+            null
         }
     }
 

@@ -87,11 +87,20 @@ object HybridExecutionTerminal {
     //   prevents same-frame double-submit while allowing rapid one-two tiki-taka passes.
     // - Continuous holds (MOVE/EVADE/DEFEND/KEEPER): 140 ms (~4 frames @ 30 fps)
     //   prevents identical static spam without freezing adjustments for 500 ms.
-    internal const val DISCRETE_DEDUP_WINDOW_MS = 90L
-    internal const val HOLD_DEDUP_WINDOW_MS = 140L
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "HybridExecutionTerminal",
+        maxFrameAgeMs = 140L,
+        maxComputeBudgetMs = 2f,
+        emergencyExempt = true
+    )
+
+    internal const val DISCRETE_DEDUP_WINDOW_MS = 80L
+    internal const val HOLD_DEDUP_WINDOW_MS = 135L
+    private const val COORD_QUANT_PX = 6
     private val dedupLock = Any()
     @Volatile private var lastVectorKey: String? = null
     @Volatile private var lastVectorMs: Long = 0L
+    @Volatile private var lastDedupLogMs: Long = 0L
 
     private fun dedupWindowMs(request: ExecutionRequest): Long = when (request.actionClass) {
         com.assistant.runtime.ActionClass.PASS,
@@ -109,10 +118,16 @@ object HybridExecutionTerminal {
             lastVectorKey = null
             lastVectorMs = 0L
         }
+        GestureBudgetGate.reset()
     }
 
     private fun isDuplicateVector(request: ExecutionRequest): Boolean {
-        val key = "${request.source}|${request.actionClass?.ordinal ?: -1}|${request.startX.toInt()},${request.startY.toInt()}->${request.endX.toInt()},${request.endY.toInt()}|${request.duration}"
+        val sx = request.startX.toInt() / COORD_QUANT_PX
+        val sy = request.startY.toInt() / COORD_QUANT_PX
+        val ex = request.endX.toInt() / COORD_QUANT_PX
+        val ey = request.endY.toInt() / COORD_QUANT_PX
+        val durBucket = (request.duration / 10L)
+        val key = "${request.source}|${request.actionClass?.ordinal ?: -1}|$sx,$sy->$ex,$ey|$durBucket"
         val now = System.currentTimeMillis()
         val windowMs = dedupWindowMs(request)
         return synchronized(dedupLock) {
@@ -128,30 +143,23 @@ object HybridExecutionTerminal {
     fun route(
         request: ExecutionRequest
     ): Boolean {
-        // N5: clamp every request to the LIVE capture bounds before
-        // submit, so the [Dispatch] line shows the clamped values and no
-        // off-screen endpoint is ever accepted (4 accepted dispatches
-        // with to.y 647-821 in a 640-tall capture, 2026-11-18 session).
-        // Clamp, do not drop: a clamped endpoint still executes as an
-        // edge swipe (the H-D5 physical-clamp behaviour, made visible).
         val bounded = clampToCapture(request)
-        // DEDUP (lag fix, 2026-11-23): the identical swipe re-queued
-        // every decision (~15x/s; 6,974 identical in the fresh logs) —
-        // the AGC re-offers the same vector while the ball is anchored
-        // at one point, and there was no dedup on the gesture itself.
-        // route() is the single choke point every dispatch flows through
-        // (RDL, ContributionRegistry emergency lane, AGC, OCR pipe,
-        // zero-latency injector), so one dedup here covers every source.
-        // An identical vector (same source, same start/end, same
-        // duration) is dropped if one was routed within the window.
-        // The decision loop keeps deciding; only the repeated identical
-        // dispatch is suppressed. A different target, direction, source
-        // or duration passes through unchanged.
+
+        // Source-level over-finger budget & value-priority gate (eliminates 4,884 over-finger flood).
+        val budgetDecision = GestureBudgetGate.evaluate(bounded)
+        if (budgetDecision != GestureBudgetGate.Decision.ALLOW) {
+            return false
+        }
+
         if (isDuplicateVector(bounded)) {
-            try {
-                com.assistant.diagnostic.RuntimeLogger.log("DEDUP_DROP source=${bounded.source} from=(${bounded.startX.toInt()},${bounded.startY.toInt()}) to=(${bounded.endX.toInt()},${bounded.endY.toInt()}) dur=${bounded.duration}ms id=${bounded.actionId}", "Dispatch")
-            } catch (_: Throwable) {
-                // A logging failure must never fail a dispatch.
+            com.assistant.latency.AntiLatencyHub.notifyActionCancelled(bounded.actionId, "dedup-drop")
+            val now = System.currentTimeMillis()
+            if (now - lastDedupLogMs >= 500L) {
+                lastDedupLogMs = now
+                try {
+                    com.assistant.diagnostic.RuntimeLogger.log("DEDUP_DROP source=${bounded.source} from=(${bounded.startX.toInt()},${bounded.startY.toInt()}) to=(${bounded.endX.toInt()},${bounded.endY.toInt()}) dur=${bounded.duration}ms id=${bounded.actionId}", "Dispatch")
+                } catch (_: Throwable) {
+                }
             }
             return false
         }
@@ -159,7 +167,6 @@ object HybridExecutionTerminal {
         try {
             com.assistant.diagnostic.RuntimeLogger.log(dispatchLine(bounded, accepted), "Dispatch")
         } catch (_: Throwable) {
-            // A logging failure must never fail a dispatch.
         }
         return accepted
     }

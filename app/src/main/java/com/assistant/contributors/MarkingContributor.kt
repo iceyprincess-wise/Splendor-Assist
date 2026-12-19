@@ -42,6 +42,7 @@ import kotlin.math.hypot
  * list for the next frame.
  */
 object MarkingContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "Marking", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = false, emergencyExempt = false)
     override val engineName = "Marking"
     override val capabilities = setOf(EngineCapability.DEFENSE)
 

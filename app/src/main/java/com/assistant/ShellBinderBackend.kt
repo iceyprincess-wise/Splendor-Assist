@@ -73,12 +73,16 @@ object ShellBinderBackend {
     /** Reserved argv[0]: intercepted by ShellUserService, never a shell command. */
     const val INJECT_ARGV0 = "__inject_motion__"
 
-    /** Nominal bound for one inject round-trip (see the threading note above). */
-    private const val INJECT_TIMEOUT_MS = 5_000L
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "ShellBinderBackend",
+        maxFrameAgeMs = 150L,
+        maxComputeBudgetMs = 25f,
+        emergencyExempt = true
+    )
 
-    /** Bound for waiting on the daemon shell service to connect. */
-    private const val BIND_WAIT_MS = 250L
-    private const val BIND_POLL_MS = 10L
+    private const val INJECT_TIMEOUT_MS = 450L
+    private const val BIND_WAIT_MS = 100L
+    private const val BIND_POLL_MS = 8L
 
     private const val TAG = "ShellBinderBackend"
 

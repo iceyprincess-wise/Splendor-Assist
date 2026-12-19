@@ -29,6 +29,15 @@ import kotlin.math.hypot
 object TrueShotPassContributor : GameplayContributor {
     override val engineName = "TrueShotPass"
     override val capabilities = setOf(EngineCapability.PASSING, EngineCapability.ATTACK)
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "TrueShotPass",
+        maxFrameAgeMs = 115L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = false
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && frame.hasBall && frame.viableLaneCount > 0
 
     private const val MIN_DRIVEN_DISTANCE_PX = 250f
 

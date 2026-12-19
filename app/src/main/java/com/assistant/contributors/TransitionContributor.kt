@@ -74,6 +74,7 @@ import com.assistant.runtime.*
  * is 40L (Marking precedent).
  */
 object TransitionContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "Transition", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = true, emergencyExempt = false)
     override val engineName = "Transition"
     override val capabilities = setOf(EngineCapability.DEFENSE)
 

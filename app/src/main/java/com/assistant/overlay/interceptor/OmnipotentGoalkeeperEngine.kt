@@ -38,20 +38,20 @@ object OmnipotentGoalkeeperEngine {
     // .current().lastKickSpeedMs once the px->m scale is calibrated).
     // Until wired it is inert — do not mistake the declaration for
     // the effect.
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "OmnipotentGoalkeeperEngine",
+        maxFrameAgeMs = 110L,
+        maxComputeBudgetMs = 4f,
+        emergencyExempt = true
+    )
+
     @Volatile var shotPowerRushBoost: Float = 0.35f
 
     @Volatile private var lastGkLayerTimestamp = 0L
     @Volatile private var lastZoneScanLogMs = 0L
 
-    // Item 12 (A10): which defensive-layer action fired last, so the
-    // save evaluation is suppressed only after a committed RUSH — a
-    // six-yard REFLEX micro-swipe must not swallow a shot evaluation
-    // for the whole frame. Reset at the top of every scan.
     @Volatile private var lastDefensiveAction = DefensiveAction.NONE
     private enum class DefensiveAction { NONE, RUSH, REFLEX }
-
-
-
 
     fun processGoalkeeperDefensiveLayer(
         ballX: Float, ballY: Float,
@@ -65,8 +65,9 @@ object OmnipotentGoalkeeperEngine {
         isGkDetected: Boolean = true
     ): Boolean {
         if (!com.assistant.VisionTrust.isGameForeground() || !com.assistant.SmartAssistRepository.enabled() || !GoalkeeperRuntimeState.enabled) return false
+        if (com.assistant.PhysicalTouchState.isDown()) return false
         val now = System.currentTimeMillis()
-        if (now - lastGkLayerTimestamp < 8L) return false
+        if (now - lastGkLayerTimestamp < 90L) return false
         lastGkLayerTimestamp = now
 
         if (!isBallInDangerZone || !isGkDetected) return false
@@ -87,15 +88,14 @@ object OmnipotentGoalkeeperEngine {
 
         if (genuineOneVsOne && attackerToGkDistance < effectiveRushRange) {
                 val rushScale = (attackerToGkDistance / effectiveRushRange).toFloat().coerceIn(0f, 1f)
-                val targetRushY = (pressureButtonY + (screenHeight * 0.12f * rushScale)).coerceIn(0f, screenHeight - 1f)
-                val pulse = try { com.assistant.RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
-                val congestionStretch = ((pulse?.holdStretchMs ?: 0f) * 0.08f).toLong().coerceIn(0L, 12L)
-                val powerTrim = (powerFactor * 8f).toLong().coerceIn(0L, 8L)
-                val rushDuration = (30L + (25L * rushScale).toLong() + congestionStretch - powerTrim).coerceIn(22L, 65L)
+                val targetRushY = (pressureButtonY + (minOf(screenWidth, screenHeight) * 0.085f * rushScale).coerceIn(14f, 28f)).coerceIn(0f, screenHeight - 1f)
+                val powerTrim = (powerFactor * 6f).toLong().coerceIn(0L, 6L)
+                val rushDuration = antiLatency.cleanseDuration((26L + (14L * rushScale).toLong() - powerTrim), isDiscreteTap = false)
 
                 val rushRequest = ExecutionRequest(
                     source = ExecutionSource.GOALKEEPER,
                     phase = 100,
+                    actionClass = com.assistant.runtime.ActionClass.KEEPER,
                     engine = "OmnipotentGoalkeeperEngine",
                     startX = pressureButtonX,
                     startY = pressureButtonY,
@@ -117,7 +117,6 @@ object OmnipotentGoalkeeperEngine {
         }
 
         // 2. MITIGATING SCENARIO 2: Close-Range Six-Yard Combination Play
-        // Support both landscape (goals at X ends) and portrait (goal at bottom Y).
         val isBallInSixYardBox = if (screenWidth > screenHeight) {
             val nearLeftGoal = ballX < screenWidth * 0.18f && gkX < screenWidth * 0.35f
             val nearRightGoal = ballX > screenWidth * 0.82f && gkX > screenWidth * 0.65f
@@ -130,7 +129,7 @@ object OmnipotentGoalkeeperEngine {
         }
         if (genuineOneVsOne && isBallInSixYardBox) {
             val interceptAngle = atan2((ballY - gkY).toDouble(), (ballX - gkX).toDouble())
-            val swipeRadius = minOf(screenWidth, screenHeight) * 0.08f
+            val swipeRadius = (com.assistant.execution.DispatchBounds.maxDragPx ?: (minOf(screenWidth, screenHeight) * 0.08f)).coerceIn(18f, 32f)
 
             val joyTargetX = (joystickX + (cos(interceptAngle) * swipeRadius)).toFloat().coerceIn(0f, screenWidth - 1f)
             val joyTargetY = (joystickY + (sin(interceptAngle) * swipeRadius)).toFloat().coerceIn(0f, screenHeight - 1f)
@@ -138,12 +137,13 @@ object OmnipotentGoalkeeperEngine {
             val reflexRequest = ExecutionRequest(
                 source = ExecutionSource.GOALKEEPER,
                 phase = 101,
+                actionClass = com.assistant.runtime.ActionClass.KEEPER,
                 engine = "OmnipotentGoalkeeperEngine",
                 startX = joystickX,
                 startY = joystickY,
                 endX = joyTargetX,
                 endY = joyTargetY,
-                duration = 20L
+                duration = antiLatency.cleanseDuration(20L, isDiscreteTap = false)
             )
 
             if (ContributionRegistry.offer(reflexRequest)) {
@@ -161,9 +161,6 @@ object OmnipotentGoalkeeperEngine {
         return false
     }
 
-    // Queue item 13: the nearest live opponent to the ball (same query
-    // runPreShotRushIfNeeded uses) — shared by the pre-shot rush and
-    // the SAVE-band router RUSH arm, so both read the same 1v1.
     private fun nearestAttackerToBall(
         ballX: Float,
         ballY: Float,
@@ -181,13 +178,6 @@ object OmnipotentGoalkeeperEngine {
         return best
     }
 
-    // Item 12 (12a) — PRE-SHOT 1v1 rush. Runs every frame on real
-    // tracked positions (keeper + nearest opponent to the ball + ball),
-    // with NO gauge input: the keeper must close on a 1v1 attacker
-    // BEFORE the shot gauge appears, not after it. Offers through the
-    // defensive layer with the real attacker (not the gauge pixel); the
-    // layer records RUSH, so the anomaly path below skips its own rush
-    // and the save evaluation still runs for a REFLEX-only frame.
     private fun runPreShotRushIfNeeded() {
         if (!GoalkeeperRuntimeState.enabled) return
         val scene = try { com.assistant.SceneTracker.current() } catch (_: Throwable) { null } ?: return
@@ -195,8 +185,6 @@ object OmnipotentGoalkeeperEngine {
         if (!hasRealGk) return
         if (scene.trackedBallX == 0f && scene.trackedBallY == 0f) return
         val attacker = nearestAttackerToBall(scene.trackedBallX, scene.trackedBallY, scene) ?: return
-        // Keeper velocity is per-frame in the predictor — the same unit
-        // PreShotRushEngine takes, so no fps is guessed.
         val pred = try { com.assistant.KeeperTrajectoryPredictor.current() } catch (_: Throwable) { null }
         if (!PreShotRushEngine.shouldRush(
                 scene.goalkeeperX, scene.goalkeeperY,
@@ -223,57 +211,11 @@ object OmnipotentGoalkeeperEngine {
         )
     }
 
-    // No65-D15: 0f, not the old 1650x720 landscape defaults — those values
-    // were never observed (scanFrame always sets both from the frame before
-    // any read) and contradicted the live 288x640 portrait capture.
     @Volatile private var capturedWidth = 0f
     @Volatile private var capturedHeight = 0f
     private val executionCoordinates = FloatArray(4)
     private val nativeShotScanOut = ThreadLocal.withInitial { FloatArray(6) }
 
-
-    // W-Native (Phase 2): the native gauge scan. Tries
-    // NativeBridge.nativeShotScan first when the library is ready, and
-    // falls back to AdaptiveGaugeClassifier.scan() (Kotlin) on ANY
-    // failure — native not ready, a non-direct frame buffer, a negative
-    // C error code, a malformed out array, or a native hit the Kotlin
-    // rule rejects. The Kotlin path stays the default: the native path
-    // is an optimisation, never a hard requirement. The downstream
-    // fusion/confidence path is unchanged — a native hit is returned
-    // as the same GaugeHit shape the Kotlin path produces (frame-
-    // relative x/y, Kotlin match score, model confidence).
-    //
-    // ROI BUFFER (zero-copy slice, no per-frame pixel copy): the C code
-    // walks the buffer as if it IS the ROI (GetDirectBufferAddress, no
-    // offsets), so the full-frame buffer cannot be passed directly.
-    // Instead the ROI is exposed as a slice: duplicate the frame buffer,
-    // set position to the ROI's first byte (roi.y * rowStride +
-    // roi.x * 4), slice. The slice's base address IS the ROI start, so
-    // C's (0,0) is the ROI's top-left and its rowStride walk lands on
-    // the frame's rows (rowStride stays the FULL-frame rowStride, which
-    // satisfies C's rowStride >= w * pixelStride check). Cost: two
-    // small buffer-view objects per scan, zero pixel bytes copied, zero
-    // heap allocation of pixel data. The alternative — copying the ROI
-    // rows into a preallocated reusable direct ByteBuffer — would
-    // memcpy up to 288x160x4 = 184,320 bytes per scan (3.7 MB/s at
-    // 20 fps) for no benefit, so the slice is used.
-    // Margin note: for the initial ROI at 288x640 the slice capacity
-    // exceeds C's required byte count by exactly 1 byte (184,320 vs
-    // 184,319); C's own -4 capacity check is the guard, and a -4 falls
-    // back to the Kotlin scan. A non-direct frame buffer makes
-    // GetDirectBufferAddress return null (-2) and also falls back.
-    //
-    // CORRECTNESS (why a native miss may skip the Kotlin scan, and why
-    // a native hit is re-verified): exportRgbRules() returns RGB
-    // bounding boxes that are SUPERSETS of the HSV tolerance boxes, so
-    // a native miss is a true miss — no Kotlin pixel could match — and
-    // the Kotlin scan is skipped outright. A native hit may be a false
-    // positive of the superset (the WHITE box is the loosest), so the
-    // single hit pixel is re-verified with
-    // AdaptiveGaugeClassifier.matchScore(); only a pixel the Kotlin
-    // rule accepts becomes a GaugeHit (and confirmHit()s the tracker,
-    // exactly as the Kotlin scan does). A rejected hit falls through
-    // to the full Kotlin scan, which finds the true first hit if any.
     private fun scanGaugeNativeOrKotlin(
         buffer: ByteBuffer, width: Int, height: Int, rowStride: Int
     ): AdaptiveGaugeClassifier.GaugeHit {
@@ -292,8 +234,6 @@ object OmnipotentGoalkeeperEngine {
                         )
                         if (rc >= 0 && out.size >= 6) {
                             if (out[0] == 1.0f) {
-                                // Native hit (ROI-relative): re-verify the
-                                // single pixel with the Kotlin rule.
                                 val hitX = roi.x + out[1].toInt()
                                 val hitY = roi.y + out[2].toInt()
                                 val hitIndex = hitY * rowStride + hitX * 4
@@ -301,8 +241,11 @@ object OmnipotentGoalkeeperEngine {
                                     val r = buffer.get(hitIndex).toInt() and 0xFF
                                     val g = buffer.get(hitIndex + 1).toInt() and 0xFF
                                     val b = buffer.get(hitIndex + 2).toInt() and 0xFF
+                                    val type = AdaptiveGaugeClassifier.classify(r, g, b)
                                     val score = AdaptiveGaugeClassifier.matchScore(r, g, b)
-                                    if (score > 0f) {
+                                    if (type != ThreatType.NONE && score > 0f &&
+                                        AdaptiveGaugeClassifier.isGaugeBarCluster(buffer, hitX, hitY, width, rowStride, type)
+                                    ) {
                                         GaugeRegionTracker.confirmHit(hitX, hitY)
                                         return AdaptiveGaugeClassifier.GaugeHit(
                                             found = true, x = hitX, y = hitY,
@@ -310,12 +253,8 @@ object OmnipotentGoalkeeperEngine {
                                             confidence = AdaptiveGaugeClassifier.confidence()
                                         )
                                     }
-                                    // Superset false positive: fall through
-                                    // to the full Kotlin scan below.
                                 }
                             } else if (out[0] == 0.0f) {
-                                // True miss (superset argument above):
-                                // skip the Kotlin scan for this frame.
                                 GaugeRegionTracker.noteMiss()
                                 return AdaptiveGaugeClassifier.GaugeHit(
                                     found = false, x = 0, y = 0, score = 0f,
@@ -323,11 +262,9 @@ object OmnipotentGoalkeeperEngine {
                                 )
                             }
                         }
-                        // rc < 0 or malformed out: fall through to Kotlin.
                     }
                 }
             } catch (_: Throwable) {
-                // Any fault in the native attempt: Kotlin scan below.
             }
         }
         return AdaptiveGaugeClassifier.scan(buffer, width, height, rowStride)
@@ -734,23 +671,12 @@ object OmnipotentGoalkeeperEngine {
         keeperY: Float
     ) {
         val now = System.currentTimeMillis()
-        if (now - lastShotEvaluationTimestamp < 8L) return // 8 ms minimum inter-call gap (~0.16 of a 50 ms processed frame at 20 fps; binds only on same-frame re-entry, not a display cadence)
+        if (now - lastShotEvaluationTimestamp < 90L) return // paced >= 90ms to eliminate 30/s GK flood
         lastShotEvaluationTimestamp = now
 
-        // Reaction speed control: a higher reaction value keeps the keeper
-        // in rebound mode for a shorter window, so it re-commits to a fresh
-        // read sooner. Previously this control was read by nothing.
-        // (Hoisted here from below so the No64-D16 window-end check can
-        // use the same value as the rebound override.)
         val reboundWindowMs =
             (500L - (GoalkeeperRuntimeState.reactions.coerceIn(0, 100) * 2.5f)).toLong()
 
-        // No64-D16: the rebound window ends recovery — finish it before
-        // the next decision is evaluated, so RECOVERY spans the window.
-        // Item 12 (B5): a rush recovery has no save timestamp — the old
-        // check finished it at the very next evaluation (stale
-        // lastSaveTimestamp). Save recoveries still end on the rebound
-        // window; rush recoveries end on their own deadline.
         if (RecoveryPositionEngine.recovering()) {
             if (recoveryFromSave &&
                 System.currentTimeMillis() - lastSaveTimestamp >= reboundWindowMs
@@ -763,27 +689,17 @@ object OmnipotentGoalkeeperEngine {
             }
         }
 
-        // Item 12 (A8): the SAVE transition used to sit here, at the top
-        // of EVERY evaluation — even when the action ended up TRACK
-        // (nothing), so the state read SAVE between evaluations while
-        // the keeper did nothing. The transition now follows the action
-        // and lives below, after finalAction is known.
-
         GoalkeeperMetricsRegistry.triggerCount.incrementAndGet()
 
         com.assistant.diagnostic.RuntimeMetricsRegistry.goalkeeperTriggers.incrementAndGet()
 
         try {
-
-            // Absolute Hardware Limit Vectors for Redmi 15C class
             val screenWidthBase = capturedWidth
             val screenHeightBase = capturedHeight
-
+            val hasRealGk = keeperX != 0f && keeperY != 0f
+            val fingerDown = com.assistant.PhysicalTouchState.isDown(now)
 
                 val recoveryTarget = RecoveryPredictionEngine.predict(decision)
-
-                // No64-D17: the write goes through recordTarget() now that
-                // lastTarget is private.
                 RecoveryAuthorityRegistry.recordTarget(recoveryTarget)
 
                 when (recoveryTarget) {
@@ -801,10 +717,6 @@ object OmnipotentGoalkeeperEngine {
                     }
                 }
 
-                // No64-D33: name the recovery engine and its output in the
-                // log, so a live session proves RecoveryPredictionEngine is
-                // active. Throttle to target transitions to avoid flooding
-                // the ring buffer on every evaluation frame.
                 if (recoveryTarget != lastRecoveryTarget) {
                     com.assistant.diagnostic.RuntimeLogger.log(
                         "GK_RECOVERY target=" + recoveryTarget + "(RecoveryPredictionEngine)",
@@ -813,29 +725,12 @@ object OmnipotentGoalkeeperEngine {
 
                 val action = GoalkeeperActionRouter.route(decision)
 
-                // Item 12 (F1): goal-bound promote — the second
-                // qualification path. A ball predicted to cross the goal
-                // line inside the posts is a save whatever the gauge
-                // priority says; a TRACK/CATCH under that prediction
-                // becomes the dive the router itself would choose at the
-                // SAVE line (re-route the decision at priority 100, so
-                // the router's own matrix picks the dive — direction and
-                // heightBand preserved, no invented action).
                 val ballPred = com.assistant.BallTrajectoryPredictor.current()
                 val goalScene = try { com.assistant.SceneTracker.current() } catch (_: Throwable) { null }
                 val attackDirEval = try {
                     com.assistant.FrameAssembler.current()?.attackDirection
                         ?: com.assistant.AttackAxisModel.directionIfConfident()
                 } catch (_: Throwable) { 0 }
-                // AI keeper fix (2026-11-24, H1+H2): the promote used
-                // to test the fixed 6-frame prediction against the
-                // FRAME BOTTOM as the goal line, so goalBound flipped
-                // true only 0-4 frames before the ball left the frame
-                // — no time to dive. Now the ball is extrapolated to
-                // the REAL goal line (detected goal box, else frame
-                // edge) with a 12-frame warning horizon (~600 ms at
-                // the 20 fps processed rate), supporting both landscape
-                // (X goal line) and portrait (Y goal line).
                 val keeperGoalBoundResult = GoalBoundBallEngine.goalBoundToLine(
                     ballPred.currentX, ballPred.currentY,
                     ballPred.velocityX, ballPred.velocityY, ballPred.valid,
@@ -848,10 +743,6 @@ object OmnipotentGoalkeeperEngine {
                     attackDirection = attackDirEval
                 )
                 val goalBound = keeperGoalBoundResult.goalBound
-                // Curve fix (item 3a, 2026-11-29): the item-2
-                // in-flight test, recomputed from the prediction
-                // already in scope — moving toward the defended goal at
-                // >= 2 px/frame (X-axis in landscape, +Y in portrait).
                 val isLandscapeEval = screenWidthBase > screenHeightBase
                 val towardGoalAxis = if (isLandscapeEval) {
                     if (attackDirEval >= 0) ballPred.velocityX < -2f else ballPred.velocityX > 2f
@@ -864,47 +755,15 @@ object OmnipotentGoalkeeperEngine {
                         GoalkeeperActionRouter.route(decision.copy(priority = 100))
                     } else if (goalBound && action == GoalkeeperAction.RUSH_OUT &&
                         !decision.isOneVsOne && decision.direction == ShotDirection.LONG_BALL) {
-                        // No-signal save (2026-11-24): the router's
-                        // INTERCEPT arm rushes the keeper at an
-                        // in-flight long ball (direction alone, no
-                        // opponent/possession check) — 644 such
-                        // RUSH_OUTs in the morning logs. A goal-bound
-                        // one is a shot, not an interception: re-route
-                        // it at priority 100, where the router's own
-                        // matrix picks the dive instead (SAVE band,
-                        // matrix above the INTERCEPT arm). Genuine 1v1
-                        // rushes (isOneVsOne) are excluded, as are
-                        // CROSS-direction rushes.
                         GoalkeeperActionRouter.route(decision.copy(priority = 100))
                     } else if (goalBound && action == GoalkeeperAction.RUSH_OUT &&
                         decision.isOneVsOne && decision.direction == ShotDirection.CENTER &&
                         decision.zone == ThreatZone.GOAL_AREA && ballInFlightTowardGoal) {
-                        // Curve fix (item 3a, 2026-11-29): the in-box
-                        // 1v1 CENTER shot. For 2-4 frames after the
-                        // strike the ball is still within 60 px of the
-                        // attacker (PreShotRushEngine possession rule),
-                        // so isOneVsOne is stale-true and the router's
-                        // SAVE-band arm keeps routing RUSH_OUT — while
-                        // the ball is already in flight toward goal
-                        // (the item-2 test, recomputed above). It is a
-                        // shot, not a 1v1 to rush. Re-route it at
-                        // priority 100 with the stale flag cleared on
-                        // the copy only: with the flag set, the
-                        // SAVE-band arm would return RUSH_OUT again on
-                        // the re-route (it sits above the matrix), so
-                        // the re-route would be a no-op. The decision
-                        // itself is untouched, so the log line and the
-                        // state machine still see the true 1v1 flag.
-                        // Genuine pre-shot 1v1s (ball not in flight)
-                        // still rush as before.
                         GoalkeeperActionRouter.route(decision.copy(priority = 100, isOneVsOne = false))
                     } else {
                         action
                     }
 
-                // AI keeper fix (2026-11-24, item 8): log every
-                // actual promote re-route — without this the next
-                // live test cannot tell whether the promote fired.
                 if (promotedAction != action) {
                     com.assistant.diagnostic.RuntimeLogger.log(
                         "GK_PROMOTE action=" + action + "->" + promotedAction +
@@ -915,19 +774,6 @@ object OmnipotentGoalkeeperEngine {
                         "GOALKEEPER")
                 }
 
-                // No-signal save (2026-11-24): the effective save
-                // verdict. The goal-bound promote above re-routes a
-                // TRACK/CATCH_CENTER/RUSH_OUT at priority 100, but the
-                // confidence gate below reads saveDecision — computed
-                // by DetectionConfidenceEngine from the UN-promoted
-                // priority — so a promoted dive is vetoed back to
-                // TRACK whenever the gauge priority says TRACK (a lone
-                // 0.7 trajectory-only shot at priority 75-99). A
-                // promoted dive-family action IS the save verdict:
-                // when the promote actually re-routed (goal-bound,
-                // and the action was one of the three the promote
-                // handles), the effective verdict is SAVE; otherwise
-                // the caller's verdict stands untouched.
                 val effectiveSaveDecision =
                     if (goalBound && promotedAction in DIVE_FAMILY_ACTIONS &&
                         (action == GoalkeeperAction.TRACK || action == GoalkeeperAction.CATCH_CENTER || action == GoalkeeperAction.RUSH_OUT)
@@ -937,21 +783,6 @@ object OmnipotentGoalkeeperEngine {
                         saveDecision
                     }
 
-                // Phase 3 REVIVE-DIVE: the dive promotion sits between
-                // the goal-bound promote above and the confidence gate
-                // below. It reads the EFFECTIVE verdict, not the
-                // caller's: a promoted dive carries its own SAVE
-                // (see the no-signal note above), so condition (1)
-                // of the trigger passes for it. A promoted DIVE
-                // flows on through the re-aim block, the state
-                // machine (DIVE is already in DIVE_FAMILY_ACTIONS)
-                // and the rebound override, unchanged from any
-                // other dive-family save.
-                // Curve fix (item 1c): the curved 6-frame impact X
-                // for the dive promotion — same horizon as the fused
-                // impact point (MotionTracker LOOK_AHEAD_FRAMES = 6).
-                // Fail-open: no valid prediction -> null -> the
-                // fused point is used unchanged.
                 val curvedImpactX = if (ballPred.valid) {
                     GoalBoundBallEngine.curvedXAt(
                         ballPred.currentX, ballPred.velocityX, ballPred.accelerationX, 6f
@@ -963,23 +794,6 @@ object OmnipotentGoalkeeperEngine {
                     curvedImpactX
                 )
 
-                // W (Phase 2): DetectionConfidenceEngine is the SAVE
-                // arbiter — it replaces ShotAnticipationEngine's fixed
-                // priority >= 100 bar for fused shots (G2/QF-8). Two
-                // directions, both through the router's own matrix (no
-                // invented action):
-                //  - saveDecision != SAVE suppresses ONLY the shot-save
-                //    actions (DIVE_FAMILY_ACTIONS: dives, blocks, jumps,
-                //    reaches, catch/reflex/parry). Cross interceptions
-                //    (PUNCH/CLAIM/AERIAL) and the SAVE-band 1v1 RUSH_OUT
-                //    are not shot saves and are NOT suppressed; the
-                //    rebound override and the RECOVER path below still
-                //    apply to a suppressed TRACK, exactly as before.
-                //  - saveDecision == SAVE with a router TRACK re-routes
-                //    the decision at priority 100 — the same idiom as
-                //    the goal-bound promote above — so the matrix picks
-                //    the dive for a corroborated 75-99 shot instead of
-                //    standing still (this is the G2 kill).
                 val confidenceAction = when {
                     effectiveSaveDecision == DetectionConfidenceEngine.SaveDecision.SAVE &&
                         diveAction == GoalkeeperAction.TRACK ->
@@ -990,19 +804,8 @@ object OmnipotentGoalkeeperEngine {
                     else -> diveAction
                 }
 
-                // Item 12 (A9): RECOVER is now produced — on a quiet
-                // (TRACK) frame while recovering, the recovery vector
-                // (RecoveryVectorEngine, goal-line point for the predicted
-                // target) is offered instead of skipping. It never
-                // competes with a live save: only when the confidence-
-                // gated action says TRACK, and the rebound override below
-                // still wins.
-                // The No64-D16 finish-on-TRACK that used to sit here is
-                // removed: TRACK-while-recovering is now the RECOVER
-                // offer, and recovery ends on the window check at the
-                // top of the next evaluation instead.
                 val recoveryVector: FloatArray? =
-                    if (confidenceAction == GoalkeeperAction.TRACK && RecoveryPositionEngine.recovering()) {
+                    if (hasRealGk && !fingerDown && confidenceAction == GoalkeeperAction.TRACK && RecoveryPositionEngine.recovering()) {
                         val joyX = screenWidthBase * com.assistant.ControlMappingTrainer.joystickCenterX()
                         val joyY = screenHeightBase * com.assistant.ControlMappingTrainer.joystickCenterY()
                         RecoveryVectorEngine.vectorForTarget(
@@ -1014,9 +817,9 @@ object OmnipotentGoalkeeperEngine {
                         null
                     }
 
-                // BEAST MODE REBOUND OVERRIDE: If a save was made <500ms ago, force REBOUND_SAVE to prevent lying down
-                val finalAction =
-                    if (GoalkeeperRuntimeState.enabled && System.currentTimeMillis() - lastSaveTimestamp < reboundWindowMs) {
+                // Only trigger REBOUND_SAVE when keeper is actually visible; never fire blind ghosts.
+                val rawFinalAction =
+                    if (hasRealGk && GoalkeeperRuntimeState.enabled && System.currentTimeMillis() - lastSaveTimestamp < reboundWindowMs) {
                         GoalkeeperAction.REBOUND_SAVE
                     } else if (recoveryVector != null) {
                         GoalkeeperAction.RECOVER
@@ -1024,11 +827,23 @@ object OmnipotentGoalkeeperEngine {
                         confidenceAction
                     }
 
-                // Item 12 (A8): the state follows the action (see the
-                // note at the top of this function) — SAVE only for a
-                // save, PANIC for a panic block, CROSS for a cross
-                // claim/punch, RECOVERY for the recovery walk, THREAT
-                // for a rush, TRACKING for everything else.
+                // GHOST-TOUCH ELIMINATION GATE (BEFORE ContributionRegistry.offer):
+                // 1. Cross claims / punches / aerials / rebounds / recoveries ALWAYS require a visible keeper.
+                // 2. Shot saves require either a visible keeper OR a detected goal + corroborated fused shot (>= 0.65).
+                // 3. Never fire over an active user finger.
+                val strongBlindShot = (goalScene?.goalDetected == true) && fused.isShot && fused.confidence >= 0.65f
+                val gkEvidenceOk = when (rawFinalAction) {
+                    GoalkeeperAction.TRACK -> false
+                    GoalkeeperAction.CLAIM_CROSS,
+                    GoalkeeperAction.PUNCH_CROSS,
+                    GoalkeeperAction.AERIAL_CLAIM,
+                    GoalkeeperAction.REBOUND_SAVE,
+                    GoalkeeperAction.RECOVER,
+                    GoalkeeperAction.RUSH_OUT -> hasRealGk
+                    else -> hasRealGk || strongBlindShot
+                }
+                val finalAction = if (gkEvidenceOk && !fingerDown) rawFinalAction else GoalkeeperAction.TRACK
+
                 when {
                     finalAction == GoalkeeperAction.BLOCK_LEFT || finalAction == GoalkeeperAction.BLOCK_RIGHT ->
                         GoalkeeperStateMachine.transition(GoalkeeperState.PANIC)
@@ -1045,22 +860,9 @@ object OmnipotentGoalkeeperEngine {
                         GoalkeeperStateMachine.transition(GoalkeeperState.TRACKING)
                 }
 
-                // No64-D39: TRACK is "do nothing" — offering its zero-length
-                // HoldPosition swipe wastes a bus slot, can occupy the
-                // (source, phase) reservation, and counts as a save attempt.
-                // Skip the offer entirely. (The rebound override above
-                // already turns a TRACK inside the window into REBOUND_SAVE,
-                // so this only skips genuine do-nothing frames.)
-                // No65-D16: the vector is computed only when an offer will
-                // be made — it used to be computed for TRACK too and then
-                // thrown away (a fresh FloatArray per TRACK frame, the
-                // common idle case, for a zero vector nothing reads).
                 val accepted = if (finalAction == GoalkeeperAction.TRACK) {
                     false
                 } else {
-                    // Item 12 (A9): RECOVER carries its own vector
-                    // (RecoveryVectorEngine) — vectorFor(RECOVER) is a
-                    // zero-length hold, so it is not used here.
                     val vector = if (finalAction == GoalkeeperAction.RECOVER) {
                         recoveryVector ?: GoalkeeperExecutionEngine.vectorFor(
                             finalAction,
@@ -1075,56 +877,38 @@ object OmnipotentGoalkeeperEngine {
                         )
                     }
 
-                    // Positioning control: how far off the goal line the keeper stands.
-                    // 50 is neutral; above pushes the keeper up the pitch, below drops
-                    // it back. Bounded to +/-8% of screen height.
-                    // Item 12 (A9): the RECOVER vector is already exact
-                    // (goal-line point) — the positioning bias must not
-                    // push it off the line.
                     val positioningBias =
                         if (finalAction == GoalkeeperAction.RECOVER) 0f
                         else ((GoalkeeperRuntimeState.positioning.coerceIn(0, 100) - 50) / 50f) *
-                            (screenHeightBase * 0.08f)
+                            (minOf(screenWidthBase, screenHeightBase) * 0.03f)
 
-                    // Hyper-velocity interceptor swipe paths with integrated Server/Noise offsets
                     executionCoordinates[0] = vector[0]
-                    // No64-D13: RushOutActionEngine clamps its startY, but this
-                    // positioningBias (±8% of screen height, unclamped) used to
-                    // push the coordinates off-screen afterwards. Clamp the sum.
                     executionCoordinates[1] = (vector[1] + positioningBias).coerceIn(0f, screenHeightBase)
                     executionCoordinates[2] = vector[2]
                     executionCoordinates[3] = (vector[3] + positioningBias).coerceIn(0f, screenHeightBase)
 
-                    // Queue item 13 (dive-end coverage): a dive's end is a
-                    // fixed screen point, so a laterally moving shot was
-                    // dived at where the fixed end sits, not where the ball
-                    // will cross the line. When the ball is predicted
-                    // goal-bound with a valid prediction, re-aim the dive
-                    // end X at the predicted crossing, clamped to the goal
-                    // span (0.32–0.68w fallback when the scene has no
-                    // posts). End Y keeps the dive's height band. The
-                    // reach-refusal gate is NOT built here: no dive-reach
-                    // constant exists in the repo — it needs a measured
-                    // dive-travel distance or Ed's number (queued).
+                    // Re-aim dive endpoint along the UNIT direction from keeper -> predicted crossing
+                    // projected onto the compact joystick deflection radius (NEVER overwrite joystick
+                    // coordinates with raw pitch goal-mouth coordinates!).
                     if (finalAction == GoalkeeperAction.DIVE_LEFT ||
                         finalAction == GoalkeeperAction.DIVE_RIGHT ||
                         finalAction == GoalkeeperAction.DIVE_BOTTOM_LEFT ||
                         finalAction == GoalkeeperAction.DIVE_BOTTOM_RIGHT
                     ) {
-                        if (goalBound && ballPred.valid) {
+                        if (goalBound && ballPred.valid && hasRealGk) {
+                            val joyMaxR = (com.assistant.execution.DispatchBounds.maxDragPx
+                                ?: (minOf(screenWidthBase, screenHeightBase) * 0.095f)).coerceIn(20f, 36f)
+                            val aimPitchX: Float
+                            val aimPitchY: Float
                             if (isLandscapeEval) {
-                                // In landscape mode, GoalBoundBallEngine reports
-                                // the crossing Y along the defended X goal line
-                                // in predictedXAtLine. Re-aim endY within the
-                                // goal mouth vertical span instead of corrupting endX.
                                 val spanTop =
                                     if (goalScene?.goalDetected == true && goalScene.goalBottomY > goalScene.goalTopY) goalScene.goalTopY
                                     else screenHeightBase * GoalBoundBallEngine.GOAL_AREA_LEFT_FRACTION
                                 val spanBottom =
                                     if (goalScene?.goalDetected == true && goalScene.goalBottomY > goalScene.goalTopY) goalScene.goalBottomY
                                     else screenHeightBase * GoalBoundBallEngine.GOAL_AREA_RIGHT_FRACTION
-                                executionCoordinates[3] =
-                                    keeperGoalBoundResult.predictedXAtLine.coerceIn(spanTop, spanBottom)
+                                aimPitchX = keeperGoalBoundResult.goalLineY
+                                aimPitchY = keeperGoalBoundResult.predictedXAtLine.coerceIn(spanTop, spanBottom)
                             } else {
                                 val spanLeft =
                                     if (goalScene?.goalDetected == true) goalScene.goalLeftX
@@ -1132,31 +916,26 @@ object OmnipotentGoalkeeperEngine {
                                 val spanRight =
                                     if (goalScene?.goalDetected == true) goalScene.goalRightX
                                     else screenWidthBase * GoalBoundBallEngine.GOAL_AREA_RIGHT_FRACTION
-                                // Curve fix (item 1b): the crossing is the
-                                // CURVED one (goalBoundToLine's quadratic
-                                // lineX), not the linear 6-frame point — a
-                                // curling ball's true crossing is further
-                                // toward the far post.
-                                executionCoordinates[2] =
-                                    keeperGoalBoundResult.predictedXAtLine.coerceIn(spanLeft, spanRight)
+                                aimPitchX = keeperGoalBoundResult.predictedXAtLine.coerceIn(spanLeft, spanRight)
+                                aimPitchY = keeperGoalBoundResult.goalLineY
+                            }
+                            val adx = aimPitchX - keeperX
+                            val ady = aimPitchY - keeperY
+                            val alen = hypot(adx.toDouble(), ady.toDouble()).toFloat()
+                            if (alen.isFinite() && alen > 2f) {
+                                executionCoordinates[2] = (executionCoordinates[0] + (adx / alen) * joyMaxR).coerceIn(0f, screenWidthBase - 1f)
+                                executionCoordinates[3] = (executionCoordinates[1] + (ady / alen) * joyMaxR).coerceIn(0f, screenHeightBase - 1f)
                             }
                         }
                     }
 
-                    val offerPulse = try { com.assistant.RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
-                    val saveDurationMs = (SAVE_OFFER_DURATION_MS +
-                        ((offerPulse?.holdStretchMs ?: 0f) * 0.08f).toLong().coerceIn(0L, 10L)
-                    ).coerceIn(SAVE_OFFER_DURATION_MS, 30L)
+                    val saveDurationMs = antiLatency.cleanseDuration(SAVE_OFFER_DURATION_MS, isDiscreteTap = false)
 
                     ContributionRegistry.offer(
                         ExecutionRequest(
                             source = ExecutionSource.GOALKEEPER,
                             phase = finalAction.ordinal,
-                            // No64-D32: carry the PRODUCING action engine's
-                            // name to the dispatch log (no59 ITEM 1), not the
-                            // offerer's — so the dispatch line reads
-                            // engine=<ActionEngineName> instead of
-                            // engine=OmnipotentGoalkeeperEngine action=?.
+                            actionClass = com.assistant.runtime.ActionClass.KEEPER,
                             engine = GoalkeeperExecutionEngine.engineNameFor(finalAction),
                             startX = executionCoordinates[0],
                             startY = executionCoordinates[1],

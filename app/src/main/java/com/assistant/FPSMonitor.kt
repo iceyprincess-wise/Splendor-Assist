@@ -94,6 +94,7 @@ import kotlin.math.*
 
 
 object FPSMonitor {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "FPSMonitor")
 
     @Volatile
     private var state = FPSMonitorState()

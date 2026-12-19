@@ -96,7 +96,15 @@ import kotlin.math.*
 object BallRetentionShieldContributor : GameplayContributor {
     override val engineName   = "BallRetentionShield"
     override val capabilities = setOf(EngineCapability.MOVEMENT, EngineCapability.DEFENSE)
-    
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "BallRetentionShield",
+        maxFrameAgeMs = 110L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = false
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean = frame.trusted && frame.hasBall
+
     // ZERO-ALLOCATION JNI BUFFER: 5 floats produced by native C ABI
     // [0]=active, [1]=shieldX, [2]=shieldY, [3]=authority, [4]=risk
     private val nativeBuffer = FloatArray(5)

@@ -14,6 +14,7 @@ import kotlin.math.hypot
  * and keep moderate posture-corrected kicks crisp (24..30 ms).
  */
 object KickingPostureContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "KickingPosture", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = false, emergencyExempt = false)
     override val engineName = "KickingPosture"
     override val capabilities = setOf(
         EngineCapability.PASSING,

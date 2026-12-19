@@ -78,7 +78,7 @@
 
 /* Full PostPairReader constants — identical to PostPairReader.kt (v3 mirror). */
 #define POST_PAIR_MAX_W 640
-#define POST_PAIR_MAX_H 512
+#define POST_PAIR_MAX_H 1024
 #define POST_PAIR_MAX_PIXELS 262144
 #define POST_PAIR_MAX_COL_RUNS 32
 #define POST_MIN_RUN 20

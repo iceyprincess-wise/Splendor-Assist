@@ -67,6 +67,7 @@ import com.assistant.diagnostic.RuntimeLogger
 
 
 object InputVsyncEliminatorEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "InputVsyncEliminatorEngine")
 
     @Volatile private var running = false
     @Volatile var lastFrameDelayMs = 0L; private set

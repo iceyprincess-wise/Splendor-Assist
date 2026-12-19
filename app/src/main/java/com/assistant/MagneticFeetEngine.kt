@@ -3,6 +3,7 @@ package com.assistant
 import java.util.concurrent.atomic.AtomicLong
 
 object MagneticFeetEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "MagneticFeetEngine")
 
     private const val MAX_SIGNAL = 100.0f
     private const val MAX_TOUCH = 12.0f

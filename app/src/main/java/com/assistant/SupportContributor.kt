@@ -8,6 +8,7 @@ import com.assistant.runtime.GameplayContributor
 import com.assistant.runtime.RuntimeFrame
 
 object SupportContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "Support", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = true, emergencyExempt = false)
     override val engineName = "Support"
     override val capabilities = setOf(EngineCapability.SUPPORT, EngineCapability.MOVEMENT)
 

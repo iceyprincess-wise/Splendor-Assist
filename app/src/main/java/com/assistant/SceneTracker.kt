@@ -5,6 +5,12 @@ import kotlin.math.atan2
 
 object SceneTracker {
 
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "SceneTracker",
+        maxFrameAgeMs = 130L,
+        maxComputeBudgetMs = 2f
+    )
+
     private var frameCounter = 0L
 
     private var trackedBallX = 0f
@@ -79,6 +85,13 @@ object SceneTracker {
         )
 
         if (state.goalkeeperDetected) {
+            val attackDir = AttackAxisModel.directionIfConfident()
+            val capW = com.assistant.vision.CameraProfile.captureWidthOrFallback()
+            val keeperIsUserTeam = when {
+                attackDir > 0 && capW > 0f -> state.goalkeeperX < capW * 0.5f
+                attackDir < 0 && capW > 0f -> state.goalkeeperX >= capW * 0.5f
+                else -> true
+            }
 
             if (trackedGoalkeeper == null) {
 
@@ -94,7 +107,7 @@ object SceneTracker {
 
                         confidence = state.goalkeeperConfidence,
 
-                        isUserTeam = true,
+                        isUserTeam = keeperIsUserTeam,
                         isGoalkeeper = true,
 
                         lastSeenFrame = frameCounter
@@ -128,6 +141,10 @@ object SceneTracker {
 
                 keeper.lastSeenFrame =
                     frameCounter
+
+                if (keeper.isUserTeam != keeperIsUserTeam) {
+                    trackedGoalkeeper = keeper.copy(isUserTeam = keeperIsUserTeam)
+                }
             }
         }
 

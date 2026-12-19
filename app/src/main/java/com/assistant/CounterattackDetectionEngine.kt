@@ -1,6 +1,7 @@
 package com.assistant
 
 object CounterattackDetectionEngine{
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CounterattackDetectionEngine")
     fun analyze(scene:SceneSnapshot, teamShape:TeamShapeResult, offensiveLine:OffensiveLineResult):CounterattackDetectionResult{
         // No68-G-D14: count fresh tracks only. The old code counted raw
         // scene.trackedPlayers, so stale/ghost tracks inflated the

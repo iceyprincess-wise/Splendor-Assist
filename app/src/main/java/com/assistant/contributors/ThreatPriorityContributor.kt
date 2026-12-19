@@ -14,6 +14,7 @@ import com.assistant.runtime.*
  * not as competing claims: a veto must suppress an action, never cause one.
  */
 object ThreatPriorityContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ThreatPriority", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = true, emergencyExempt = true)
     override val engineName = "ThreatPriority"
     override val capabilities = setOf(EngineCapability.DEFENSE, EngineCapability.KEEPER)
 

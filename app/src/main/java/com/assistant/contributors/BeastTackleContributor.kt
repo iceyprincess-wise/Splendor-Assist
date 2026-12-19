@@ -23,6 +23,7 @@ import com.assistant.runtime.*
  * a lost duel, so a missed tap is not re-offered next frame.
  */
 object BeastTackleContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "BeastTackle", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = false, emergencyExempt = false)
     override val engineName = "BeastTackle"
     override val capabilities = setOf(EngineCapability.DEFENSE)
 

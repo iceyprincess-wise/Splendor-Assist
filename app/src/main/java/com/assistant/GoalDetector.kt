@@ -94,6 +94,7 @@ import kotlin.math.*
 
 
 object GoalDetector {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "GoalDetector")
 
     // OMEGA FIX: Dynamic Wide Camera Scaling — removed with the strip
     // rule (item 12 C8): the goal box now comes from all white

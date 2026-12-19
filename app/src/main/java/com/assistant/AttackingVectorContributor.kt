@@ -94,6 +94,7 @@ import kotlin.math.hypot
 
 
 object AttackingVectorContributor:GameplayContributor{
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "AttackingVector", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = false, emergencyExempt = false)
   override val engineName="AttackingVector"
   override val capabilities=setOf(EngineCapability.ATTACK)
   private const val MAX_SHOT_RANGE=900f

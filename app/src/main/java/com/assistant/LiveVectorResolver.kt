@@ -1,6 +1,7 @@
 package com.assistant
 
 object LiveVectorResolver {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "LiveVectorResolver")
 
     data class LiveVector(
         val startX: Float,

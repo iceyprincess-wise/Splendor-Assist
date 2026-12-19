@@ -67,6 +67,7 @@ data class TackleWindow(
  * BodyWeight) and it counts once.
  */
 object BeatenPresserTracker {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "BeatenPresserTracker")
     const val STALL_FRAMES = 3
     const val MAX_DUEL_FRAMES = 8
     const val COOLDOWN_FRAMES = 4

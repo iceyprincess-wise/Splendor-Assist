@@ -94,6 +94,7 @@ import kotlin.math.sqrt
 
 
 object ClosestPlayerEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ClosestPlayerEngine")
 
     fun compute(
         ball: BallDetectionResult,

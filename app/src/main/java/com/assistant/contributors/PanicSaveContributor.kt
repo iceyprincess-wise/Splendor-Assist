@@ -7,6 +7,7 @@ import com.assistant.overlay.interceptor.*
 import com.assistant.runtime.*
 
 object PanicSaveContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "PanicSave", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = true, emergencyExempt = true)
     override val engineName = "PanicSave"
     override val capabilities = setOf(EngineCapability.KEEPER, EngineCapability.DEFENSE)
 

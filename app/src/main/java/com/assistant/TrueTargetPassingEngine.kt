@@ -8,6 +8,7 @@ import kotlin.math.hypot
 import kotlin.math.sin
 
 object TrueTargetPassingEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "TrueTargetPassingEngine")
     // D1 rebase fix: pass ball speed for the defender race veto.
     // 750 px/s — the same speed the lead math assumes (dist/750).
     // NOT OpponentPassLaneEngine.ESTIMATED_BALL_SPEED_PX_PER_SEC

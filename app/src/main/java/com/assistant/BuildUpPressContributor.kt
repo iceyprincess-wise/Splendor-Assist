@@ -96,6 +96,15 @@ import kotlin.math.*
 object BuildUpPressContributor : GameplayContributor {
     override val engineName   = "BuildUpPress"
     override val capabilities = setOf(EngineCapability.DEFENSE)
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "BuildUpPress",
+        maxFrameAgeMs = 120L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = true
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && !frame.hasBall && NativeBridge.isNativeReady()
 
     // Fix 11 (#143): the per-call FloatArray(4) is a reused field buffer.
     // Safe on both counts: contribute() runs only inside

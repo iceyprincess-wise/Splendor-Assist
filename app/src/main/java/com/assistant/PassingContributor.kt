@@ -8,6 +8,7 @@ import com.assistant.runtime.RuntimeFrame
 import kotlin.math.hypot
 
 object PassingContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "Passing", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = false, emergencyExempt = false)
     override val engineName = "Passing"
     override val capabilities = setOf(EngineCapability.PASSING, EngineCapability.ATTACK)
 

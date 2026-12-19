@@ -95,6 +95,12 @@ import kotlin.math.*
 
 object BallOwnershipEngine {
 
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "BallOwnershipEngine",
+        maxFrameAgeMs = 120L,
+        maxComputeBudgetMs = 0.5f
+    )
+
     // Queue item 10: visibility widened (was private) so
     // WingBlockContributor reuses this possession rule instead of
     // duplicating the 60 px literal. Value unchanged.
@@ -117,7 +123,14 @@ object BallOwnershipEngine {
             )
         }
 
-        if (closest.distance > MAX_OWNERSHIP_DISTANCE) {
+        val capH = com.assistant.vision.CameraProfile.captureHeight
+        val maxDist = if (capH > 0) {
+            (capH * 0.145f).coerceIn(28f, MAX_OWNERSHIP_DISTANCE)
+        } else {
+            MAX_OWNERSHIP_DISTANCE
+        }
+
+        if (closest.distance > maxDist) {
             return BallOwnershipResult(
                 hasOwner = false,
                 owner = closest.player,
@@ -127,7 +140,7 @@ object BallOwnershipEngine {
         }
 
         val confidence =
-            (1f - (closest.distance / MAX_OWNERSHIP_DISTANCE))
+            (1f - (closest.distance / maxDist))
                 .coerceIn(0f, 1f) *
                 closest.player.confidence
 

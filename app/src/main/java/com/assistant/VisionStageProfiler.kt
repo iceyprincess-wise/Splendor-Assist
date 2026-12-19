@@ -35,6 +35,18 @@ object VisionStageProfiler {
         val count: Long = 0L
     )
 
+    private class MutableStageStats(
+        var lastMs: Long = 0L,
+        var maxMs: Long = 0L,
+        var count: Long = 0L
+    )
+
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "VisionStageProfiler",
+        maxFrameAgeMs = 200L,
+        maxComputeBudgetMs = 0.5f
+    )
+
     /** A stage slower than this is a stuck stage, not a slow stage. */
     const val STUCK_STAGE_MS = 1000L
 
@@ -42,7 +54,7 @@ object VisionStageProfiler {
     const val SUMMARY_INTERVAL_MS = 30_000L
 
     private val lock = Any()
-    private val stats = LinkedHashMap<String, StageStats>()
+    private val stats = LinkedHashMap<String, MutableStageStats>()
     private var lastSummaryMs = 0L
     private var lastStuckLogMsByStage = HashMap<String, Long>()
 
@@ -54,8 +66,8 @@ object VisionStageProfiler {
     }
 
     /**
-     * Records one stage's duration. Pure record + bounded logging; safe to
-     * call from the vision coroutine on every frame.
+     * Records one stage's duration. Pure record + bounded logging; zero per-call allocation
+     * on steady state. Safe to call from the vision coroutine on every frame.
      */
     fun record(stage: String, dtMs: Long) {
         if (stage.isBlank() || dtMs < 0L) return
@@ -63,12 +75,10 @@ object VisionStageProfiler {
         var stuck = false
         var summary: String? = null
         synchronized(lock) {
-            val prev = stats[stage] ?: StageStats()
-            stats[stage] = StageStats(
-                lastMs = dtMs,
-                maxMs = maxOf(prev.maxMs, dtMs),
-                count = prev.count + 1
-            )
+            val s = stats.getOrPut(stage) { MutableStageStats() }
+            s.lastMs = dtMs
+            if (dtMs > s.maxMs) s.maxMs = dtMs
+            s.count++
             if (dtMs > STUCK_STAGE_MS) {
                 val lastLog = lastStuckLogMsByStage[stage] ?: 0L
                 if (nowMs - lastLog >= 1000L) {
@@ -78,13 +88,9 @@ object VisionStageProfiler {
             }
             if (nowMs - lastSummaryMs >= SUMMARY_INTERVAL_MS) {
                 lastSummaryMs = nowMs
-                // Item 13 (half-effect): snapshotLine() inlined — it was
-                // a dead public fn (zero callers) whose only use was this
-                // summary. Same line, built inline; lastMs()/snapshot()
-                // are deleted (zero callers, no test/diagnostics reader).
                 summary = if (stats.isEmpty()) "VISION_STAGE (no stages recorded)"
-                else "VISION_STAGE " + stats.entries.joinToString(" ") { (name, s) ->
-                    "$name=${s.lastMs}ms(max=${s.maxMs}ms,n=${s.count})"
+                else "VISION_STAGE " + stats.entries.joinToString(" ") { (name, st) ->
+                    "$name=${st.lastMs}ms(max=${st.maxMs}ms,n=${st.count})"
                 }
             }
         }

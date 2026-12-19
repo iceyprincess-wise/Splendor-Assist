@@ -175,57 +175,61 @@ object GameCoexistenceGovernor {
         frameCounter.incrementAndGet()
     }
 
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "GameCoexistenceGovernor",
+        maxFrameAgeMs = 150L,
+        maxComputeBudgetMs = 2f
+    )
+
     fun getPressure(): PressureLevel = currentPressure
 
     /**
      * Adaptive ML Kit OCR gating for 4 GB HyperOS 4 coexistence:
      * - Never run OCR when eFootball is not foregrounded.
-     * - Always allow OCR on Game Plan / pre-match / unknown match state so
-     *   GamePlanGate and MatchStateEngine arm rapidly.
-     * - Once live match play is confirmed (known && EARLY/MID/LATE && gate CLOSED),
-     *   shed OCR under RED pressure or CRITICAL RAM so ML Kit TFLite does not
-     *   compete with eFootball's CPU/RAM budget.
+     * - Under memory PRESSURE/CRITICAL (tier >= 1), disable ML Kit OCR completely
+     *   so native TFLite memory stays released and never triggers HyperOS LMK.
+     * - During confirmed visual/OCR live match play, skip OCR (or keep long 12s cadence)
+     *   since pure-heuristic MatchScreenClassifier detects replays/menus/Game Plan in 2 frames
+     *   with zero ML Kit RAM overhead.
      */
     fun shouldRunOcr(): Boolean {
         val inGame = try { VisionTrust.isGameForeground() } catch (_: Throwable) { false }
         if (!inGame) return false
+        if (RuntimePulseEngine.memoryTier >= RuntimePulseEngine.MEMORY_PRESSURE ||
+            MemoryCaptureGateEngine.captureThrottle >= 2) {
+            return false
+        }
         val gateState = try { GamePlanGate.currentState() } catch (_: Throwable) { GamePlanGate.GateState.IDLE }
         if (gateState == GamePlanGate.GateState.ARMING || gateState == GamePlanGate.GateState.ARMED) {
             return true
         }
         val ms = try { MatchStateEngine.current() } catch (_: Throwable) { MatchState() }
         val liveKnown = ms.known && ms.phase != com.assistant.runtime.MatchPhase.FULLTIME
-        if (!liveKnown) return true
-        if (getPressure() == PressureLevel.RED) return false
-        if (MemoryCaptureGateEngine.captureThrottle >= 3) {
-            // Under CRITICAL RAM during a confirmed live match, run only every 4th eligible tick
-            // (still catches FULLTIME reliably while cutting ML Kit CPU/memory churn by 75%).
-            return frameCounter.get() % 4 == 0
-        }
+        if (liveKnown && getPressure() != PressureLevel.GREEN) return false
         return true
     }
 
-    /** Fast 1.5s OCR on menus / Game Plan / unknown state; calm 5.0s cadence during confirmed live match. */
+    /** Fast 1.8s OCR on menus / Game Plan; calm 10.0s cadence during confirmed live match. */
     fun recommendedOcrIntervalMs(): Long {
         val gateState = try { GamePlanGate.currentState() } catch (_: Throwable) { GamePlanGate.GateState.IDLE }
         if (gateState == GamePlanGate.GateState.ARMING || gateState == GamePlanGate.GateState.ARMED) {
-            return 1_500L
+            return 1_800L
         }
         val ms = try { MatchStateEngine.current() } catch (_: Throwable) { MatchState() }
         val liveKnown = ms.known && ms.phase != com.assistant.runtime.MatchPhase.FULLTIME
-        return if (liveKnown) 5_000L else 1_500L
+        return if (liveKnown) 10_000L else 2_500L
     }
 
     fun shouldRunAnalytics(): Boolean {
-        if (getPressure() == PressureLevel.RED) return false
-        if (getPressure() == PressureLevel.YELLOW) {
+        if (getPressure() == PressureLevel.RED || RuntimePulseEngine.memoryTier >= RuntimePulseEngine.MEMORY_CRITICAL) return false
+        if (getPressure() == PressureLevel.YELLOW || RuntimePulseEngine.memoryTier >= RuntimePulseEngine.MEMORY_PRESSURE) {
             return frameCounter.get() % 2 == 0
         }
         return true
     }
 
     fun shouldRunDiagnostics(): Boolean {
-        return getPressure() != PressureLevel.RED
+        return getPressure() != PressureLevel.RED && RuntimePulseEngine.memoryTier < RuntimePulseEngine.MEMORY_CRITICAL
     }
 
     fun logState() {

@@ -32,6 +32,7 @@ data class CrossVariantDecision(
 )
 
 object CrossVariantEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CrossVariantEngine")
 
     const val CROWDED_BOX_MIN_OPPONENTS = 4
     const val SPARSE_BOX_MAX_OPPONENTS = 2

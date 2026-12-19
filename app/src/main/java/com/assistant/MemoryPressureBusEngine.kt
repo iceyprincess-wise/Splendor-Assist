@@ -4,6 +4,7 @@ import com.assistant.diagnostic.AdapterSignalBus
 import com.assistant.diagnostic.RuntimeLogger
 
 object MemoryPressureBusEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "MemoryPressureBusEngine")
     fun publish(tier: String, availMb: Long) {
         AdapterSignalBus.publishMemory(tier, availMb)
         // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted — the

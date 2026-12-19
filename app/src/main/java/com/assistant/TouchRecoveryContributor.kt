@@ -10,6 +10,14 @@ import com.assistant.runtime.RuntimeFrame
 object TouchRecoveryContributor : GameplayContributor {
     override val engineName = "TouchRecovery"
     override val capabilities = setOf(EngineCapability.MOVEMENT, EngineCapability.SUPPORT)
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "TouchRecovery",
+        maxFrameAgeMs = 115L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = true
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean = frame.trusted && frame.hasBall
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || !frame.hasBall) return null

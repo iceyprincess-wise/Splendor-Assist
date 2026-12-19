@@ -553,8 +553,8 @@ class MagneticFeetAndInputUpgradeTest {
     }
 
     @Test
-    fun t13_gestureHoldOffWindowMatches35MsPostLiftPolicy() {
-        assertEquals(35L, GestureExecutionAuthority.HOLD_OFF_AFTER_LIFT_MS)
-        assertEquals(35L, PerSourceTouchPolicy.POST_LIFT_MIN_MS)
+    fun t13_gestureHoldOffWindowMatches18MsPostLiftPolicy() {
+        assertEquals(18L, GestureExecutionAuthority.HOLD_OFF_AFTER_LIFT_MS)
+        assertEquals(18L, PerSourceTouchPolicy.POST_LIFT_MIN_MS)
     }
 }

@@ -5,6 +5,7 @@ import kotlin.math.*
 import kotlin.math.hypot
 
 object TrueCrossEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "TrueCrossEngine")
     private const val CROSS_BALL_SPEED_PX_S=720f; private const val ARRIVAL_BUFFER_S=0.06f
     private const val MAX_CROSS_DIST=900f; private const val BOX_PROXIMITY_PX=230f
     // 6f: receiver velocity arrives in px/s (measured, SceneTracker via

@@ -1,6 +1,7 @@
 package com.assistant
 
 object RunPredictionEngine{
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "RunPredictionEngine")
 
     fun analyze(
         scene:SceneSnapshot

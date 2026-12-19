@@ -184,21 +184,20 @@ object RuntimePulseEngine {
             if (queueMs >= 0L) queueEmaMs = ewma(queueEmaMs, queueMs.toFloat(), 0.2f)
             val visionMs = msBetween(visionStartedNanos, assembleEndNanos)
             if (visionMs >= 0L) visionEmaMs = ewma(visionEmaMs, visionMs.toFloat(), 0.2f)
+            if (queueMs >= 0L || visionMs >= 0L) {
+                com.assistant.latency.AntiLatencyHub.recordVisionStage(
+                    if (queueMs >= 0L) queueMs.toFloat() else queueEmaMs,
+                    if (visionMs >= 0L) visionMs.toFloat() else visionEmaMs,
+                    assembleEndNanos
+                )
+            }
             if (assembleEndNanos > 0L) lastAssembleEndNanos = assembleEndNanos
-            // PULSE-FIX P1-3: visionEmaMs drives decideRegime — classify
-            // here too, so a stalled vision leg enters LOCAL_CPU_VISION
-            // even when no gesture dispatches.
             updateRegime()
             maybeLog(assembleEndNanos)
         }
     }
 
     // ---- Hook 3: bus-accept sites (RDL / AGC / LDIE / OverlayService OCR) ----
-    // capturedAtNanos may be 0L (unknown — AGC/LDIE/OCR have no frame
-    // timestamp in scope); the dispatch leg still measures, but the
-    // decide leg is skipped for that action (PULSE-FIX P1-4: without
-    // this guard an async submit measured an unrelated inter-thread
-    // delay against the last assemble end and poisoned decideEmaMs).
     fun recordSubmit(actionIdHash: Int, capturedAtNanos: Long, submitNanos: Long) {
         if (submitNanos <= 0L) return
         synchronized(stateLock) {
@@ -206,7 +205,10 @@ object RuntimePulseEngine {
             val assembleEnd = lastAssembleEndNanos
             if (capturedAtNanos > 0L && assembleEnd > 0L) {
                 val decideMs = msBetween(assembleEnd, submitNanos)
-                if (decideMs in 0L..5000L) decideEmaMs = ewma(decideEmaMs, decideMs.toFloat(), 0.2f)
+                if (decideMs in 0L..5000L) {
+                    decideEmaMs = ewma(decideEmaMs, decideMs.toFloat(), 0.2f)
+                    com.assistant.latency.AntiLatencyHub.recordDecideStage(decideMs.toFloat(), submitNanos)
+                }
             }
             synchronized(ringLock) {
                 val idx = ringCursor and RING_MASK
@@ -219,6 +221,23 @@ object RuntimePulseEngine {
         }
     }
 
+    /**
+     * Removes a rejected, cancelled, or dropped submission from the 64-slot ring
+     * immediately so it never lingers 800 ms and inflates [submitExpiredCount].
+     */
+    fun recordCancel(actionIdHash: Int) {
+        synchronized(ringLock) {
+            for (k in 0 until RING_SIZE) {
+                val idx = (ringCursor - 1 - k) and RING_MASK
+                if (ringSubmit[idx] != 0L && ringHash[idx] == actionIdHash) {
+                    ringSubmit[idx] = 0L
+                    ringCaptured[idx] = 0L
+                    break
+                }
+            }
+        }
+    }
+
     // ---- Hook 4: SAAE busRunnable consume site (alongside GTFE) ----
     fun recordDispatch(actionIdHash: Int, dispatchNanos: Long) {
         if (dispatchNanos <= 0L) return
@@ -227,9 +246,6 @@ object RuntimePulseEngine {
         var submitNanos = 0L
         var capturedAtNanos = 0L
         synchronized(ringLock) {
-            // Zero-allocation expiry sweep over the fixed ring: drop
-            // submits older than the 800 ms AOV window that never got
-            // dispatched (plain for loop — NO filter{}/map{}).
             for (i in 0 until RING_SIZE) {
                 val s = ringSubmit[i]
                 if (s != 0L && dispatchNanos - s > EFFECT_EXPIRE_NANOS) {
@@ -238,7 +254,6 @@ object RuntimePulseEngine {
                     submitExpiredCount++
                 }
             }
-            // Newest-first scan: the matching submit is usually recent.
             for (k in 0 until RING_SIZE) {
                 val idx = (ringCursor - 1 - k) and RING_MASK
                 if (ringSubmit[idx] != 0L && ringHash[idx] == actionIdHash) {
@@ -250,9 +265,12 @@ object RuntimePulseEngine {
                 }
             }
         }
-        if (submitNanos <= 0L) return // no matching submit (e.g. pre-Pulse action)
+        if (submitNanos <= 0L) return
         val dispatchMs = msBetween(submitNanos, dispatchNanos)
-        if (dispatchMs >= 0L) dispatchEmaMs = ewma(dispatchEmaMs, dispatchMs.toFloat(), 0.2f)
+        if (dispatchMs >= 0L) {
+            dispatchEmaMs = ewma(dispatchEmaMs, dispatchMs.toFloat(), 0.2f)
+            com.assistant.latency.AntiLatencyHub.recordDispatchStage(dispatchMs.toFloat(), dispatchNanos)
+        }
         if (capturedAtNanos > 0L) {
             val e2eMs = msBetween(capturedAtNanos, dispatchNanos)
             if (e2eMs >= 0L) {
@@ -274,8 +292,6 @@ object RuntimePulseEngine {
         }
     }
 
-    // Pure histogram percentile: upper edge of the bucket holding the
-    // p-th percentile (250 ms edge for the >250 bucket; 0 when empty).
     fun percentileFromHistogram(hist: LongArray, total: Long, p: Double): Long {
         if (total <= 0L) return 0L
         val target = max(1L, (total * p).toLong())
@@ -303,8 +319,6 @@ object RuntimePulseEngine {
     }
 
     // ---- Hook 5a: AOV verify() confirmed effect ----
-    // preFrameId/currentFrameId are carried for future frame-gap math;
-    // Phase 1 uses only the timestamps (effectMs) + counters.
     fun recordEffectConfirmed(dispatchAtNanos: Long, verifiedNanos: Long, preFrameId: Long, currentFrameId: Long) {
         val effectMs = msBetween(dispatchAtNanos, verifiedNanos)
         if (effectMs < 0L) return
@@ -316,15 +330,13 @@ object RuntimePulseEngine {
             val frames = currentFrameId - preFrameId
             if (frames >= 0L) lastEffectFrames = frames
             lastEffectNanos = verifiedNanos
+            com.assistant.latency.AntiLatencyHub.recordVisualEffect(effectMs.toFloat(), verifiedNanos)
             updateRegime()
             maybeLog(verifiedNanos)
         }
     }
 
     // ---- Hook 5b: AOV verify() 800 ms expired sweep ----
-    // atNanos is the time the expiry was observed (the AOV sweep's now),
-    // NOT the original dispatch time — the stale-decay clock must track
-    // the last observed activity, not a dispatch already >800 ms old.
     fun recordEffectExpired(atNanos: Long) {
         synchronized(stateLock) {
             expiredCount++
@@ -338,14 +350,35 @@ object RuntimePulseEngine {
     fun recordBusySkip() { synchronized(stateLock) { busySkipCount++ } }
     fun recordStaleSkip() { synchronized(stateLock) { staleSkipCount++ } }
 
-    // ---- Free OS signals (App.kt, main process only) ----
-    // level is the raw ComponentCallbacks2 level. PULSE-FIX P0-1: ONLY
-    // the RUNNING levels are memory pressure — 5 RUNNING_MODERATE,
-    // 10 RUNNING_LOW, 15 RUNNING_CRITICAL. UI_HIDDEN (20) fires every
-    // time the UI goes behind eFootball and is NOT pressure; 40/60/80
-    // are background levels, also not pressure. Ignoring them is
-    // load-bearing: Android never fires a callback to report recovery,
-    // so treating 20 as CRITICAL latched MEMORY_CRITICAL forever.
+    // ---- Real OS memory reading (DeathWatch 10s probe — fixes Android 14/15/16 trim blindness) ----
+    fun onMemoryReading(availBytes: Long, thresholdBytes: Long, lowMemory: Boolean): Int {
+        if (availBytes <= 0L || thresholdBytes <= 0L) return memoryTier
+        val newTier = when {
+            lowMemory || availBytes <= (thresholdBytes * 1.35).toLong() -> MEMORY_CRITICAL
+            availBytes <= (thresholdBytes * 1.65).toLong() -> MEMORY_PRESSURE
+            else -> MEMORY_NORMAL
+        }
+        applyMemoryTier(newTier, availBytes / (1024L * 1024L), thresholdBytes / (1024L * 1024L))
+        return newTier
+    }
+
+    private fun applyMemoryTier(newTier: Int, availMb: Long = -1L, thresholdMb: Long = -1L) {
+        synchronized(stateLock) {
+            val oldTier = memoryTier
+            if (newTier == oldTier) return
+            memoryTier = newTier
+            com.assistant.latency.AntiLatencyHub.recordMemoryState(newTier, thermalStatus)
+            val prevRegime = regime
+            updateRegime()
+            if (regime == prevRegime) {
+                try {
+                    val memNote = if (availMb >= 0L) " avail=${availMb}MB thresh=${thresholdMb}MB" else ""
+                    logSink("PULSE_REGIME $prevRegime -> $regime memoryTier=$oldTier->$newTier$memNote", "PULSE")
+                } catch (_: Throwable) { }
+            }
+        }
+    }
+
     fun onMemoryTrim(level: Int) {
         val newTier = when (level) {
             5 -> MEMORY_NORMAL
@@ -353,35 +386,16 @@ object RuntimePulseEngine {
             15 -> MEMORY_CRITICAL
             else -> return // 20 UI_HIDDEN, 40/60/80 background: not pressure
         }
-        synchronized(stateLock) {
-            val oldTier = memoryTier
-            if (newTier == oldTier) return
-            memoryTier = newTier
-            val prevRegime = regime
-            updateRegime()
-            if (regime == prevRegime) {
-                // Tier changed but the regime did not — still leave a
-                // transition line so the latch/unlatch is visible.
-                try {
-                    logSink("PULSE_REGIME $prevRegime -> $regime memoryTier=$oldTier->$newTier", "PULSE")
-                } catch (_: Throwable) { }
-            }
-        }
+        applyMemoryTier(newTier)
     }
 
     fun onLowMemory() {
-        synchronized(stateLock) {
-            memoryTier = MEMORY_CRITICAL
-            updateRegime()
-        }
+        applyMemoryTier(MEMORY_CRITICAL)
     }
 
-    // status is the raw PowerManager thermal status (0 NONE, 1 LIGHT,
-    // 2 MODERATE, 3 SEVERE, 4 CRITICAL, 5 EMERGENCY, 6 SHUTDOWN).
     fun onThermalStatus(status: Int) {
-        // PULSE-FIX P2-7c: decideRegime() never reads thermalStatus, so
-        // classifying here was a noisy no-op — store only.
         thermalStatus = status
+        com.assistant.latency.AntiLatencyHub.recordMemoryState(memoryTier, status)
     }
 
     // ---- Regime classifier (pure decision math, hysteresis) ----

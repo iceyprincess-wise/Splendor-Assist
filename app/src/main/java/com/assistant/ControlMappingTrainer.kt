@@ -95,6 +95,12 @@ import kotlin.math.hypot
 
 object ControlMappingTrainer {
 
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "ControlMappingTrainer",
+        maxFrameAgeMs = 150L,
+        maxComputeBudgetMs = 2.5f
+    )
+
     enum class UiMode { UNKNOWN, SETTINGS, IN_MATCH }
 
     data class SlotDef(
@@ -105,9 +111,9 @@ object ControlMappingTrainer {
     )
 
     val SLOTS = listOf(
-        SlotDef(1, 0.785f, 0.540f, "Through", "Switch", true, true),
+        SlotDef(1, 0.785f, 0.540f, "Through", "Match-up", true, true),
         SlotDef(2, 0.892f, 0.504f, "Shoot (Clear)", "Tackle", true, false),
-        SlotDef(3, 0.760f, 0.740f, "Pass", "Match-up", true, true),
+        SlotDef(3, 0.760f, 0.740f, "Pass", "Switch", true, true),
         SlotDef(4, 0.879f, 0.704f, "Dash", "Dash & Pressure", false, true)
     )
     private const val JOY_NX = 0.182f
@@ -199,14 +205,12 @@ object ControlMappingTrainer {
     /** The measured joystick drag radius in px, or null when unmeasured. */
     fun measuredMaxDragPx(): Float? = measuredMaxDragPx
 
-    // Option A (probe fix): plausibility band for a locked radius.
-    // The disc radius is ~23 px (knob radius 22.8 px at capture);
-    // only a measurement inside 12-40 px may lock. A 4 px
-    // highlight/socket stop or a 64-80 px grass run is a fluke.
+    // Plausibility band for a locked drag radius: covers Narrow (~18-24px),
+    // Medium (~26-36px), and Wide (~38-58px) joystick ranges at 640x288.
     private const val MAXDRAG_MIN_PX = 12f
-    private const val MAXDRAG_MAX_PX = 40f
+    private const val MAXDRAG_MAX_PX = 64f
     // Out-of-band rejections before the probe gives up for the session.
-    private const val MAXDRAG_MAX_REJECTED_LOCKS = 3
+    private const val MAXDRAG_MAX_REJECTED_LOCKS = 5
 
     private fun measureMaxDrag(b: ByteBuffer, w: Int, h: Int, stride: Int, pixelStride: Int) {
         // D7: probe from the resolved joystick centre — the MEASURED
@@ -457,6 +461,37 @@ object ControlMappingTrainer {
                     if (slotHits[s.id] >= 3) trainingPersisted[s.id] = true
                 }
             }
+            for (btn in ButtonMappingEngine.Button.values()) {
+                val dx = p.getFloat("dynX:" + btn.name, Float.NaN)
+                val dy = p.getFloat("dynY:" + btn.name, Float.NaN)
+                val dr = p.getFloat("dynR:" + btn.name, 0f)
+                val dh = p.getFloat("dynHalo:" + btn.name, 0f)
+                if (dx.isFinite() && dy.isFinite()) {
+                    if (btn == ButtonMappingEngine.Button.JOYSTICK) {
+                        ButtonMappingEngine.updateDynamicJoystick(dx, dy, dr, dh, 0.75f)
+                    } else {
+                        ButtonMappingEngine.updateDynamicButton(btn, dx, dy, dr, 0.75f)
+                    }
+                }
+            }
+        } catch (_: Throwable) { }
+    }
+
+    private fun persistDynamicControl(
+        button: ButtonMappingEngine.Button,
+        nx: Float,
+        ny: Float,
+        radiusNorm: Float,
+        outerHaloNorm: Float = 0f
+    ) {
+        val p = trainingPrefs ?: return
+        try {
+            p.edit()
+                .putFloat("dynX:" + button.name, nx)
+                .putFloat("dynY:" + button.name, ny)
+                .putFloat("dynR:" + button.name, radiusNorm)
+                .putFloat("dynHalo:" + button.name, outerHaloNorm)
+                .apply()
         } catch (_: Throwable) { }
     }
 
@@ -723,8 +758,14 @@ object ControlMappingTrainer {
         return true
     }
 
-    private fun isGreen() = probeBuffer[1] > probeBuffer[0] + 8 && probeBuffer[1] > probeBuffer[2] + 8
-    private fun isGray() = kotlin.math.abs(probeBuffer[0] - probeBuffer[1]) <= 14 && kotlin.math.abs(probeBuffer[1] - probeBuffer[2]) <= 14 && probeBuffer[0] in 110..215
+    private fun isGreen(): Boolean {
+        val r = probeBuffer[0]
+        val g = probeBuffer[1]
+        val bl = probeBuffer[2]
+        if (g > r + 8 && g > bl + 8) return true
+        return g >= 118 && g > r + 5 && g > bl + 3 && bl >= 88 && kotlin.math.abs(r - bl) <= 42
+    }
+    private fun isGray() = kotlin.math.abs(probeBuffer[0] - probeBuffer[1]) <= 18 && kotlin.math.abs(probeBuffer[1] - probeBuffer[2]) <= 18 && probeBuffer[0] in 110..240
     private fun isBlue() = probeBuffer[2] > probeBuffer[0] + 50 && probeBuffer[2] > 140
 
     private val PATCH_DX = floatArrayOf(0f, 0.015f, -0.015f, 0f, 0f)
@@ -889,16 +930,296 @@ object ControlMappingTrainer {
         return aGray && dGray && aLum in TAB_PILL_LUM_MIN..TAB_PILL_LUM_MAX && dLum in TAB_PILL_LUM_MIN..TAB_PILL_LUM_MAX
     }
 
+    private data class ButtonDisc(
+        val cx: Float,
+        val cy: Float,
+        val radiusPx: Float,
+        val areaPx: Float,
+        val confidence: Float
+    )
+
+    private val dynamicScanLock = Any()
+    private var btnGrid = ByteArray(0)
+    private var btnQueue = IntArray(0)
+    @Volatile private var lastDynamicButtonScanMs = 0L
+    @Volatile private var lastDynamicJoystickScanMs = 0L
+    @Volatile private var lastDynamicLogMs = 0L
+
+    private fun isDynamicButtonPixel(
+        r: Int,
+        g: Int,
+        bl: Int,
+        isSettings: Boolean,
+        pitch: com.assistant.vision.PitchColorModel.PitchModel
+    ): Boolean {
+        if (isSettings) {
+            return g >= 95 && g > r + 8 && g > bl + 6 && (r + g + bl) > 150
+        }
+        if (pitch.isPitchFrame) {
+            if (pitch.isGrass(r, g, bl)) return false
+            val blueFloor = maxOf(86, pitch.medianB + 22)
+            return g in 115..242 && g > r + 5 && g > bl + 3 && bl >= blueFloor && kotlin.math.abs(r - bl) <= 42
+        }
+        return (g in 115..242 && g > r + 5 && g > bl + 3 && bl >= 86 && kotlin.math.abs(r - bl) <= 42) ||
+            (g >= 150 && g > r + 35 && g > bl + 35)
+    }
+
+    /**
+     * Position-free 4-button detector for custom layouts: scans the right control half
+     * without assuming fixed coordinates, clusters circular sage-glass / green button discs,
+     * and labels them purely by relative topology & area (Dash = largest disc; of the remaining
+     * 3, rightmost = Shoot/Tackle; upper-left = Through/Match-up; lower-left = Pass/Switch).
+     * Returns true when all 4 buttons are located and published to [ButtonMappingEngine].
+     */
+    fun scanButtonsPositionFree(
+        b: ByteBuffer,
+        w: Int,
+        h: Int,
+        stride: Int,
+        pixelStride: Int,
+        isSettings: Boolean = false
+    ): Boolean {
+        if (w < 320 || h < 160 || w <= h || stride < w * pixelStride || pixelStride < 3) return false
+        val limit = b.limit()
+        val t0 = System.nanoTime()
+        val x0 = (w * 0.50f).toInt().coerceIn(0, w - 1)
+        val x1 = (w * 0.99f).toInt().coerceIn(x0 + 1, w - 1)
+        val y0 = (h * 0.18f).toInt().coerceIn(0, h - 1)
+        val y1 = (h * 0.99f).toInt().coerceIn(y0 + 1, h - 1)
+        val step = (minOf(w, h) / 96).coerceIn(2, 4)
+        val cols = ((x1 - x0) / step + 1).coerceAtLeast(1)
+        val rows = ((y1 - y0) / step + 1).coerceAtLeast(1)
+        val cellTotal = cols * rows
+        val pitch = com.assistant.vision.PitchColorModel.current()
+
+        val foundDiscs = ArrayList<ButtonDisc>(8)
+        synchronized(dynamicScanLock) {
+            if (btnGrid.size < cellTotal) {
+                btnGrid = ByteArray(cellTotal)
+                btnQueue = IntArray(cellTotal)
+            }
+            val grid = btnGrid
+            val queue = btnQueue
+            java.util.Arrays.fill(grid, 0, cellTotal, 0.toByte())
+
+            for (gy in 0 until rows) {
+                val py = y0 + gy * step
+                val rowBase = py.toLong() * stride
+                val gRow = gy * cols
+                for (gx in 0 until cols) {
+                    val pxCoord = x0 + gx * step
+                    val idx = rowBase + pxCoord.toLong() * pixelStride
+                    if (idx >= 0L && idx + 2L < limit) {
+                        val off = idx.toInt()
+                        val r = px(b, off)
+                        val g = px(b, off + 1)
+                        val bl = px(b, off + 2)
+                        if (isDynamicButtonPixel(r, g, bl, isSettings, pitch)) {
+                            grid[gRow + gx] = 1
+                        }
+                    }
+                }
+            }
+
+            val minDiam = h * 0.10f
+            val maxDiam = h * 0.36f
+            for (i in 0 until cellTotal) {
+                if (grid[i] != 1.toByte()) continue
+                var head = 0
+                var tail = 0
+                queue[tail++] = i
+                grid[i] = 2
+                var count = 0
+                var minGx = cols; var maxGx = -1
+                var minGy = rows; var maxGy = -1
+                var sumGx = 0L; var sumGy = 0L
+                while (head < tail) {
+                    val cur = queue[head++]
+                    val cxG = cur % cols
+                    val cyG = cur / cols
+                    count++
+                    sumGx += cxG; sumGy += cyG
+                    if (cxG < minGx) minGx = cxG
+                    if (cxG > maxGx) maxGx = cxG
+                    if (cyG < minGy) minGy = cyG
+                    if (cyG > maxGy) maxGy = cyG
+
+                    if (cxG > 0 && grid[cur - 1] == 1.toByte()) { grid[cur - 1] = 2; queue[tail++] = cur - 1 }
+                    if (cxG + 1 < cols && grid[cur + 1] == 1.toByte()) { grid[cur + 1] = 2; queue[tail++] = cur + 1 }
+                    if (cyG > 0 && grid[cur - cols] == 1.toByte()) { grid[cur - cols] = 2; queue[tail++] = cur - cols }
+                    if (cyG + 1 < rows && grid[cur + cols] == 1.toByte()) { grid[cur + cols] = 2; queue[tail++] = cur + cols }
+                }
+                if (count < 12) continue
+                val gSpanX = maxGx - minGx + 1
+                val gSpanY = maxGy - minGy + 1
+                val bw = gSpanX * step.toFloat()
+                val bh = gSpanY * step.toFloat()
+                if (bw !in minDiam..maxDiam || bh !in minDiam..maxDiam) continue
+                val aspect = minOf(bw, bh) / maxOf(bw, bh)
+                val fill = count.toFloat() / (gSpanX * gSpanY).toFloat()
+                if (aspect < 0.65f || fill < 0.32f) continue
+                val cx = x0 + (sumGx.toFloat() / count) * step
+                val cy = y0 + (sumGy.toFloat() / count) * step
+                val radiusPx = (bw + bh) * 0.25f
+                val areaPx = count.toFloat() * step * step
+                val conf = (aspect * 0.5f + (fill / 0.78f).coerceIn(0f, 1f) * 0.5f).coerceIn(0.55f, 0.98f)
+                foundDiscs.add(ButtonDisc(cx, cy, radiusPx, areaPx, conf))
+            }
+        }
+
+        if (foundDiscs.size < 4) {
+            antiLatency.recordWork(System.nanoTime() - t0)
+            return false
+        }
+
+        foundDiscs.sortByDescending { it.areaPx }
+        val minSep = minOf(w, h) * 0.07f
+        val distinct = ArrayList<ButtonDisc>(4)
+        for (d in foundDiscs) {
+            var tooClose = false
+            for (k in distinct) {
+                if (hypot((d.cx - k.cx).toDouble(), (d.cy - k.cy).toDouble()).toFloat() < minSep) {
+                    tooClose = true
+                    break
+                }
+            }
+            if (!tooClose) {
+                distinct.add(d)
+                if (distinct.size == 4) break
+            }
+        }
+        if (distinct.size < 4) {
+            antiLatency.recordWork(System.nanoTime() - t0)
+            return false
+        }
+
+        // Topological labeling independent of absolute screen position:
+        // 1. Largest disc is DASH (rendered ~1.35x area); tie-break bottom-rightmost.
+        val dash = if (distinct[0].areaPx >= distinct[1].areaPx * 1.10f) {
+            distinct[0]
+        } else {
+            distinct.maxByOrNull { it.cx + it.cy }!!
+        }
+        val rem3 = distinct.filter { it !== dash }
+        // 2. Of remaining 3, rightmost is TACKLE_SHOOT (slot 2).
+        val tackleShoot = rem3.maxByOrNull { it.cx }!!
+        val rem2 = rem3.filter { it !== tackleShoot }
+        // 3. Of remaining 2, upper (smaller y) is MATCHUP_THROUGH (slot 1), lower is SWITCH_PASS (slot 3).
+        val matchupThrough = if (rem2[0].cy <= rem2[1].cy) rem2[0] else rem2[1]
+        val switchPass = if (rem2[0].cy <= rem2[1].cy) rem2[1] else rem2[0]
+
+        val now = System.currentTimeMillis()
+        val minDim = minOf(w, h).toFloat()
+        val mapped = listOf(
+            Triple(1, ButtonMappingEngine.Button.MATCHUP_THROUGH, matchupThrough),
+            Triple(2, ButtonMappingEngine.Button.TACKLE_SHOOT, tackleShoot),
+            Triple(3, ButtonMappingEngine.Button.SWITCH_PASS, switchPass),
+            Triple(4, ButtonMappingEngine.Button.DASH, dash)
+        )
+        for ((slotId, button, disc) in mapped) {
+            val nx = (disc.cx / w).coerceIn(0.02f, 0.98f)
+            val ny = (disc.cy / h).coerceIn(0.05f, 0.98f)
+            val rNorm = (disc.radiusPx / minDim).coerceIn(0.04f, 0.20f)
+            ButtonMappingEngine.updateDynamicButton(button, nx, ny, rNorm, disc.confidence, now)
+            persistDynamicControl(button, nx, ny, rNorm)
+            slotX[slotId] = nx
+            slotY[slotId] = ny
+            if (slotHits[slotId] < 3) {
+                slotHits[slotId]++
+                persistTrainingSlot(slotId)
+            }
+        }
+        if (now - lastDynamicLogMs >= 10_000L) {
+            lastDynamicLogMs = now
+            try {
+                com.assistant.diagnostic.RuntimeLogger.log(
+                    "DYNAMIC_BUTTONS locked s1=(${(matchupThrough.cx/w*100).toInt()}%,${(matchupThrough.cy/h*100).toInt()}%) " +
+                        "s2=(${(tackleShoot.cx/w*100).toInt()}%,${(tackleShoot.cy/h*100).toInt()}%) " +
+                        "s3=(${(switchPass.cx/w*100).toInt()}%,${(switchPass.cy/h*100).toInt()}%) " +
+                        "s4=(${(dash.cx/w*100).toInt()}%,${(dash.cy/h*100).toInt()}%) settings=$isSettings",
+                    "TRAINER"
+                )
+            } catch (_: Throwable) { }
+        }
+        antiLatency.recordWork(System.nanoTime() - t0)
+        return true
+    }
+
+    /**
+     * Continuously tracks live joystick centre and outer halo radius (Narrow / Medium / Wide)
+     * whenever the user is not touching the screen, updating [ButtonMappingEngine] and
+     * [com.assistant.execution.DispatchBounds.maxDragPx] dynamically.
+     */
+    private fun refreshDynamicJoystickGeometry(
+        buffer: ByteBuffer,
+        w: Int,
+        h: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        nowMs: Long
+    ) {
+        if (w < 320 || h < 160 || w <= h) return
+        if (UserTouchState.isTouching() || PhysicalTouchState.isDown(nowMs)) return
+        if (nowMs - lastDynamicJoystickScanMs < 1_000L) return
+        lastDynamicJoystickScanMs = nowMs
+        val geom = try {
+            com.assistant.overlay.interceptor.JoystickKnobReader.detectJoystickGeometry(
+                buffer, w, h, rowStride, pixelStride
+            )
+        } catch (_: Throwable) { null } ?: return
+        if (geom.confidence < 0.55f) return
+
+        val nx = (geom.centerX / w).coerceIn(0.04f, 0.48f)
+        val ny = (geom.centerY / h).coerceIn(0.25f, 0.95f)
+        val minDim = minOf(w, h).toFloat()
+        val rNorm = (geom.innerRadiusPx / minDim).coerceIn(0.04f, 0.20f)
+        val haloNorm = (geom.outerHaloRadiusPx / minDim).coerceIn(rNorm, 0.30f)
+        ButtonMappingEngine.updateDynamicJoystick(nx, ny, rNorm, haloNorm, geom.confidence, nowMs)
+        persistDynamicControl(ButtonMappingEngine.Button.JOYSTICK, nx, ny, rNorm, haloNorm)
+
+        // Range-agnostic max drag: adapts seamlessly across Narrow, Medium, and Wide knob ranges.
+        val liveMaxDrag = (geom.outerHaloRadiusPx * 0.88f)
+            .coerceIn(MAXDRAG_MIN_PX, (minDim * 0.22f).coerceAtLeast(MAXDRAG_MAX_PX))
+        val prevDrag = measuredMaxDragPx
+        val blendedDrag = if (prevDrag != null && kotlin.math.abs(liveMaxDrag - prevDrag) < 10f) {
+            prevDrag * 0.65f + liveMaxDrag * 0.35f
+        } else {
+            liveMaxDrag
+        }
+        measuredMaxDragPx = blendedDrag
+        com.assistant.execution.DispatchBounds.setMaxDrag(blendedDrag)
+        maxDragProbeSamples.incrementAndGet()
+    }
+
     fun observe(buffer: ByteBuffer, w: Int, h: Int, rowStride: Int, pixelStride: Int = 4) {
         if (w <= 0 || h <= 0) return
+        val observeNowMs = System.currentTimeMillis()
         observed.incrementAndGet()
-        lastObserveMs = System.currentTimeMillis()
+        lastObserveMs = observeNowMs
         val tabGray = probe(buffer, w, h, rowStride, TAB_NX, TAB_NY, pixelStride) && isGray()
         val backBlue = probe(buffer, w, h, rowStride, BACK_NX, BACK_NY, pixelStride) && isBlue()
         var green = 0
         for (s in SLOTS) {
             val (cx, cy) = d7SlotCenter(s.id, w, h)
             if (probe(buffer, w, h, rowStride, cx, cy, pixelStride) && isGreen()) green++
+        }
+        // Position-free auto-discovery: if buttons were relocated (green < 4) or periodic refresh
+        // elapsed on a real landscape frame while not touching, scan the right control region
+        // and update ButtonMappingEngine dynamically before finalizing UiMode.
+        val isSettingsHint = tabGray && backBlue
+        val scanInterval = if (isSettingsHint) 300L else if (green < 2) 600L else 1_500L
+        if (w >= 320 && h >= 160 && w > h &&
+            !UserTouchState.isTouching() && !PhysicalTouchState.isDown(observeNowMs) &&
+            observeNowMs - lastDynamicButtonScanMs >= scanInterval
+        ) {
+            lastDynamicButtonScanMs = observeNowMs
+            if (scanButtonsPositionFree(buffer, w, h, rowStride, pixelStride, isSettings = isSettingsHint)) {
+                green = 0
+                for (s in SLOTS) {
+                    val (cx, cy) = d7SlotCenter(s.id, w, h)
+                    if (probe(buffer, w, h, rowStride, cx, cy, pixelStride) && isGreen()) green++
+                }
+            }
         }
         val (joyReadX, joyReadY) = d7JoystickCenter(w, h)
         val joyGray = probe(buffer, w, h, rowStride, joyReadX, joyReadY, pixelStride) && (isGray() || isGreen())
@@ -1009,6 +1330,7 @@ object ControlMappingTrainer {
                     if (SLOTS.all { slotHits[it.id] >= 3 }) finishManualTrain(cancelled = false)
                 }
             }
+            refreshDynamicJoystickGeometry(buffer, w, h, rowStride, pixelStride, observeNowMs)
             lastMove = "settings-training"
         } else if (next == UiMode.IN_MATCH) {
             matchFrames.incrementAndGet()
@@ -1018,8 +1340,9 @@ object ControlMappingTrainer {
             // knob read sees the pre-probe scale, and the probe's own
             // rest gate re-reads the same frame before its rays walk.
             UserIntentVision.observeFrame(buffer, w, h, rowStride, pixelStride)
-            // L11 (batch 1): the maxDrag probe runs here, throttled to
-            // once per second inside measureMaxDrag, and only while armed.
+            // Range-agnostic continuous joystick centre + outer halo tracker (Narrow/Medium/Wide).
+            refreshDynamicJoystickGeometry(buffer, w, h, rowStride, pixelStride, observeNowMs)
+            // L11 (batch 1): the maxDrag probe runs here as secondary confirmation while armed.
             if (maxDragProbeActive) measureMaxDrag(buffer, w, h, rowStride, pixelStride)
             // D13: record the through-press state every in-match frame
             // (slot-1 pixel + touch signal → press candidate).
@@ -1206,6 +1529,10 @@ object ControlMappingTrainer {
         slot4OccludedFrames = 0
         lastDashHoldCandidateLogMs = 0L
         lastProxLogMs = 0L
+        lastDynamicButtonScanMs = 0L
+        lastDynamicJoystickScanMs = 0L
+        lastDynamicLogMs = 0L
+        ButtonMappingEngine.clearDynamic()
         com.assistant.execution.DispatchBounds.setMaxDrag(null)
     }
 }

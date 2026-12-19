@@ -26,6 +26,7 @@ import com.assistant.runtime.*
  * the option when space is open, not the default.
  */
 object DribbleContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "Dribble", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = true, emergencyExempt = false)
     override val engineName = "Dribble"
     override val capabilities = setOf(EngineCapability.ATTACK, EngineCapability.MOVEMENT)
 

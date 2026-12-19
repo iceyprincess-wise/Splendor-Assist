@@ -9,6 +9,7 @@ enum class CrossAction {
 }
 
 object CrossClaimEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CrossClaimEngine")
     fun evaluate(decision: ThreatDecision): CrossAction {
         val actionOrdinal = com.assistant.NativePorts.claim(
             decision.direction.ordinal,

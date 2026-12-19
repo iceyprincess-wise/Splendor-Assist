@@ -1,6 +1,7 @@
 package com.assistant
 
 object ReceiverEngagementEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ReceiverEngagementEngine")
 
     fun evaluate(
         distance:Float,

@@ -61,6 +61,7 @@ import java.util.concurrent.atomic.AtomicLong
  * DeathWatch needs no change.
  */
 object DiagnosticsAuthority {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "DiagnosticsAuthority")
 
     private const val COLLECT_MIN_INTERVAL_MS = 300_000L
     private const val COMMAND_TIMEOUT_MS = 15_000L

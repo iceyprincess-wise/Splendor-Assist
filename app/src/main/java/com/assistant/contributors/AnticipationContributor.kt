@@ -47,6 +47,7 @@ import kotlin.math.*
  * protects the controlled defender from a worse run.
  */
 object AnticipationContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "Anticipation", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = true, emergencyExempt = false)
     override val engineName = "Anticipation"
     override val capabilities = setOf(EngineCapability.DEFENSE)
 

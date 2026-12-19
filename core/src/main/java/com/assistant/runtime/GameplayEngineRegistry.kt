@@ -28,12 +28,15 @@ object GameplayEngineRegistry {
     /**
      * Records a live emission from a contributor that routes directly to the
      * emergency lane (ContributionRegistry.offer) without returning a duplicate
-     * ConAI EngineContribution. Keeps registry health metrics accurate without
-     * double-dispatching.
+     * ConAI EngineContribution. Keeps registry health metrics AND lastContribution
+     * accurate so engine.log reports direct contributors as ACTIVE.
      */
-    fun recordDirectContribution(engineName: String) {
+    fun recordDirectContribution(engineName: String, contribution: EngineContribution? = null) {
         if (!registeredNames.containsKey(engineName)) return
         contributed.computeIfAbsent(engineName) { AtomicLong(0L) }.incrementAndGet()
+        if (contribution != null) {
+            lastContribution[engineName] = contribution
+        }
     }
 
     // GER-D6 (batch 5): lastContribution was write-only — collect() stored
@@ -96,18 +99,8 @@ object GameplayEngineRegistry {
 
     fun collect(frame: RuntimeFrame): List<EngineContribution> {
         collectCycles.incrementAndGet()
-        // GER-D7: same epoch guard as warmAll (GER-D4). resetAll() clears the
-        // bookkeeping maps under registrationLock while collect() runs
-        // lock-free; a reset landing mid-collect must not let the writes below
-        // resurrect entries for engines that are no longer registered.
         val epochAtStart = sessionEpoch.get()
-        // SPLENDOR_V43_FAST_GATE: Instant exit on untrusted frames (saves 57 engine calls)
-        // GER-D2: was 37; 57 contributors are registered
-        // (AppContributorRegistration.EXPECTED_CONTRIBUTOR_COUNT).
         if (!frame.trusted) {
-            // SPLENDOR_F31_TRUST_VISIBILITY: trust-blocked frames are now counted and logged
-            // instead of vanishing. The empty return is unchanged on purpose: an untrusted
-            // frame must still yield no contributions, but the starvation becomes observable.
             val skipped = untrustedSkipped.incrementAndGet()
             if (skipped == 1L || skipped % 100L == 0L) {
                 RuntimeLogger.log(
@@ -118,15 +111,21 @@ object GameplayEngineRegistry {
             }
             return emptyList()
         }
+        val collectStartNanos = System.nanoTime()
         val results = ArrayList<EngineContribution>(contributors.size)
         for (c in contributors) {
             try {
-                // SPLENDOR_V43_FAST_GATE: O(1) capability culling before heavy math.
-                // Inside the try so a throwing gate counts as that contributor's
-                // failure instead of killing the whole collect loop.
+                // O(1) capability culling + per-engine AntiLatency stale-frame cleansing.
                 if (!c.fastGate(frame)) continue
+                val al = c.antiLatency
+                if (frame.capturedAtNanos > 0L && al.shouldSkipForLatency(frame.capturedAtNanos, collectStartNanos)) {
+                    continue
+                }
+                val t0 = System.nanoTime()
                 c.update(frame)
-                val contribution = c.contribute(frame) ?: continue
+                val rawContribution = c.contribute(frame)
+                al.recordWork(System.nanoTime() - t0, skipped = false)
+                val contribution = rawContribution ?: continue
                 if (contribution.engine != c.engineName ||
                     contribution.actionClass == ActionClass.NONE ||
                     !contribution.targetX.isFinite() || !contribution.targetY.isFinite() ||

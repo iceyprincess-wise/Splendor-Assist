@@ -14,6 +14,7 @@ import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 
 object RuntimeSelfHealEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "RuntimeSelfHealEngine")
 
     data class HealEvent(
         val timestamp: String,

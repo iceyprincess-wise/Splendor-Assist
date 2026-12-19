@@ -21,6 +21,12 @@ object VisionCore {
     // thread — @Volatile like the other cross-thread params.
     @Volatile var offsideLineX: Float = 0f
 
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "VisionCore",
+        maxFrameAgeMs = 150L,
+        maxComputeBudgetMs = 20f
+    )
+
     fun process(
         frame: FrameNormalizer.NormalizedFrame
     ): GameStateSnapshot {
@@ -30,6 +36,26 @@ object VisionCore {
         // VisionLatencyMonitor.update() was waiting for (Q68-57: measure,
         // never derive from FPS). Reported on both exits below.
         val processStartedNanos = System.nanoTime()
+
+        // Pure-heuristic scene understanding (<0.2ms, zero ML/TFLite, zero OCR):
+        // adaptive pitch colour model, bottom-center radar, and live-match screen state.
+        val tPitchHud = System.nanoTime()
+        val pitchModel = try {
+            com.assistant.vision.PitchColorModel.analyze(
+                frame.buffer, frame.width, frame.height, frame.rowStride, frame.pixelStride
+            )
+        } catch (_: Throwable) { com.assistant.vision.PitchColorModel.PitchModel() }
+        val radarState = try {
+            com.assistant.vision.RadarDetector.detect(
+                frame.buffer, frame.width, frame.height, frame.rowStride, frame.pixelStride, pitchModel
+            )
+        } catch (_: Throwable) { com.assistant.vision.RadarDetector.RadarState() }
+        try {
+            com.assistant.vision.MatchScreenClassifier.classify(
+                frame.buffer, frame.width, frame.height, frame.rowStride, frame.pixelStride, pitchModel, radarState
+            )
+        } catch (_: Throwable) { }
+        recordReader("pitchHud", tPitchHud)
 
         // Phase 0 (all-round upgrade plan): per-reader timing. Each
         // reader/engine group below is timed into VisionStageProfiler
@@ -46,12 +72,14 @@ object VisionCore {
         recordReader("filter", tFilter)
 
 val tBallCandidate = System.nanoTime()
+val lastPred = try { BallTrajectoryPredictor.current() } catch (_: Throwable) { null }
+val lastVel = if (lastPred != null && lastPred.valid) Pair(lastPred.velocityX, lastPred.velocityY) else null
 val heuristicCandidate =
     BallCandidateEngine.select(
         filteredBlobs,
-        // Batch 6b: temporal prior from the detector's last lock-on.
-        // Null until the first lock-on — select() is unchanged then.
-        BallDetector.lastKnownPosition()
+        // Batch 6b: temporal prior from the detector's last lock-on + velocity extrapolation.
+        BallDetector.lastKnownPosition(),
+        lastVel
     )
 recordReader("ballCandidate", tBallCandidate)
 
@@ -128,38 +156,25 @@ if (ball.detected && ball.observed) {
     try { VisionTrust.pushMotion(motion.velocityX, motion.velocityY) } catch (_: Throwable) {}
 }
 
-val tPlayers = System.nanoTime()
-val heuristicPlayers =
-    PlayerDetector.detect(filteredBlobs)
-recordReader("players", tPlayers)
-
-// RING READER (ring-reader build, 2026-11-25): direct pixel read of
-// the controlled-player ring in both measured states (cyan when
-// dashing, pale white-green when not) — the old saturated-blue ring
-// branch in PlayerDetector never fires on the real ring (colour
-// never OPPONENT, aspect 0.25-0.45 < 0.60). The reader's output is
-// merged here, at the same point the branch fed the isControlled
-// flag, so every downstream consumer (trained merge, fusion,
-// SceneTracker, FrameAssembler cursor) sees it exactly as before.
-// Fail-open: a null ring (or a reader throw) leaves the players
-// untouched. Full-vision path only — the CRITICAL-memory ball-only
-// path stays heuristic-only by design (degraded path).
-//
-// RING STATE -> DASH PROXY (#45): the same read result also feeds
-// isDashing (CYAN = dashing/in possession, PALE = not) — published
-// to the world store below so FrameAssembler can carry it into the
-// frame. The state's exact trigger is UNVERIFIED: the footage
-// evidence is possession-based (cyan with the ball, pale without)
-// and Ed's evidence is Dash-based (blue when Dash is pressed). They
-// correlate in play but are not the same signal, so this is a
-// dash/possession PROXY — never "cyan = Dash pressed" as fact.
-// Null ring (or a reader throw) -> false. No second read: the read
-// already happens once per frame here.
+// Read controlled-player ring BEFORE PlayerDetector so JerseyColorSegmentation
+// can anchor USER kit colour directly from the controlled player's torso blob
+// on any strip (white, red, black, yellow, navy, etc.) with zero ML/TFLite.
 val tRing = System.nanoTime()
 val ringRead: ControlledRingReader.RingRead? = try {
     ControlledRingReader.read(frame.buffer, frame.width, frame.height, frame.rowStride, frame.pixelStride)
 } catch (_: Throwable) { null }
 recordReader("ring", tRing)
+try {
+    JerseyColorSegmentation.observePitchFrameBlobs(
+        filteredBlobs, ringRead, frame.width, frame.height, pitchModel
+    )
+} catch (_: Throwable) { }
+
+val tPlayers = System.nanoTime()
+val heuristicPlayers =
+    PlayerDetector.detect(filteredBlobs)
+recordReader("players", tPlayers)
+
 val isDashing = ringRead?.state == ControlledRingReader.RingState.CYAN
 val heuristicPlayersWithRing = try {
     ControlledRingReader.mergeInto(
@@ -763,9 +778,12 @@ return state
     // measured wall time (ms) to VisionLatencyMonitor. A non-positive
     // or absurd reading is never reported (the monitor guards anyway).
     private fun reportVisionLatency(processStartedNanos: Long) {
-        val elapsedMs = (System.nanoTime() - processStartedNanos) / 1_000_000f
+        val elapsedNs = (System.nanoTime() - processStartedNanos).coerceAtLeast(0L)
+        val elapsedMs = elapsedNs / 1_000_000f
         if (elapsedMs.isFinite() && elapsedMs >= 0f) {
             try { VisionLatencyMonitor.update(elapsedMs) } catch (_: Throwable) { }
+            try { com.assistant.latency.AntiLatencyHub.recordVisionDuration(elapsedMs) } catch (_: Throwable) { }
+            antiLatency.recordWork(elapsedNs)
         }
     }
 

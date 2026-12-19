@@ -193,8 +193,7 @@ object PlayerSwitchContributor : GameplayContributor {
             pendingTargetId = desired.id
             pendingSinceFrameId = frame.frameId
             lastDispatchFrameId = frame.frameId
-            val pulse = try { com.assistant.RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
-            val durationMs = (DURATION_HINT_MS + ((pulse?.holdStretchMs ?: 0f) * 0.15f).toLong().coerceIn(0L, 20L))
+            val durationMs = antiLatency.cleanseDuration(DURATION_HINT_MS, isDiscreteTap = true)
             RuntimeLogger.log(
                 "PLAYERSWITCH cursor=$cursorId -> target=${desired.id} " +
                     "attempt=${attempts + 1}" +
@@ -219,6 +218,13 @@ object PlayerSwitchContributor : GameplayContributor {
             return null
         }
     }
+
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "PlayerSwitch",
+        maxFrameAgeMs = 110L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = false
+    )
 
     private fun distSq(x1: Float, y1: Float, x2: Float, y2: Float): Float {
         val dx = x1 - x2

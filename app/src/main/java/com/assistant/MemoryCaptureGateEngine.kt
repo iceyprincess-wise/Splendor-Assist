@@ -5,6 +5,7 @@ import com.assistant.diagnostic.RuntimeLogger
 import java.util.concurrent.atomic.AtomicInteger
 
 object MemoryCaptureGateEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "MemoryCaptureGateEngine")
 
     @Volatile var captureThrottle = 0; private set
     @Volatile var targetFps: Int = 30; private set
@@ -61,8 +62,8 @@ object MemoryCaptureGateEngine {
         if (availBytes <= 0L || thresholdBytes <= 0L) return
         val availMb = availBytes / (1024L * 1024L)
         val tier = when {
-            lowMemory || availBytes <= (thresholdBytes * 1.10).toLong() -> "CRITICAL"
-            availBytes <= (thresholdBytes * 1.50).toLong() -> "PRESSURE"
+            lowMemory || availBytes <= (thresholdBytes * 1.35).toLong() -> "CRITICAL"
+            availBytes <= (thresholdBytes * 1.65).toLong() -> "PRESSURE"
             availBytes <= (thresholdBytes * 2.00).toLong() -> "WATCH"
             else -> "HEALTHY"
         }

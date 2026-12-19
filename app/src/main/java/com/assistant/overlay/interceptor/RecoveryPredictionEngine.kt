@@ -8,6 +8,7 @@ enum class RecoveryTarget {
 }
 
 object RecoveryPredictionEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "RecoveryPredictionEngine")
 
     fun predict(
         decision: ThreatDecision

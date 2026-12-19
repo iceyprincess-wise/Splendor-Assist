@@ -135,6 +135,13 @@ object GoalBoundBallEngine {
      * the old test had the same property (predictedY past the line),
      * so this keeps behaviour, it does not invent a new one.
      */
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "GoalBoundBallEngine",
+        maxFrameAgeMs = 110L,
+        maxComputeBudgetMs = 1f,
+        emergencyExempt = true
+    )
+
     fun goalBoundToLine(
         currentX: Float,
         currentY: Float,
@@ -177,13 +184,21 @@ object GoalBoundBallEngine {
             ) return GoalBoundResult(false, lineX, currentY, -1f, "non-finite")
             val movingTowardGoal = if (goalOnLeft) velocityX < 0f else velocityX > 0f
             if (!movingTowardGoal) return GoalBoundResult(false, lineX, currentY, -1f, "not-moving-toward-goal")
+            // Without a visible goal box, require the ball to be inside the defended third
+            // moving briskly toward the defended end so midfield passes never trigger ghost dives.
+            if (!hasGoalBox) {
+                val inDefThird = if (goalOnLeft) currentX < captureWidth * 0.36f else currentX > captureWidth * 0.64f
+                if (!inDefThird) return GoalBoundResult(false, lineX, currentY, -1f, "outside-def-third")
+                if (kotlin.math.abs(velocityX) < 4f) return GoalBoundResult(false, lineX, currentY, -1f, "slow-no-goal")
+            }
             val timeToLine = (lineX - currentX) / velocityX
             val crossY = curvedXAt(currentY, velocityY, accelerationY, timeToLine.coerceAtLeast(0f))
             if (timeToLine < 0f) {
                 return if (crossY in topY..botY) GoalBoundResult(true, lineX, crossY, timeToLine, "")
                 else GoalBoundResult(false, lineX, crossY, timeToLine, "past-line-outside")
             }
-            if (timeToLine > KEEPER_GOALBOUND_MAX_FRAMES) {
+            val maxHorizon = if (hasGoalBox) KEEPER_GOALBOUND_MAX_FRAMES else 8f
+            if (timeToLine > maxHorizon) {
                 return GoalBoundResult(false, lineX, crossY, timeToLine, "beyond-horizon")
             }
             if (crossY < topY || crossY > botY) {

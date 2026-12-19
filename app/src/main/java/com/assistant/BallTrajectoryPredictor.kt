@@ -142,7 +142,13 @@ object BallTrajectoryPredictor {
         val lastKickSpeedMs:Float=0f
     )
 
-    private var latest=Prediction()
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "BallTrajectoryPredictor",
+        maxFrameAgeMs = 120L,
+        maxComputeBudgetMs = 0.5f
+    )
+
+    @Volatile private var latest=Prediction()
 
     // LIGHTWEIGHT-2E (1a): px -> metre scale, set by VisionCore from a
     // detected goal span (real goal width 7.32 m / span px). 0f =

@@ -115,6 +115,7 @@ import kotlin.math.sqrt
 
 
 object EntityAssociationEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "EntityAssociationEngine")
 
     private var nextTrackId = 1
 

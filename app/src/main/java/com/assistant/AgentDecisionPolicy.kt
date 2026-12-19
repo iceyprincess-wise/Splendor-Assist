@@ -98,6 +98,7 @@ import kotlin.math.*
 
 
 object AgentDecisionPolicy {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "AgentDecisionPolicy")
 
     // SPLENDOR_P11_D13: decide() is first-match-wins — the if/else ORDER is
     // the priority. The `priority` numbers are labels only, never compared,

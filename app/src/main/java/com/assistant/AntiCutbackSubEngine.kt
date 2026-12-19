@@ -100,6 +100,7 @@ import kotlin.math.sin
 // directly — so the parameter was dead. Sole call site updated:
 // ActiveGestureController.kt:122 now constructs AntiCutbackSubEngine().
 class AntiCutbackSubEngine(){
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "AntiCutbackSubEngine")
   companion object{@Volatile private var lastExecutionTimestamp=0L;private const val DEBOUNCE_COOLDOWN_MS=20L}
   fun blockCutbackPassingLanes(wingerX:Float,wingerY:Float,myNearestDefenderX:Float,myNearestDefenderY:Float,penaltyBoxCenterX:Float,penaltyBoxCenterY:Float,joystickX:Float,joystickY:Float,screenWidth:Float=com.assistant.vision.CameraProfile.captureWidthOrFallback(),screenHeight:Float=com.assistant.vision.CameraProfile.captureHeightOrFallback()):Boolean{
     val now=System.currentTimeMillis()

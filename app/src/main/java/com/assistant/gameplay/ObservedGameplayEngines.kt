@@ -9,6 +9,13 @@ import kotlin.math.hypot
  * Confidence-dependent margins handle uncertain boundaries; they do not prove low graphics accuracy.
  */
 abstract class ObservedGameplayEngine : GameplayContributor {
+    override val antiLatency: com.assistant.latency.EngineAntiLatency by lazy {
+        com.assistant.latency.EngineAntiLatency(
+            engineName = engineName,
+            maxFrameAgeMs = 125L,
+            maxComputeBudgetMs = 3f
+        )
+    }
     override fun fastGate(frame: RuntimeFrame) = frame.trusted && !frame.panic &&
         frame.captureWidth > 0f && frame.captureHeight > 0f && frame.entities.isNotEmpty()
     protected fun margin(frame: RuntimeFrame) = 5f * (1f - frame.confidence.coerceIn(0f, 1f))
@@ -16,8 +23,12 @@ abstract class ObservedGameplayEngine : GameplayContributor {
     protected fun candidate(frame: RuntimeFrame, action: ActionClass, origin: RuntimeEntity,
         x: Float, y: Float, authority: Float, duration: Long, slot: Int = 0, targetId: Int? = null): EngineContribution? {
         if (!x.isFinite() || !y.isFinite() || x !in 0f..frame.captureWidth || y !in 0f..frame.captureHeight) return null
+        val isDiscrete = slot != 0 && (action == ActionClass.PASS || action == ActionClass.SHOT ||
+            action == ActionClass.TACKLE || action == ActionClass.THROUGH ||
+            action == ActionClass.CROSS || action == ActionClass.SWITCH || action == ActionClass.PRESSURE_CALL)
+        val cleanDur = antiLatency.cleanseDuration(duration, isDiscreteTap = isDiscrete)
         return EngineContribution(engineName, action, x, y, authority,
-            minOf(frame.confidence, origin.confidence), duration, slot, origin.x, origin.y, origin.id, targetId)
+            minOf(frame.confidence, origin.confidence), cleanDur, slot, origin.x, origin.y, origin.id, targetId)
     }
 }
 
@@ -33,7 +44,7 @@ class DreadnoughtBumperEngine : ObservedGameplayEngine() {
         val close = distance <= 15f + margin(frame)
         return candidate(frame, ActionClass.DEFEND, defender,
             opponent.x, opponent.y,
-            if (close) 0.95f else 0.85f, if (close) 60L else 120L, if (close) 2 else 4, opponent.id)
+            if (close) 0.95f else 0.85f, if (close) 28L else 42L, if (close) 2 else 4, opponent.id)
     }
 }
 
@@ -49,7 +60,7 @@ class FormationsAnchorEngine : ObservedGameplayEngine() {
         val back = teammates.sortedBy { it.x * frame.attackDirection }.take(3)
         val baseline = back.map { it.x }.average().toFloat()
         if ((defender.x - baseline) * frame.attackDirection <= 60f + margin(frame)) return null
-        return candidate(frame, ActionClass.DEFEND, defender, baseline, defender.y, 0.96f, 180L)
+        return candidate(frame, ActionClass.DEFEND, defender, baseline, defender.y, 0.96f, 52L)
     }
 }
 
@@ -87,8 +98,8 @@ class AbsoluteMagneticFeetEngine : ObservedGameplayEngine() {
         val interceptQuality = (1f - miss / allowed).coerceIn(0f, 1f)
         val horizonQuality = (1f - t / 6f).coerceIn(0f, 1f)
         val interceptAuthority = (0.58f + 0.40f * interceptQuality * horizonQuality).coerceIn(0f, 0.98f)
-        // 30 fps tick-aligned crisp intercept duration (34..52 ms instead of 90 ms latch lock).
-        val durationMs = (34L + (t / 6f * 18f).toLong()).coerceIn(34L, 52L)
+        // 30 fps tick-aligned crisp intercept duration (28..44 ms instead of 90 ms latch lock).
+        val durationMs = (28L + (t / 6f * 16f).toLong()).coerceIn(28L, 44L)
         // Close-lock targetId prevents AimMotion subtracting defender velocity and reversing
         // the intercept stick when the defender is already within 18 px of the cut point.
         val lockTargetId = if (miss <= 18f) defender.id else null
@@ -134,15 +145,15 @@ class LaserPassDirectorEngine : ObservedGameplayEngine() {
                 }
             }
             if (!obstructed) {
-                // Crisp release: 22 ms under close press (<=55 px), else 26..44 ms by distance
-                // (old 100 ms duration charged the pass bar for 3+ ticks and caused dispossessions).
+                // Crisp release on PASS button (Slot 3): 18 ms under close press (<=55 px),
+                // else 22..32 ms by distance. Previously passed slot 1 (Through) by mistake.
                 val passDist = hypot(dx, dy)
                 val durationMs = if (nearestDefDist <= 55f) {
-                    22L
+                    18L
                 } else {
-                    (26L + (passDist / 260f * 18f).toLong()).coerceIn(26L, 44L)
+                    (22L + (passDist / 260f * 10f).toLong()).coerceIn(22L, 32L)
                 }
-                return candidate(frame, ActionClass.PASS, passer, x, y, 0.91f, durationMs, 1, target.id)
+                return candidate(frame, ActionClass.PASS, passer, x, y, 0.91f, durationMs, 3, target.id)
             }
         }
         return null
@@ -168,6 +179,6 @@ class ApexFinisherEngine : ObservedGameplayEngine() {
         val y = frame.goalCenterY
         val x = if (hypot(frame.goalkeeperX - left, frame.goalkeeperY - y) >
             hypot(frame.goalkeeperX - right, frame.goalkeeperY - y)) left else right
-        return candidate(frame, ActionClass.SHOT, shooter, x, y, 0.98f, 80L, 2)
+        return candidate(frame, ActionClass.SHOT, shooter, x, y, 0.98f, 28L, 2)
     }
 }

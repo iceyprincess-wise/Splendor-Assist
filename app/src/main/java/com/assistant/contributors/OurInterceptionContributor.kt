@@ -42,6 +42,15 @@ import kotlin.math.hypot
 object OurInterceptionContributor : GameplayContributor {
     override val engineName = "OurInterception"
     override val capabilities = setOf(EngineCapability.DEFENSE)
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "OurInterception",
+        maxFrameAgeMs = 115L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = true
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && !frame.hasBall && frame.captureWidth > 0f && frame.captureHeight > 0f
 
     // The repo's possession rule (AnticipationContributor): the carrier
     // must be within this distance of the ball to count as having it.

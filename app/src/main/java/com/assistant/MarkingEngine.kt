@@ -57,6 +57,7 @@ import kotlin.math.hypot
  * unmarked man when he has no assignment of his own.
  */
 object MarkingEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "MarkingEngine")
 
     /** A fresh pairing must beat the held one by this much to steal it. CHOSEN. */
     private const val STICK_MARGIN = 0.15f

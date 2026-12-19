@@ -102,8 +102,16 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object EngineLogger {
 
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "EngineLogger",
+        maxFrameAgeMs = 5000L,
+        maxComputeBudgetMs = 10f
+    )
+
     private const val FILE_NAME = "engine.log"
     private const val POLL_MS = 5_000L
+    private const val POLL_PRESSURE_MS = 15_000L
+    private const val POLL_CRITICAL_MS = 30_000L
     private const val MAX_BYTES = 2L * 1024L * 1024L
     private const val ROTATE_CHECK_POLLS = 20
 
@@ -123,6 +131,12 @@ object EngineLogger {
 
     private fun ts(nowMs: Long): String = synchronized(timeFmt) { timeFmt.format(Date(nowMs)) }
 
+    private fun currentPollMs(): Long = when (com.assistant.latency.AntiLatencyHub.current().memoryTier) {
+        2 -> POLL_CRITICAL_MS
+        1 -> POLL_PRESSURE_MS
+        else -> POLL_MS
+    }
+
     private fun createLoggerThread(): Thread = Thread({
         while (running.get()) {
             try {
@@ -131,7 +145,7 @@ object EngineLogger {
                 // Logger must never kill the app: swallow, keep polling.
             }
             try {
-                Thread.sleep(POLL_MS)
+                Thread.sleep(currentPollMs())
             } catch (_: InterruptedException) {
                 break
             }

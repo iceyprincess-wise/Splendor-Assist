@@ -18,6 +18,7 @@ import com.assistant.runtime.*
  * + packed-box gates are the only way in.
  */
 object SetPieceContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "SetPiece", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = true, emergencyExempt = true)
     override val engineName = "SetPiece"
     override val capabilities = setOf(EngineCapability.DEFENSE, EngineCapability.KEEPER)
 

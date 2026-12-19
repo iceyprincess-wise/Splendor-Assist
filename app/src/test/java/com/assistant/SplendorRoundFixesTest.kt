@@ -186,10 +186,13 @@ class SplendorRoundFixesTest {
         val first = grouper.format("00:00:01.000", "app/Foo.kt:10", "hello")
         val second = grouper.format("00:00:01.050", "app/Foo.kt:10", "world")
         assertTrue(first.contains("app/Foo.kt:10:"))
-        assertEquals("world", second)
+        assertTrue(first.contains("00:00:01.000 hello"))
+        assertFalse(second.contains("app/Foo.kt:10:"))
+        assertEquals("00:00:01.050 world", second)
         grouper.reset()
         val third = grouper.format("00:00:02.000", "app/Foo.kt:10", "again")
         assertTrue(third.contains("app/Foo.kt:10:"))
+        assertTrue(third.contains("00:00:02.000 again"))
     }
 
     // ==================== PILLAR 3: GAMEPLAY ENGINES ====================

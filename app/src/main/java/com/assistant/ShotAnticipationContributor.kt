@@ -10,6 +10,15 @@ import com.assistant.runtime.RuntimeFrame
 object ShotAnticipationContributor : GameplayContributor {
     override val engineName = "ShotAnticipation"
     override val capabilities = setOf(EngineCapability.DEFENSE, EngineCapability.KEEPER)
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "ShotAnticipation",
+        maxFrameAgeMs = 115L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = true
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && !frame.hasBall && !frame.panic && frame.defenderDensity >= 0.4f
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || frame.hasBall) return null
         if (frame.panic) return null // silent while user panic mode is on (as BallPress does)

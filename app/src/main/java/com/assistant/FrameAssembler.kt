@@ -111,6 +111,12 @@ internal const val ADHESION_COEFFICIENT = 1.25f       // Magnetic retention pull
 
 object FrameAssembler {
 
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "FrameAssembler",
+        maxFrameAgeMs = 140L,
+        maxComputeBudgetMs = 4f
+    )
+
     private val predictor = com.assistant.runtime.PredictiveState()
     private var predictionLayout: Pair<Float, Float>? = null
     private val frameCounter = AtomicLong(0L)
@@ -483,6 +489,7 @@ object FrameAssembler {
         // PULSE-1: end-to-end saturation leg (measurement only — the cap
         // and PREDICTION_LEAD_MS above are unchanged).
         try { com.assistant.RuntimePulseEngine.recordAssemble(capturedAtNanos, now, leadMs) } catch (_: Throwable) { }
+        try { com.assistant.latency.AntiLatencyHub.recordFrameLeadApplied(leadMs) } catch (_: Throwable) { }
         // Queue item 22 (leadMs loophole fix, Ed's decision 2026-11-21):
         // leadMs above stays the 100 ms-capped FRAME lead — it feeds
         // recordAssemble (so the PIPELINE_LATENCY sat rate keeps meaning
@@ -608,6 +615,7 @@ object FrameAssembler {
         val unmarkedOpponentIds = frame.entities
             .filter { !it.teammate && it.id !in markedOpponentIds }
             .map { it.id }
+        val latencySnap = try { com.assistant.latency.AntiLatencyHub.current() } catch (_: Throwable) { com.assistant.latency.LatencySnapshot() }
         val enriched = frame.copy(
             matchMinute = matchState.minute,
             matchScoreFor = matchState.scoreFor,
@@ -635,7 +643,8 @@ object FrameAssembler {
             // stays -1: BLOCKED, no arrow signal exists (see frame).
             midfieldDragOutDefenderId = midfieldDragOut.defenderId,
             midfieldDragOutGapX = midfieldDragOut.gapX,
-            unmarkedOpponentIds = unmarkedOpponentIds
+            unmarkedOpponentIds = unmarkedOpponentIds,
+            latency = latencySnap
         )
         lastFrame = enriched
         // CURSOR-ID (Phase 5): the first consumer hook is observation

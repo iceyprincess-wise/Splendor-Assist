@@ -56,6 +56,7 @@ import kotlin.math.sqrt
  * man to the ball (the press builder owns tackle actuation).
  */
 object SecondBallContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "SecondBall", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = true, emergencyExempt = false)
     override val engineName = "SecondBall"
     override val capabilities = setOf(EngineCapability.DEFENSE)
 

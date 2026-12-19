@@ -53,6 +53,7 @@ import java.nio.ByteBuffer
 // a screencap-fed session is visibly different from a MediaProjection one.
 // No popup, ever — a dead token defers reauth; the match keeps running.
 object CaptureAuthority {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CaptureAuthority")
 
     enum class CaptureBackend { MEDIA_PROJECTION, SCREENCAP, NONE }
 

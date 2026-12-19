@@ -8,6 +8,7 @@ import androidx.core.app.NotificationCompat
 import com.assistant.overlay.R
 
 object RuntimeNotificationCoordinator{
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "RuntimeNotificationCoordinator")
 
     private const val CHANNEL="splendor_runtime"
 

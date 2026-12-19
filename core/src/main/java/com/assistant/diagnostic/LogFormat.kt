@@ -95,9 +95,9 @@ object LogFormat {
         private var lastLocation: String? = null
 
         fun format(timestamp: String, location: String, body: String): String {
-            if (location == lastLocation) return body
+            if (location == lastLocation) return "$timestamp $body"
             lastLocation = location
-            return "$timestamp: $location:\n$body"
+            return "$timestamp: $location:\n$timestamp $body"
         }
 
         /** Forget the run (log rotation: the new file starts clean). */

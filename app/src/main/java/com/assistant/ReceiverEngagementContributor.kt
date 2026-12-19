@@ -10,6 +10,15 @@ import kotlin.math.hypot
 object ReceiverEngagementContributor : GameplayContributor {
     override val engineName = "ReceiverEngagement"
     override val capabilities = setOf(EngineCapability.SUPPORT, EngineCapability.PASSING)
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "ReceiverEngagement",
+        maxFrameAgeMs = 115L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = false
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && frame.hasBall && frame.viableLaneCount > 0
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || !frame.hasBall) return null
         // Without a viable lane, passTargetX/Y = 0 → corrupted distance calculation

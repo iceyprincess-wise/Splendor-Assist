@@ -4,6 +4,7 @@ import kotlin.math.*
 import kotlin.math.sqrt
 
 object TeamShapeEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "TeamShapeEngine")
 
     fun compute(
         scene: SceneSnapshot

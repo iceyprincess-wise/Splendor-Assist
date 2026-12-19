@@ -227,25 +227,60 @@ object GestureExecutionAuthority {
     // FULLTIME/reset; package, foreground, UiExecutionGate replay/FT
     // phrases, touch and injection-lock gates stay in front of it.
     // MATCH_STATE_MAX_AGE_MS now bounds FRAME freshness only.
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "GestureExecutionAuthority",
+        maxFrameAgeMs = 150L,
+        maxComputeBudgetMs = 5f,
+        emergencyExempt = true
+    )
+
+    /** Optional pure-heuristic visual screen classifier hook installed by VisionCore / MatchScreenClassifier. */
+    @Volatile
+    var visualLiveMatchProvider: (() -> Boolean?)? = null
+
     private const val MATCH_STATE_MAX_AGE_MS = 10_000L
-    const val HOLD_OFF_AFTER_LIFT_MS = 35L
+    const val HOLD_OFF_AFTER_LIFT_MS = 18L
+
+    fun ensureBudgetGateWired() {
+        com.assistant.execution.GestureBudgetGate.fingerDownProvider = { nowMs -> PhysicalTouchState.isDown(nowMs) }
+        com.assistant.execution.GestureBudgetGate.lastLiftMsProvider = { PhysicalTouchState.lastLiftMs() }
+        com.assistant.execution.GestureBudgetGate.postLiftHoldOffMs = HOLD_OFF_AFTER_LIFT_MS
+    }
+
+    init {
+        ensureBudgetGateWired()
+    }
 
     internal fun isLiveMatchPlay(nowMs: Long): Boolean {
-        // Deny immediately while the user is still sitting on the Game Plan menu
-        // (eliminates false-positive menu swipes while adjusting squad/tactics).
         val gateState = try { GamePlanGate.currentState() } catch (_: Throwable) { GamePlanGate.GateState.IDLE }
         if (gateState == GamePlanGate.GateState.ARMED) {
             logGateDeny("on-game-plan", nowMs)
             return false
         }
         val frame = try { FrameAssembler.current() } catch (_: Throwable) { null }
-        val state = try { MatchStateEngine.current() } catch (_: Throwable) { return false }
+        if (frame == null || !frame.trusted || nowMs - frame.timestampMs > MATCH_STATE_MAX_AGE_MS) {
+            return false
+        }
+        val state = try { MatchStateEngine.current() } catch (_: Throwable) { MatchState() }
+        if (state.known && state.phase == MatchPhase.FULLTIME) {
+            logGateDeny("fulltime", nowMs)
+            return false
+        }
+        // Pure-heuristic visual match-screen classifier (0-OCR, 3-in/2-out hysteresis):
+        // - If visual classifier explicitly confirms non-match (replay, pause, Game Plan, settings, menu) -> deny immediately.
+        // - If visual classifier explicitly confirms LIVE_MATCH -> allow even when ML Kit OCR was shed for RAM!
+        val visualLive = try { visualLiveMatchProvider?.invoke() } catch (_: Throwable) { null }
+        if (visualLive == false) {
+            logGateDeny("visual-non-match", nowMs)
+            return false
+        }
+        if (visualLive == true) {
+            return true
+        }
+        // Fallback to OCR MatchState + GamePlanGate when visual classifier is undetermined (e.g. unit tests / startup).
         if (!state.known) return false
         if (state.phase != MatchPhase.EARLY && state.phase != MatchPhase.MID &&
             state.phase != MatchPhase.LATE) return false
-        if (frame == null) return false
-        if (!frame.trusted) return false
-        if (nowMs - frame.timestampMs > MATCH_STATE_MAX_AGE_MS) return false
         val gateDeny = try { GamePlanGate.denyReason(MatchStateEngine.lastFulltimeMs()) }
             catch (_: Throwable) { "not-armed" }
         if (gateDeny != null) {
@@ -255,9 +290,6 @@ object GestureExecutionAuthority {
         return true
     }
 
-    // G5: hard injection lock. Mod Menu open OR a manual Train session
-    // armed. Null OverlayService instance reads "menu closed": the menu
-    // can only exist while the service instance exists.
     private fun injectionLockLeg(): String {
         try { if (OverlayService.isModMenuOpen()) return "mod-menu" } catch (_: Throwable) { }
         try { if (ControlMappingTrainer.isManualTrainArmed()) return "trainer-armed" } catch (_: Throwable) { }
@@ -270,6 +302,9 @@ object GestureExecutionAuthority {
     private var lastGateDenyReason: String? = null
     @Volatile private var lastRejectTraceMs = 0L
     @Volatile private var lastRejectTraceReason: String? = null
+    @Volatile private var lastOverFingerLogMs = 0L
+    @Volatile private var lastHoldOffLogMs = 0L
+    @Volatile private var lastTouchGateLogMs = 0L
 
     private fun logGateDeny(reason: String, nowMs: Long) {
         val sameReason = reason == lastGateDenyReason
@@ -296,8 +331,6 @@ object GestureExecutionAuthority {
 
     private fun emitTouchTrace(actionId: String, seq: Long, state: String, reason: String, backend: String, evidence: String, sourceName: String) {
         val now = System.currentTimeMillis()
-        // Always log accepts/completions/cancellations immediately; throttle
-        // repeated identical rejections to 1/s so menu/holdoff loops cannot flood logs.
         if (state == "rejected") {
             if (reason == lastRejectTraceReason && now - lastRejectTraceMs < 1_000L) return
             lastRejectTraceReason = reason
@@ -317,6 +350,12 @@ object GestureExecutionAuthority {
         } catch (_: Throwable) { }
     }
 
+    private fun notifyRejected(actionId: String?, reason: String) {
+        if (!actionId.isNullOrEmpty() && actionId != "none") {
+            com.assistant.latency.AntiLatencyHub.notifyActionCancelled(actionId, reason)
+        }
+    }
+
     fun execute(
         service: AccessibilityService,
         gesture: GestureDescription,
@@ -328,72 +367,69 @@ object GestureExecutionAuthority {
         busAcceptedParam: Boolean = false,
         busConsumedParam: Boolean = false
     ): Boolean {
-        // F49 hard package deny: FORCE_ON cannot authorize gestures outside the game package.
         if (!com.assistant.VisionTrust.isExecutionPackageAllowed()) {
             rejected.incrementAndGet()
             rejectedPackageDeny.incrementAndGet()
-            emitTouchTrace(actionId = "none", seq = -1L, state = "rejected", reason = "package-deny", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
+            lastRejectReason = "package-deny"
+            notifyRejected(actionIdParam, "package-deny")
+            emitTouchTrace(actionId = actionIdParam ?: "none", seq = -1L, state = "rejected", reason = "package-deny", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
             return false
         }
-        // FINAL EXECUTION GATE: preserve own-UI and central foreground policy checks.
         if (!com.assistant.VisionTrust.isGameForeground()) {
             rejected.incrementAndGet()
             rejectedGameNotForeground.incrementAndGet()
-            emitTouchTrace(actionId = "none", seq = -1L, state = "rejected", reason = "game-not-foreground", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
+            lastRejectReason = "game-not-foreground"
+            notifyRejected(actionIdParam, "game-not-foreground")
+            emitTouchTrace(actionId = actionIdParam ?: "none", seq = -1L, state = "rejected", reason = "game-not-foreground", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
             return false
         }
-        // G5: injection lock BEFORE every backend (accessibility, binder, shell).
         if (isInjectionLocked()) {
             rejected.incrementAndGet()
             rejectedInjectionLocked.incrementAndGet()
             lastRejectReason = "injection-locked"
-            emitTouchTrace(actionId = "none", seq = -1L, state = "rejected", reason = "injection-locked:${injectionLockLeg()}", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
+            notifyRejected(actionIdParam, "injection-locked")
+            emitTouchTrace(actionId = actionIdParam ?: "none", seq = -1L, state = "rejected", reason = "injection-locked:${injectionLockLeg()}", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
             return false
         }
-        // G4: match-state allowlist, deny-by-default.
-        if (!isLiveMatchPlay(System.currentTimeMillis())) {
+        val gateNowMs = System.currentTimeMillis()
+        if (!isLiveMatchPlay(gateNowMs)) {
             rejected.incrementAndGet()
             rejectedMatchState.incrementAndGet()
             lastRejectReason = "match-state"
-            emitTouchTrace(actionId = "none", seq = -1L, state = "rejected", reason = "match-state", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
+            notifyRejected(actionIdParam, "match-state")
+            emitTouchTrace(actionId = actionIdParam ?: "none", seq = -1L, state = "rejected", reason = "match-state", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
             return false
         }
 
         requested.incrementAndGet()
         lastOrigin = origin
-        lastUpdatedMs = System.currentTimeMillis()
-        // TOUCH_TRACE: actionId hoisted above the gates so refusals get an
-        // ID too; traceSeq reuses the requested counter — no new counter.
+        lastUpdatedMs = gateNowMs
         val actionId = actionIdParam ?: createCorrelationId()
         val traceSeq = requested.get()
         val traceSource = (source ?: ExecutionSource.SMART_ASSIST).name
 
         val gateBlocked = com.assistant.execution.UiExecutionGate.blocked()
-        DispatcherDesyncGuard.noteGateState(gateBlocked, System.currentTimeMillis())
-        DispatcherDesyncGuard.noteTouchSample(UserTouchState.isTouching(), System.currentTimeMillis())
+        DispatcherDesyncGuard.noteGateState(gateBlocked, gateNowMs)
+        // Feed REAL physical finger-down state (NOT 2.5s sticky UserTouchState.isTouching()) so clean UP clears immediately!
+        DispatcherDesyncGuard.noteTouchSample(PhysicalTouchState.isDown(gateNowMs), gateNowMs)
         if (gateBlocked) {
-            // SPLENDOR_P11_D01: was a silent discard — requested was counted
-            // but neither accepted nor rejected, so execution counters
-            // under-reported rejections.
             rejected.incrementAndGet()
             rejectedUiGateBlocked.incrementAndGet()
-            RuntimeLogger.log("GestureExecutionAuthority rejected: UiExecutionGate blocked", "SMART_ASSIST")
+            lastRejectReason = "ui-gate-blocked"
+            notifyRejected(actionId, "ui-gate-blocked")
             emitTouchTrace(actionId, traceSeq, state = "rejected", reason = "ui-gate-blocked", backend = "none", evidence = "none", sourceName = traceSource)
             return false
         }
-        if (!DispatcherDesyncGuard.mayDispatch(System.currentTimeMillis())) {
+        if (!DispatcherDesyncGuard.mayDispatch(gateNowMs)) {
             rejected.incrementAndGet()
             rejectedDesyncGuard.incrementAndGet()
             lastRejectReason = DispatcherDesyncGuard.REJECT_REASON
-            RuntimeLogger.log("GestureExecutionAuthority rejected: desync guard", "SMART_ASSIST")
+            notifyRejected(actionId, DispatcherDesyncGuard.REJECT_REASON)
             emitTouchTrace(actionId, traceSeq, state = "rejected", reason = "desync-guard", backend = "none", evidence = "none", sourceName = traceSource)
             return false
         }
         val wrappedCallback = object : AccessibilityService.GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription?) {
-                // TOUCHSOURCE-DISCRIMINATOR (Phase 0 #1): close the dispatch
-                // window so touch events arriving after our gesture ends are
-                // no longer attributed to us (guard margin still applies).
                 TouchSourceDiscriminator.completeDispatch(actionId, System.currentTimeMillis())
                 emitTouchTrace(actionId, traceSeq, state = "completed", reason = "callback", backend = lastBackendUsed, evidence = "callback", sourceName = traceSource)
                 RuntimeLogger.log("GestureExecutionAuthority gesture completed actionId=$actionId", "SMART_ASSIST")
@@ -410,13 +446,11 @@ object GestureExecutionAuthority {
             }
             override fun onCancelled(gestureDescription: GestureDescription?) {
                 DispatcherDesyncGuard.noteGestureCancelled(System.currentTimeMillis())
-                // TOUCHSOURCE-DISCRIMINATOR (Phase 0 #1): close the dispatch
-                // window on cancel too — a cancelled gesture is no longer
-                // live, and its events must not be attributed to us.
                 TouchSourceDiscriminator.completeDispatch(actionId, System.currentTimeMillis())
                 emitTouchTrace(actionId, traceSeq, state = "cancelled", reason = "callback", backend = lastBackendUsed, evidence = "callback", sourceName = traceSource)
                 RuntimeLogger.log("GestureExecutionAuthority gesture cancelled actionId=$actionId; cancelling outcome verification", "SMART_ASSIST")
                 ActionOutcomeVerifier.cancelDispatch(actionId)
+                notifyRejected(actionId, "os-cancelled")
                 val curr = currentActionTelemetry
                 if (curr != null && curr.actionId == actionId) {
                     val updated = curr.copy(
@@ -430,83 +464,64 @@ object GestureExecutionAuthority {
             }
         }
 
-        // Phase 0 #3 (PerSourceTouchPolicy): the touch gate is per-source,
-        // not global. GOALKEEPER/INTERCEPTION are autonomous ONLY while the
-        // ModMenu keeper-autonomy switch is ON; SMART_ASSIST/STUTTER and
-        // undeclared sources always require a LIVE authorizing touch.
-        // Live rule (G3, v341): authorisation is
-        // PerSourceTouchPolicy.authorizationLeg() — "exempt" (autonomous
-        // source), "touch-authorizing" (isUserTouchAuthorizing(): 500 ms
-        // post-lift retention, 5 s stuck-true cap), or "post-lift"
-        // (200..2000 ms after a lift, from the real finger signal in
-        // PhysicalTouchState.lastLiftMs()). Shell availability no longer
-        // authorises anything: the old leg 3 (a bound Shizuku shell
-        // satisfies the touch requirement) is DELETED. A bound shell is a
-        // setup-time fact, not a live "user is touching" signal, and
-        // whether it explained the fx0x 10:27 dispatches is UNVERIFIED —
-        // the gate log now records shellBound + the authorising leg so
-        // the next session can settle it.
         val effectiveSource = source ?: ExecutionSource.SMART_ASSIST
-        // Capture the authorising leg once: it is the gate decision and
-        // the value logged on the dispatch-boundary line, so the two
-        // can never disagree by re-evaluating a time-dependent signal.
-        val authLeg = PerSourceTouchPolicy.authorizationLeg(effectiveSource)
-        if (authLeg == "none") {
-            RuntimeLogger.log(
-                "Gesture blocked: no active user touch "
-                    + "(source=$effectiveSource, "
-                    + "isTouching=${UserTouchState.isTouching()} "
-                    + PhysicalTouchState.snapshot() + " "
-                    + "shellBound=${ShizukuShellExecutor.isShellServiceBound()}) "
-                    + "GestureExecutionAuthority.kt dispatch gate",
-                "SMART_ASSIST"
-            )
-            // SPLENDOR_F33_GATE_COUNTERS: refusals were invisible in EXEC counters.
-            rejected.incrementAndGet()
-            rejectedTouchGate.incrementAndGet()
-            // CAPTUREFIX-3: name the refusing gate for the BUS_DISPATCH
-            // reason field.
-            lastRejectReason = "touch-gate"
-            emitTouchTrace(actionId, traceSeq, state = "rejected", reason = "touch-gate", backend = "none", evidence = "none", sourceName = traceSource)
-            return false
-        }
-
-        // G2 — NEVER INJECT OVER A LIVE FINGER. Keeper autonomy means "may
-        // fire when the user is NOT touching", never "may fire over a live
-        // finger". This check runs for EVERY source (including autonomous
-        // GOALKEEPER/INTERCEPTION) and in front of EVERY backend. It is a
-        // DROP, not a queue: execute() is synchronous boolean, and the
-        // per-frame bus re-offers the action next frame (UNVERIFIED that
-        // every caller retries — acceptance check A5).
         val nowMs = System.currentTimeMillis()
+        // G2 — NEVER INJECT OVER A LIVE FINGER (checked BEFORE authLeg so finger-down always counts cleanly).
         if (PhysicalTouchState.isDown(nowMs)) {
             rejected.incrementAndGet()
             rejectedOverFinger.incrementAndGet()
             lastRejectReason = "over-finger"
-            RuntimeLogger.log(
-                "Gesture blocked: finger down (source=$effectiveSource "
-                    + PhysicalTouchState.snapshot(nowMs) + ") "
-                    + "GestureExecutionAuthority.kt over-finger gate",
-                "SMART_ASSIST"
-            )
+            notifyRejected(actionId, "over-finger")
+            if (nowMs - lastOverFingerLogMs >= 1_000L) {
+                lastOverFingerLogMs = nowMs
+                RuntimeLogger.log(
+                    "Gesture blocked: finger down (source=$effectiveSource count=${rejectedOverFinger.get()} "
+                        + PhysicalTouchState.snapshot(nowMs) + ") "
+                        + "GestureExecutionAuthority.kt over-finger gate",
+                    "SMART_ASSIST"
+                )
+            }
             emitTouchTrace(actionId, traceSeq, state = "rejected", reason = "over-finger", backend = "none", evidence = "none", sourceName = traceSource)
             return false
         }
-        // Hold-off after lift: 35 ms (~1 tick at 30 fps) lets Android InputDispatcher
-        // finalize the hardware ACTION_UP packet without stalling every assist gesture
-        // for 6 full frames (old 200 ms hold-off caused visible pass/dribble reaction lag).
         val liftAgeMs = nowMs - PhysicalTouchState.lastLiftMs()
         if (PhysicalTouchState.state(nowMs) == PhysicalTouchState.Touch.UP
             && PhysicalTouchState.lastLiftMs() != 0L && liftAgeMs in 0 until HOLD_OFF_AFTER_LIFT_MS) {
             rejected.incrementAndGet()
             rejectedHoldOff.incrementAndGet()
             lastRejectReason = "hold-off"
-            RuntimeLogger.log(
-                "Gesture blocked: hold-off ${liftAgeMs}ms after lift (source=$effectiveSource) "
-                    + "GestureExecutionAuthority.kt hold-off gate",
-                "SMART_ASSIST"
-            )
+            notifyRejected(actionId, "hold-off")
+            if (nowMs - lastHoldOffLogMs >= 1_000L) {
+                lastHoldOffLogMs = nowMs
+                RuntimeLogger.log(
+                    "Gesture blocked: hold-off ${liftAgeMs}ms after lift (source=$effectiveSource count=${rejectedHoldOff.get()}) "
+                        + "GestureExecutionAuthority.kt hold-off gate",
+                    "SMART_ASSIST"
+                )
+            }
             emitTouchTrace(actionId, traceSeq, state = "rejected", reason = "hold-off", backend = "none", evidence = "none", sourceName = traceSource)
+            return false
+        }
+
+        val authLeg = PerSourceTouchPolicy.authorizationLeg(effectiveSource)
+        if (authLeg == "none") {
+            rejected.incrementAndGet()
+            rejectedTouchGate.incrementAndGet()
+            lastRejectReason = "touch-gate"
+            notifyRejected(actionId, "touch-gate")
+            if (nowMs - lastTouchGateLogMs >= 1_000L) {
+                lastTouchGateLogMs = nowMs
+                RuntimeLogger.log(
+                    "Gesture blocked: no active user touch "
+                        + "(source=$effectiveSource, count=${rejectedTouchGate.get()} "
+                        + "isTouching=${UserTouchState.isTouching()} "
+                        + PhysicalTouchState.snapshot(nowMs) + " "
+                        + "shellBound=${ShizukuShellExecutor.isShellServiceBound()}) "
+                        + "GestureExecutionAuthority.kt dispatch gate",
+                    "SMART_ASSIST"
+                )
+            }
+            emitTouchTrace(actionId, traceSeq, state = "rejected", reason = "touch-gate", backend = "none", evidence = "none", sourceName = traceSource)
             return false
         }
 
@@ -684,9 +699,8 @@ object GestureExecutionAuthority {
                 // AGENT PROMOTION (piece 1): reason histogram counts both
                 // terminal paths (rejected + failed/exception).
                 rejectedShellFailed.incrementAndGet()
-                // Terminal reason: both backends failed. The backend-1
-                // reason is in the BACKEND_FALLBACK line above.
                 lastRejectReason = "shell-failed"
+                notifyRejected(actionId, "shell-failed")
                 emitTouchTrace(actionId, traceSeq, state = "failed", reason = "shell-failed", backend = backendUsed, evidence = evidence, sourceName = traceSource)
             }
         }

@@ -73,6 +73,9 @@ object PhysicalTouchState {
     @Volatile private var joyDirMag: Float = 0f
     @Volatile private var joyDirActive: Boolean = false
     @Volatile private var joyDirMs: Long = 0L
+    // Dynamic movable-stick touchdown anchor (allows Narrow/Medium/Wide or any custom position).
+    @Volatile private var joyAnchorSrcX: Float = -1f
+    @Volatile private var joyAnchorSrcY: Float = -1f
 
     /** getevent poller only. */
     @Synchronized
@@ -104,14 +107,17 @@ object PhysicalTouchState {
             hardwareHeldMask = 0
             activeFingerCount = 0
             joyDirActive = false
+            joyAnchorSrcX = -1f
+            joyAnchorSrcY = -1f
             try { UserTouchState.onPhysicalTouch(false, now) } catch (_: Throwable) { }
+            // Immediately wake the execution bus so any retained high-value post-lift intent fires crisply.
+            try { com.assistant.execution.CentralExecutionBus.onSubmitWake?.invoke() } catch (_: Throwable) { }
         }
     }
 
     /**
      * Classify a live evdev multi-touch snapshot in normalized landscape screen
-     * coordinates `[0..1] x [0..1]` against [ButtonMappingEngine]. Zero hot-path
-     * allocations: reuses caller-provided primitive arrays.
+     * coordinates `[0..1] x [0..1]` against [ButtonMappingEngine]'s dynamic centers.
      */
     @Synchronized
     fun onHardwareTouchSnapshot(
@@ -138,20 +144,37 @@ object PhysicalTouchState {
         var bestJoyDist = 0f
 
         val joyCenter = ButtonMappingEngine.resolvedJoystickCenter(ButtonMappingEngine.Orientation.LANDSCAPE)
-        val joySrcX = joyCenter.first * REF_SRC_W
-        val joySrcY = joyCenter.second * REF_SRC_H
+        val defaultJoySrcX = joyCenter.first * REF_SRC_W
+        val defaultJoySrcY = joyCenter.second * REF_SRC_H
 
         if (isDown) {
             for (i in 0 until safeCount) {
                 val nx = normXs[i]
                 val ny = normYs[i]
                 if (!nx.isFinite() || !ny.isFinite()) continue
-                val slot = classifyNormalizedPoint(nx, ny, joySrcX, joySrcY)
+                val slot = classifyNormalizedPoint(nx, ny, defaultJoySrcX, defaultJoySrcY)
                 if (slot in 0..4) {
                     newMask = newMask or (1 shl slot)
                     if (slot == 0) {
-                        val dx = nx * REF_SRC_W - joySrcX
-                        val dy = ny * REF_SRC_H - joySrcY
+                        val sx = nx * REF_SRC_W
+                        val sy = ny * REF_SRC_H
+                        // Movable-stick / custom-position support: touches within the active stick's
+                        // outer halo snap to the detected stick center for instant frame-0 deflection;
+                        // touches elsewhere in the left play zone latch as a movable-stick anchor.
+                        if (joyAnchorSrcX < 0f || (prevMask and 1) == 0) {
+                            val distFromDefault = hypot((sx - defaultJoySrcX).toDouble(), (sy - defaultJoySrcY).toDouble()).toFloat()
+                            val stickSnapRadius = (com.assistant.execution.DispatchBounds.maxDragPx?.let { it * 2.8f } ?: 145f)
+                                .coerceIn(135f, 185f)
+                            if (distFromDefault <= stickSnapRadius) {
+                                joyAnchorSrcX = defaultJoySrcX
+                                joyAnchorSrcY = defaultJoySrcY
+                            } else {
+                                joyAnchorSrcX = sx
+                                joyAnchorSrcY = sy
+                            }
+                        }
+                        val dx = sx - joyAnchorSrcX
+                        val dy = sy - joyAnchorSrcY
                         val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
                         if (!sawJoyFinger || dist > bestJoyDist) {
                             sawJoyFinger = true
@@ -162,6 +185,10 @@ object PhysicalTouchState {
                     }
                 }
             }
+        }
+        if (!sawJoyFinger) {
+            joyAnchorSrcX = -1f
+            joyAnchorSrcY = -1f
         }
 
         // Update slot DOWN / UP edge timestamps.
@@ -179,7 +206,7 @@ object PhysicalTouchState {
         // Sub-frame fast-tap catch: if a finger pressed and lifted between two polls
         // on a button slot (1..4), lastEvent still holds its coordinates so the tap is never missed.
         if (hasLastEvent && lastNx.isFinite() && lastNy.isFinite()) {
-            val lastSlot = classifyNormalizedPoint(lastNx, lastNy, joySrcX, joySrcY)
+            val lastSlot = classifyNormalizedPoint(lastNx, lastNy, defaultJoySrcX, defaultJoySrcY)
             if (lastSlot in 1..4) {
                 val bit = 1 shl lastSlot
                 val nowHeld = (newMask and bit) != 0
@@ -195,7 +222,9 @@ object PhysicalTouchState {
         if (sawJoyFinger && bestJoyDist >= JOY_DEADZONE_SRC_PX && bestJoyDist.isFinite()) {
             joyDirX = bestJoyDx / bestJoyDist
             joyDirY = bestJoyDy / bestJoyDist
-            joyDirMag = (bestJoyDist / JOY_MAX_DEFLECT_SRC_PX).coerceIn(0f, 1f)
+            val maxDeflect = com.assistant.execution.DispatchBounds.maxDragPx?.let { it * 2.5f }
+                ?.coerceIn(45f, 160f) ?: JOY_MAX_DEFLECT_SRC_PX
+            joyDirMag = (bestJoyDist / maxDeflect).coerceIn(0f, 1f)
             joyDirActive = true
             joyDirMs = now
         } else if (!sawJoyFinger) {
@@ -205,7 +234,8 @@ object PhysicalTouchState {
 
     /**
      * Pure normalized landscape `[0..1] x [0..1]` point -> slot id (`0..4`), or `-1` outside all controls.
-     * Picks nearest control inside its ergonomic hit radius (zero overlap between buttons 1..4).
+     * Position-free: uses dynamic [ButtonMappingEngine.center] (which tracks user-moved buttons)
+     * and treats any lower-left touch (`nx < 0.45 && ny > 0.30`) as movable joystick slot 0.
      */
     internal fun classifyNormalizedPoint(
         nx: Float,
@@ -216,27 +246,26 @@ object PhysicalTouchState {
         val sx = nx * REF_SRC_W
         val sy = ny * REF_SRC_H
 
-        // Left half: Joystick drag zone.
+        // Left half: Joystick drag zone (supports both fixed and movable stick anywhere in left play zone).
         val jDist = hypot((sx - joySrcX).toDouble(), (sy - joySrcY).toDouble()).toFloat()
-        if (jDist <= JOY_HIT_RADIUS_SRC_PX) return 0
+        if (jDist <= JOY_HIT_RADIUS_SRC_PX || (nx in 0.02f..0.44f && ny in 0.32f..0.98f)) return 0
 
-        // Right half: nearest of the 4 action buttons within hit radius.
+        // Right half: nearest of the 4 dynamically located action buttons within ergonomic hit radius.
         var bestSlot = -1
         var bestDist = Float.MAX_VALUE
-        val buttons = ButtonMappingEngine.BUTTONS
-        for (i in 0 until buttons.size) {
-            val b = buttons[i]
-            val slot = when (b.button) {
-                ButtonMappingEngine.Button.MATCHUP_THROUGH -> 1
-                ButtonMappingEngine.Button.TACKLE_SHOOT -> 2
-                ButtonMappingEngine.Button.SWITCH_PASS -> 3
-                ButtonMappingEngine.Button.DASH -> 4
-                ButtonMappingEngine.Button.JOYSTICK -> -1
-            }
-            if (slot < 0) continue
-            val bx = b.nx * REF_SRC_W
-            val by = b.ny * REF_SRC_H
-            val hitR = if (b.button == ButtonMappingEngine.Button.DASH) DASH_BTN_HIT_RADIUS_SRC_PX else SMALL_BTN_HIT_RADIUS_SRC_PX
+        val dynBtns = arrayOf(
+            ButtonMappingEngine.Button.MATCHUP_THROUGH to 1,
+            ButtonMappingEngine.Button.TACKLE_SHOOT to 2,
+            ButtonMappingEngine.Button.SWITCH_PASS to 3,
+            ButtonMappingEngine.Button.DASH to 4
+        )
+        for (pair in dynBtns) {
+            val btn = pair.first
+            val slot = pair.second
+            val (bnx, bny) = ButtonMappingEngine.center(btn, ButtonMappingEngine.Orientation.LANDSCAPE)
+            val bx = bnx * REF_SRC_W
+            val by = bny * REF_SRC_H
+            val hitR = if (btn == ButtonMappingEngine.Button.DASH) DASH_BTN_HIT_RADIUS_SRC_PX else SMALL_BTN_HIT_RADIUS_SRC_PX
             val d = hypot((sx - bx).toDouble(), (sy - by).toDouble()).toFloat()
             if (d <= hitR && d < bestDist) {
                 bestDist = d
@@ -390,5 +419,7 @@ object PhysicalTouchState {
         joyDirMag = 0f
         joyDirActive = false
         joyDirMs = 0L
+        joyAnchorSrcX = -1f
+        joyAnchorSrcY = -1f
     }
 }

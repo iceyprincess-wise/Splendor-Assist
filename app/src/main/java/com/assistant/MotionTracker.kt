@@ -7,6 +7,7 @@ import kotlin.math.hypot
 import com.assistant.diagnostic.RuntimeLogger
 
 object MotionTracker {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "MotionTracker")
 
     // LIGHTWEIGHT-2E (1a/1b): measured inter-update gap for the px/s
     // conversion (B6 pattern — never a guessed fps). 0 = no previous

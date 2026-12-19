@@ -4,6 +4,7 @@ import kotlin.math.*
 import kotlin.math.hypot
 
 object ShootingLaneAnalysisEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ShootingLaneAnalysisEngine")
 
     fun analyze(
         scene: SceneSnapshot,

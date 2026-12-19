@@ -1,6 +1,7 @@
 package com.assistant.overlay.interceptor
 
 object BottomLeftActionEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "BottomLeftActionEngine")
     fun vector(width: Float, height: Float): FloatArray {
         // No65-D24: parity with RushOutActionEngine (no64-D14) — clamp
         // degenerate inputs so a negative/zero size cannot produce

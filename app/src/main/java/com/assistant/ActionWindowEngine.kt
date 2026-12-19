@@ -67,6 +67,7 @@ import java.util.Locale
 
 
 object ActionWindowEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ActionWindowEngine")
 
     // 6a: NOT admin-tunable — these are plain literals; no admin store
     // is read anywhere (same false-claim class as Q68-23, fixed in 5b).

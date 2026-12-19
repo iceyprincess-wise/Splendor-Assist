@@ -52,6 +52,7 @@ data class MatchState(
 )
 
 object MatchStateEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "MatchStateEngine")
 
     // GRACE STALE-SCORE FIX (log 2026-12-01 00:34-00:48, v345): there is NO
     // colon-score pattern any more. The old SCORE_REGEX ("[-:]") matched

@@ -94,6 +94,7 @@ import kotlin.math.*
 
 
 object InputAccumulationDiagnosticsEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "InputAccumulationDiagnosticsEngine")
 
     fun analyze(
         duration:Long

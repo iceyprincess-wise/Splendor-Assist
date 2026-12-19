@@ -14,6 +14,7 @@ import com.assistant.runtime.*
  * outranks it only when priority >= 105 (priority/150 >= 0.70).
  */
 object BallPressContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "BallPress", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = false, emergencyExempt = false)
     override val engineName = "BallPress"
     override val capabilities = setOf(EngineCapability.DEFENSE)
 

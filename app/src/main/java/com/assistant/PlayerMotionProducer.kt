@@ -32,6 +32,7 @@ package com.assistant
  * direction is preserved exactly (per-component mapping, not magnitude).
  */
 object PlayerMotionProducer {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "PlayerMotionProducer")
 
     /** px/s that maps to the top of the normalised 0..15 space. See KDoc. */
     const val FULL_SCALE_PX_PER_S = 500f

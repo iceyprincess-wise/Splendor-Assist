@@ -36,6 +36,7 @@ data class MemoryAttribution(
 )
 
 object MemoryAttributionEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "MemoryAttributionEngine")
 
     /**
      * Phase M (M-10): the latest attribution, kept for the diagnostics

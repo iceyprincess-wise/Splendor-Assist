@@ -94,6 +94,7 @@ import kotlin.math.*
 
 
 object ConnectedComponentEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ConnectedComponentEngine")
 
     class Blob(
         var minX: Int,

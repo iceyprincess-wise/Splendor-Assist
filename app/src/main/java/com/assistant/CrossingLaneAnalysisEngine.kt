@@ -94,6 +94,7 @@ import kotlin.math.*
 
 
 object CrossingLaneAnalysisEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CrossingLaneAnalysisEngine")
 
     data class CrossingLaneAnalysisEngineAmplifiedState(
         val sequence: Long,

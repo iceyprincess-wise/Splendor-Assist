@@ -134,9 +134,8 @@ object HybridOmnipotentMatrixEngine {
         val ballToOpp = hypot((ballX-oppPlayerX).toDouble(),(ballY-oppPlayerY).toDouble()).toFloat()
         // Queue item 11 (F1): lookAhead is a TIME horizon in seconds
         // (BALL_LEAD_HORIZON_SEC / SKILL_LEAD_HORIZON_SEC above) over the
-        // per-second ball velocity — the 2.8f/1.2f frame counts are gone.
-        val pulse = try { RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
-        val extraLeadSec = (pulse?.forwardLeadMs?.coerceIn(0L, 100L) ?: 0L) / 1000f
+        // per-second ball velocity — de-stacked via AntiLatencyHub so we never double-lead.
+        val extraLeadSec = antiLatency.computeLeadSeconds()
         val lookAhead = (if (isOpponentExecutingSkill) SKILL_LEAD_HORIZON_SEC else BALL_LEAD_HORIZON_SEC) + extraLeadSec
         val loose     = screenWidth * 0.045f
 
@@ -160,7 +159,8 @@ object HybridOmnipotentMatrixEngine {
         if (offerEmergency &&
             com.assistant.overlay.interceptor.InterceptionRuntimeRegistry.enabled &&
             com.assistant.overlay.interceptor.InterceptionRuntimeRegistry.autoIntercept &&
-            now - lastMatrixTimestamp >= 16L) {
+            !PhysicalTouchState.isDown(now) &&
+            now - lastMatrixTimestamp >= 90L) {
             val ddx = targetX - myPlayerX
             val ddy = targetY - myPlayerY
             val ddist = hypot(ddx.toDouble(), ddy.toDouble()).toFloat()
@@ -172,7 +172,7 @@ object HybridOmnipotentMatrixEngine {
                 val radius = ddist.coerceIn(0f, maxDrag)
                 val endX = (joystickX + (ddx / ddist) * radius).coerceIn(0f, safeW - 1f)
                 val endY = (joystickY + (ddy / ddist) * radius).coerceIn(0f, safeH - 1f)
-                val durMs = 40L + ((pulse?.holdStretchMs ?: 0f) * 0.08f).toLong().coerceIn(0L, 12L)
+                val durMs = antiLatency.cleanseDuration(34L, isDiscreteTap = false)
                 val req = ExecutionRequest(
                     source=ExecutionSource.INTERCEPTION, phase=9,
                     actionClass=com.assistant.runtime.ActionClass.DEFEND,
@@ -188,6 +188,13 @@ object HybridOmnipotentMatrixEngine {
         val px = targetX.toBits().toLong(); val py = targetY.toBits().toLong()
         return (px shl 32) or (py and 0xFFFFFFFFL)
     }
+
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "HybridOmnipotentMatrixEngine",
+        maxFrameAgeMs = 110L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = true
+    )
 
     fun unpackX(packed:Long):Float = Float.fromBits((packed shr 32).toInt())
     fun unpackY(packed:Long):Float = Float.fromBits(packed.toInt())

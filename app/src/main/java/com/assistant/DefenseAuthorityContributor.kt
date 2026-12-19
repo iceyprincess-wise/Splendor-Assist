@@ -96,6 +96,15 @@ import kotlin.math.sin
 object DefenseAuthorityContributor : GameplayContributor {
     override val engineName = "DefenseAuthority"
     override val capabilities = setOf(EngineCapability.DEFENSE)
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "DefenseAuthority",
+        maxFrameAgeMs = 120L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = true
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && !frame.hasBall && frame.defenderDensity > 0f
 
     /**
      * D12 CAP (2026-11-29): when no input is measured from this

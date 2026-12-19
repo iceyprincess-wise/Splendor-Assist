@@ -93,6 +93,7 @@ data class ObservedContribution(
  * UNKNOWN rows (no contribution yet) carry no action fields.
  */
 object EngineLogRow {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "EngineLogRow")
     fun format(
         ts: String,
         name: String,

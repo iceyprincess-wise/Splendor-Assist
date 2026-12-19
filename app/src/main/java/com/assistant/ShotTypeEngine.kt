@@ -36,6 +36,7 @@ data class ShotTypeDecision(
 )
 
 object ShotTypeEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ShotTypeEngine")
 
     /** Inside this range the shot is a power blast, not a placement. */
     const val POWER_RANGE_FRACTION_OF_WIDTH = 0.18f

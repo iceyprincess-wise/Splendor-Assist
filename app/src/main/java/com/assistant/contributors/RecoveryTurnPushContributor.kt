@@ -96,6 +96,7 @@ import com.assistant.runtime.*
  * frame confidence; durationHintMs is 40L (Marking precedent).
  */
 object RecoveryTurnPushContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "RecoveryTurnPush", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = true, emergencyExempt = false)
     override val engineName = "RecoveryTurnPush"
     override val capabilities = setOf(EngineCapability.DEFENSE)
 

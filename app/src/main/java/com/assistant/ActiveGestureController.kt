@@ -90,6 +90,13 @@ class ActiveGestureController(
     private val service: AccessibilityService
 ) {
 
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "ActiveGestureController",
+        maxFrameAgeMs = 135L,
+        maxComputeBudgetMs = 6f,
+        allowDurationStretch = true
+    )
+
     private val memoryOptimizer = MemoryStabilityOptimizer(service)
 
     // LIGHTWEIGHT-2A: per-engine display parameter (Splendor's design).
@@ -167,16 +174,7 @@ class ActiveGestureController(
         // trigger while the loop itself decided nothing (best == null).
         // Firing it while the user is not touching a control is the app
         // moving the phone on its own. Gate it on user touch, like the
-        // onFrame MOVE hold: the trigger only primes the parked evade
-        // while Ed is holding a control (autopilot dribble/skill is
-        // defined as while holding dash+pressure). Deliberately NOT the
-        // bypass: bypass ON must not re-open autonomous movement.
-        // Phase 1 piece 3, as amended by G3 (v341): backend-aware
-        // authorization — live authorisation only (exempt source,
-        // touch-authorizing, or the 200..2000 ms post-lift window).
-        // The old shell leg is DELETED; shell availability authorises
-        // nothing. The legacy vector is
-        // SMART_ASSIST-sourced (see the ExecutionRequest below).
+        // onFrame MOVE hold.
         if (!PerSourceTouchPolicy.isAuthorizationSatisfied(ExecutionSource.SMART_ASSIST)) {
             ActiveGestureControllerDiagnostics.blocked(
                 "no user touch before controller execution"
@@ -191,23 +189,21 @@ class ActiveGestureController(
         memoryOptimizer.initialize()
 
         val earlyScene = SceneTracker.current()
+        val earlyWorld = Phase3WorldStateStore.current()
+        val earlyCarrier =
+            (if (earlyWorld.ownership.hasOwner) earlyScene.trackedPlayers.getOrNull(earlyWorld.ownership.ownerIndex)?.takeIf { it.isUserTeam } else null)
+                ?: earlyScene.trackedPlayers.firstOrNull { it.isUserTeam && it.isControlled }
+        val carrierOriginX = (earlyCarrier?.x ?: earlyScene.trackedBallX).let { if (it.isFinite() && it > 0f) it else startX }
+        val carrierOriginY = (earlyCarrier?.y ?: earlyScene.trackedBallY).let { if (it.isFinite() && it > 0f) it else startY }
         val nearestOppEarly = earlyScene.trackedPlayers
             .filter { !it.isUserTeam }
-            .minByOrNull { p -> (p.x - startX) * (p.x - startX) + (p.y - startY) * (p.y - startY) }
+            .minByOrNull { p -> (p.x - carrierOriginX) * (p.x - carrierOriginX) + (p.y - carrierOriginY) * (p.y - carrierOriginY) }
         val earlyTraj = BallTrajectoryPredictor.current()
 
         val dynamicGoalLeftX = if (earlyScene.goalDetected) earlyScene.goalLeftX else 1620f
         val dynamicGoalLeftY = if (earlyScene.goalDetected) earlyScene.goalTopY else 280f
         val dynamicGoalRightX = if (earlyScene.goalDetected) earlyScene.goalRightX else 1620f
         val dynamicGoalRightY = if (earlyScene.goalDetected) earlyScene.goalBottomY else 440f
-        // Keeper position: prefer the tracked keeper, then live telemetry, then
-        // the real detected goal centre (the keeper stands on the goal line).
-        // The previous hard-coded 1500f/360f was presented to the scoring
-        // vector as if it were a measured keeper position.
-        // LIGHTWEIGHT-2E3: the telemetry fallback is gone with the bridge —
-        // the repository's keeper slot was itself copied from SceneTracker
-        // by VisionCore, so when the scene keeper is invisible the telemetry
-        // value was a stale copy of the same keeper. Goal centre covers it.
         val dynamicGkX = when {
             earlyScene.goalkeeperVisible -> earlyScene.goalkeeperX
             earlyScene.goalDetected -> (earlyScene.goalLeftX + earlyScene.goalRightX) / 2f
@@ -221,24 +217,15 @@ class ActiveGestureController(
 
         val antiCutbackGain = if (antiCutbackEngine.blockCutbackPassingLanes(
             nearestOppEarly?.x ?: endX, nearestOppEarly?.y ?: endY,
-            startX, startY, dynamicGkX, dynamicGkY, startX, startY)) 1.0f else 0.0f
+            carrierOriginX, carrierOriginY, dynamicGkX, dynamicGkY, carrierOriginX, carrierOriginY)) 1.0f else 0.0f
         val evadeActive = if (autoEvadeEngine.monitorAttackingSpace(
-            startX, startY, startX, startY,
+            carrierOriginX, carrierOriginY, carrierOriginX, carrierOriginY,
             nearestOppEarly?.x ?: endX, nearestOppEarly?.y ?: endY,
             nearestOppEarly?.velocityXPerSecond ?: 0f, nearestOppEarly?.velocityYPerSecond ?: 0f)) 1.0f else 0.0f
-        val scoreAim = CriticalAttackingVectorEngine.computeAbsoluteScoringVector(startX, startY, dynamicGkX, dynamicGkY, dynamicGoalLeftX, dynamicGoalLeftY, dynamicGoalRightX, dynamicGoalRightY)
-        // Queue item 9 (L3): the same line-broken signal the contributor
-        // path passes — the emergency lane must not drag a man off an
-        // already-broken line either. Read off the world store (this
-        // legacy path has no frame; the store is what it already reads
-        // for ownership below).
-        val defensiveVectorPacked = OmnipotentDashPressureMatrix.computeHighAuthorityDefensiveVector(endX, endY, startX, startY, startX, startY + 50f, endX, endY, UserTouchState.isTouching(), dragOutHeld = Phase3WorldStateStore.current().defensiveStance.dragOutHeld)
-        // No68-I-D36: the last argument above was a hardcoded `true`, so the
-        // matrix's direct INTERCEPTION offer fired on the legacy path even
-        // when the user was NOT holding pressure. Pass the real touch state
-        // (the same signal DashPressureContributor uses).
-        val godspeedVectorPacked = HybridOmnipotentMatrixEngine.computeGodspeedInterceptVector(startX, startY, endX, endY, 0f, 0f, endX, endY, 0f, 0f, false)
-        val truePass = CriticalAttackingVectorEngine.computeTrueTargetPass(startX, startY, endX, endY, earlyTraj.velocityX, earlyTraj.velocityY, false)
+        val scoreAim = CriticalAttackingVectorEngine.computeAbsoluteScoringVector(carrierOriginX, carrierOriginY, dynamicGkX, dynamicGkY, dynamicGoalLeftX, dynamicGoalLeftY, dynamicGoalRightX, dynamicGoalRightY)
+        val defensiveVectorPacked = OmnipotentDashPressureMatrix.computeHighAuthorityDefensiveVector(endX, endY, carrierOriginX, carrierOriginY, carrierOriginX, carrierOriginY + 50f, endX, endY, UserTouchState.isTouching(), dragOutHeld = earlyWorld.defensiveStance.dragOutHeld)
+        val godspeedVectorPacked = HybridOmnipotentMatrixEngine.computeGodspeedInterceptVector(carrierOriginX, carrierOriginY, endX, endY, 0f, 0f, endX, endY, 0f, 0f, false)
+        val truePass = CriticalAttackingVectorEngine.computeTrueTargetPass(carrierOriginX, carrierOriginY, endX, endY, earlyTraj.velocityX, earlyTraj.velocityY, false)
         val deltaX = endX - startX
         val deltaY = endY - startY
         val distance = kotlin.math.hypot(deltaX, deltaY)
@@ -976,16 +963,18 @@ class ActiveGestureController(
             } else {
                 duration.coerceAtLeast(15L)
             }
+        val latSnap = com.assistant.latency.AntiLatencyHub.current()
+        val effectivePanelHz = if (latSnap.displayHz >= 45f) latSnap.displayHz else displayPanelHz
         val effectiveRttMs = if (networkRttMs > 0L) {
             networkRttMs
         } else {
-            try { RuntimePulseEngine.snapshot().holdStretchMs.toLong().coerceIn(0L, 250L) } catch (_: Throwable) { 0L }
+            latSnap.visualEffectMs.toLong().coerceIn(0L, 180L)
         }
         val boostedDuration =
             FrameDropCompensationEngine.compensate(
                 safeBoostedBaseDuration,
                 strength,
-                displayPanelHz >= 120f,
+                effectivePanelHz >= 120f,
                 effectiveRttMs
             )
         val inputDiagnostics =
@@ -1003,12 +992,6 @@ class ActiveGestureController(
             ))
 
         // SPLENDOR_THROUGH_PASS_ARBITRATION_V1
-        // Viable through-ball telemetry stays inside the unified
-        // arbitration -> execution bus -> accessibility path.
-        // B9: the through target is the receiver PLUS the
-        // direction-aware lead vector (along the lane / receiver run) —
-        // the old scalar lead subtracted from Y always led up-screen
-        // regardless of attack direction (attack is along X).
         val passArbitrationX =
             if (mode == 1 && selectedThroughLane != null) throughReceiverX + selectedThroughLane.leadX
             else if (passAssist.correctedX.isFinite()) passAssist.correctedX
@@ -1019,29 +1002,20 @@ class ActiveGestureController(
             else if (passAssist.correctedY.isFinite()) passAssist.correctedY
             else truePass.y
 
-        // Q68-93 (batch 5b): the two matrix bonuses were flat +0.1f
-        // whenever the packed vector was non-zero — always on, and the
-        // packed target coordinates were discarded. Scale each bonus by
-        // the magnitude of the move its matrix proposes: the displacement
-        // from this gesture's start to the packed target, on the file's
-        // own 0..100 distance scale, capped at the old 0.1f ceiling — so
-        // the stability sum can never exceed its old maximum, a zero
-        // packed vector still pays 0, and a 1 px nudge no longer pays
-        // the same as a full drag.
         val defensiveVectorBonus =
             if (defensiveVectorPacked == 0L) 0.0f else
                 0.1f * (
                     kotlin.math.hypot(
-                        (com.assistant.OmnipotentDashPressureMatrix.unpackX(defensiveVectorPacked) - startX).toDouble(),
-                        (com.assistant.OmnipotentDashPressureMatrix.unpackY(defensiveVectorPacked) - startY).toDouble()
+                        (com.assistant.OmnipotentDashPressureMatrix.unpackX(defensiveVectorPacked) - carrierOriginX).toDouble(),
+                        (com.assistant.OmnipotentDashPressureMatrix.unpackY(defensiveVectorPacked) - carrierOriginY).toDouble()
                     ).toFloat() / 100f
                 ).coerceIn(0.0f, 1.0f)
         val godspeedVectorBonus =
             if (godspeedVectorPacked == 0L) 0.0f else
                 0.1f * (
                     kotlin.math.hypot(
-                        (com.assistant.HybridOmnipotentMatrixEngine.unpackX(godspeedVectorPacked) - startX).toDouble(),
-                        (com.assistant.HybridOmnipotentMatrixEngine.unpackY(godspeedVectorPacked) - startY).toDouble()
+                        (com.assistant.HybridOmnipotentMatrixEngine.unpackX(godspeedVectorPacked) - carrierOriginX).toDouble(),
+                        (com.assistant.HybridOmnipotentMatrixEngine.unpackY(godspeedVectorPacked) - carrierOriginY).toDouble()
                     ).toFloat() / 100f
                 ).coerceIn(0.0f, 1.0f)
 
@@ -1057,18 +1031,6 @@ class ActiveGestureController(
                 receiver = receiverEngagement.engagementBoost,
                 forward = forwardRun.runBoost,
                 recovery = touchRecovery.recoveryBoost,
-                // Q68-71 (batch 5b): openSideScore is a 0..4 scale
-                // (NativePorts.shot out[1] = (1-pressure)*4) — the
-                // contributor normalizes it /4, but this call site passed
-                // it raw, so shot*36 in the native arbitration saturated
-                // the +/-120 clamp on every open shot. Normalize to 0..1
-                // like the contributor.
-                // OPEN (Q68-71 remainder): the native dx/dy offsets are
-                // always +X/+Y — every input (receiver, shot, forward,
-                // recovery, stability) is non-negative, so the arbitration
-                // result is only ever pushed down-right, never toward a
-                // computed direction. Whether +X/+Y is the intended attack
-                // direction needs a decision; the sign is not invented here.
                 shot = (shotAnalysis.openSideScore / 4f).coerceIn(0f, 1f),
                 stability =
                     inputDiagnostics.stabilityScore +
@@ -1082,19 +1044,10 @@ class ActiveGestureController(
                     shieldAuthority +
                     (agility.controlRetentionBoost * 4.0f) +
                     (agility.turnAssist * 2.0f) +
-                    // V4: the combined proximity + closing-speed threat
-                    // belongs in the arbitration stability sum on the same
-                    // pattern as the other agility terms — a high threat
-                    // under an active shield raises the stability weight of
-                    // the shielded gesture, so it is not outvoted by a
-                    // passing lane that ignores the defender rushing in.
                     (agility.threatLevel * 2.0f) +
                     telemetryAuthority +
                     (antiCutbackGain * 0.2f) +
                     (evadeActive * 0.2f) +
-                    // SPLENDOR_F34_PRECEDENCE: parenthesize conditional bonuses so the
-                    // godspeed bonus is not swallowed into the defensive else-arm.
-                    // Q68-93 (batch 5b): magnitude-scaled (see above), not flat.
                     defensiveVectorBonus +
                     godspeedVectorBonus
             )
@@ -1102,25 +1055,8 @@ class ActiveGestureController(
         val finalX = arbitration.finalX
         val finalY = arbitration.finalY
 
-        // SPLENDOR_AGILITY_AGC_TELEMETRY_V1 - when the native engine reports an
-        // active shield, lead the gesture target along the computed shield
-        // vector. Magnitude is preserved, so the joystick deflection the engine
-        // affects is unchanged; only its direction is corrected to shield the ball.
-        // V4 burst routing (per-gesture rule — AGC runs once per discrete
-        // gesture, not per frame, so there is no latch here; the contributor
-        // path holds the hysteresis latch instead): a burst exit
-        // (burstIntensity > BURST_ON) routes along the escape vector, an active
-        // shield along the shield vector, otherwise the arbitration target
-        // stands. Letter A item 12: the 0.75f literal is replaced by
-        // AgilityBurstLatch.BURST_ON so both paths agree on when a burst
-        // is happening — one constant, not a duplicated threshold.
-        // Closing-speed gate: matches AgilityContributor (burst only when
-        // the defender is actually closing, agility.closingSpeed > 0f) —
-        // a close but receding defender must not burst here while the
-        // contributor refuses. closingSpeed is Kotlin-computed above from
-        // TrackedPlayer velocities, same formula as the observation layer.
-        val finalDeltaX = finalX - startX
-        val finalDeltaY = finalY - startY
+        val finalDeltaX = finalX - carrierOriginX
+        val finalDeltaY = finalY - carrierOriginY
         val finalMagnitude =
             kotlin.math.hypot(finalDeltaX.toDouble(), finalDeltaY.toDouble()).toFloat()
         val burstActiveForTarget =
@@ -1129,64 +1065,59 @@ class ActiveGestureController(
                 agilityEscapeDirX.isFinite() && agilityEscapeDirY.isFinite()
         val shieldActiveForTarget =
             agility.shieldActive && agilityShieldDirX.isFinite() && agilityShieldDirY.isFinite()
-        val routedEndX =
-            when {
-                burstActiveForTarget && finalMagnitude > 0.001f -> startX + agilityEscapeDirX * finalMagnitude
-                shieldActiveForTarget && finalMagnitude > 0.001f -> startX + agilityShieldDirX * finalMagnitude
-                else -> finalX
+        val maxJoyRadius = com.assistant.execution.DispatchBounds.maxDragPx
+            ?: (minOf(captureWidthSafe, captureHeightSafe) * 0.08f)
+        val routedDirX: Float
+        val routedDirY: Float
+        when {
+            burstActiveForTarget -> {
+                routedDirX = agilityEscapeDirX
+                routedDirY = agilityEscapeDirY
             }
-        val routedEndY =
-            when {
-                burstActiveForTarget && finalMagnitude > 0.001f -> startY + agilityEscapeDirY * finalMagnitude
-                shieldActiveForTarget && finalMagnitude > 0.001f -> startY + agilityShieldDirY * finalMagnitude
-                else -> finalY
+            shieldActiveForTarget -> {
+                routedDirX = agilityShieldDirX
+                routedDirY = agilityShieldDirY
             }
-        // Queue item 8 (Gap 3): the tick-sync consumer — the online
-        // adapter's tickSyncMultiplier finally has a live reader. The
-        // value scales hold durations so inputs stretch across packet
-        // windows under high ping (engine comment). The stretch is the
-        // ping leg only (tickSyncStretch divides by the baseline): 1.0
-        // at good ping, so baseline behaviour is unchanged, rising to
-        // 3.0 at ping >= 100 ms. Applied to routedDuration only — the
-        // panic branch below still uses emergencyClearanceDuration()
-        // unstretched, because a clearance must stay fast.
+            finalMagnitude > 0.001f && finalDeltaX.isFinite() && finalDeltaY.isFinite() -> {
+                routedDirX = finalDeltaX / finalMagnitude
+                routedDirY = finalDeltaY / finalMagnitude
+            }
+            else -> {
+                val fdx = endX - carrierOriginX
+                val fdy = endY - carrierOriginY
+                val flen = kotlin.math.hypot(fdx.toDouble(), fdy.toDouble()).toFloat()
+                if (flen > 0.001f && flen.isFinite()) {
+                    routedDirX = fdx / flen
+                    routedDirY = fdy / flen
+                } else {
+                    routedDirX = 0f
+                    routedDirY = 0f
+                }
+            }
+        }
+        // Always project onto the bounded joystick deflection radius around (startX, startY)
+        // so the legacy path NEVER drags across the pitch from HUD joystick to raw ball coords.
+        val joyDeflection = if (finalMagnitude > 0.001f) finalMagnitude.coerceIn(12f, maxOf(12f, maxJoyRadius)) else maxJoyRadius
+        val safeRoutedEndX = (startX + routedDirX * joyDeflection).coerceIn(0f, captureWidthSafe - 1f)
+        val safeRoutedEndY = (startY + routedDirY * joyDeflection).coerceIn(0f, captureHeightSafe - 1f)
+
         val tickSyncMultiplier = worldState.onlineParameterAdaptationResult.tickSyncMultiplier
-        val tickSyncStretch = OnlineParameterAdaptationEngine.tickSyncStretch(tickSyncMultiplier)
-        val routedDuration =
-            (boostedDuration * agilityDurationScale * tickSyncStretch).toLong().coerceAtLeast(15L)
-
-        val safeRoutedEndXInitial = if (routedEndX.isFinite()) routedEndX else endX
-        val safeRoutedEndYInitial = if (routedEndY.isFinite()) routedEndY else endY
+        val tickSyncStretch = OnlineParameterAdaptationEngine.tickSyncStretch(tickSyncMultiplier).coerceAtMost(1.35f)
+        val routedDuration = antiLatency.cleanseDuration(
+            (boostedDuration * agilityDurationScale * tickSyncStretch).toLong(),
+            isDiscreteTap = false
+        )
         val isPanic = SmartAssistRepository.panicActive()
-        // emergencyClearanceVector is exactly Pair(startX, targetY). Keep its
-        // public helper contract, but use its scalar identity here to avoid a
-        // per-panic-gesture Pair allocation.
-        val panicEndX = safeRoutedEndXInitial
-        val panicEndY = safeRoutedEndYInitial
-        val finalDuration = if (isPanic) emergencyClearanceDuration() else routedDuration
-
-        val safeRoutedEndX = if (panicEndX.isFinite()) panicEndX else endX
-        val safeRoutedEndY = if (panicEndY.isFinite()) panicEndY else endY
-        val safeRoutedDuration = finalDuration.coerceIn(15L, 10000L)
+        val safeRoutedDuration = if (isPanic) emergencyClearanceDuration() else routedDuration
         val request =
             ExecutionRequest(
                 source = ExecutionSource.SMART_ASSIST,
                 phase = decision.mode,
-                // Q68-94 (batch 5b): the legacy path carried actionClass=null,
-                // so executeDirectRequest skipped the cooling check entirely
-                // (only GOALKEEPER-source requests had a fallback). Map the
-                // decided mode — the same 0/1/2 the native arbitration
-                // branches on (default=cross, 1=pass, 2=shot) — and panic,
-                // whose clearance duration makes it a DEFEND gesture.
                 actionClass = if (isPanic) ActionClass.DEFEND else when (mode) {
                     2 -> ActionClass.SHOT
                     1 -> ActionClass.PASS
                     else -> ActionClass.CROSS
                 },
-                // no59 ITEM 1: the legacy injectWinningVector path has no
-                // contributing engine (it arbitrates inside this controller
-                // from the legacy decision) — the controller itself is the
-                // honest producer label for the dispatch log.
                 engine = "ActiveGestureController",
                 startX = startX,
                 startY = startY,
@@ -1196,18 +1127,13 @@ class ActiveGestureController(
             )
         val accepted =
             HybridExecutionTerminal.route(request)
-        // G2 (item 20): timing-feedback submit leg — only when the bus accepts.
         if (accepted) GestureTimingFeedbackEngine.recordSubmission(request.actionId)
-        // PULSE-3: submit leg (measurement only; no frame timestamp in
-        // scope here — 0L = unknown, the dispatch leg still measures).
         if (accepted) try { com.assistant.RuntimePulseEngine.recordSubmit(request.actionId.hashCode(), 0L, System.nanoTime()) } catch (_: Throwable) { }
 
         RuntimeLogger.log(
             "SmartAssist queued mode=$mode distance=${distance.toInt()} strength=$strength accepted=$accepted panic=${SmartAssistRepository.panicActive()} tickSync=$tickSyncMultiplier stretch=$tickSyncStretch cross=(${crossTargetX.toInt()},${crossTargetY.toInt()}) crossSrc=$crossSource",
             "SMART_ASSIST"
         )
-        // V4 burst log: the burst exit is the one event on this path the
-        // theater/dashboard can read (predictedDist's consumer here).
         if (burstActiveForTarget) {
             RuntimeLogger.log(
                 "Agility BURST exit threat=${agility.threatLevel} predictedDist=${agility.predictedDist} burst=${agility.burstIntensity}",
@@ -1228,7 +1154,7 @@ class ActiveGestureController(
     }
 
     fun emergencyClearanceDuration(): Long {
-        return 140L
+        return 55L
     }
 
 }

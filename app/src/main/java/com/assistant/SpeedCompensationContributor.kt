@@ -12,6 +12,14 @@ import kotlin.math.atan2
 object SpeedCompensationContributor : GameplayContributor {
     override val engineName = "SpeedCompensation"
     override val capabilities = setOf(EngineCapability.MOVEMENT, EngineCapability.DEFENSE)
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "SpeedCompensation",
+        maxFrameAgeMs = 115L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = true
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean = frame.trusted
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted) return null
@@ -45,14 +53,7 @@ object SpeedCompensationContributor : GameplayContributor {
             targetY = targetY,
             authority = authority,
             confidence = frame.confidence,
-            durationHintMs = run {
-                // Embedded per-engine congestion adaptation (no separate perf service):
-                // never shorten under strain; stretch modestly under server congestion
-                // so inputs stay registered across slow Konami ticks.
-                val pulse = try { RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
-                val stretchMs = ((pulse?.holdStretchMs ?: 0f) * 0.12f).toLong().coerceIn(0L, 18L)
-                (30L + stretchMs).coerceIn(24L, 60L)
-            }
+            durationHintMs = antiLatency.cleanseDuration(28L, isDiscreteTap = false)
         )
     }
 }

@@ -10,6 +10,7 @@ enum class OwnGoalSafety {
 }
 
 object OwnGoalAvoidanceEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "OwnGoalAvoidanceEngine")
 
     @JvmOverloads
     fun evaluate(

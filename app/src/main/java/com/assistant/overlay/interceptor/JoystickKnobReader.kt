@@ -104,11 +104,25 @@ import kotlin.math.hypot
  */
 object JoystickKnobReader {
 
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "JoystickKnobReader",
+        maxFrameAgeMs = 110L,
+        maxComputeBudgetMs = 2f
+    )
+
+    data class KnobGeometry(
+        val centerX: Float,
+        val centerY: Float,
+        val innerRadiusPx: Float,
+        val outerHaloRadiusPx: Float,
+        val confidence: Float
+    )
+
     /** Parent's segmentation floor: knob grey is 204-213, background is 0. */
     const val KNOB_GREY_MIN = 140
 
-    /** Achromatic tolerance — the trainer's isGray tolerance. */
-    private const val KNOB_ACHROMATIC_TOL = 14
+    /** Achromatic tolerance — absorbs mild anti-aliasing and deflected highlights. */
+    private const val KNOB_ACHROMATIC_TOL = 18
 
     /** Midpoint of the measured knob radius, 55-60 source px. */
     private const val KNOB_RADIUS_SOURCE_PX = 57f
@@ -126,6 +140,218 @@ object JoystickKnobReader {
     private const val SCAN_STEP_PX = 2
 
     private fun px(b: ByteBuffer, idx: Int): Int = b.get(idx).toInt() and 0xFF
+
+    private fun isKnobNeutralBright(r: Int, g: Int, bl: Int): Boolean =
+        r in KNOB_GREY_MIN..255 && abs(r - g) <= KNOB_ACHROMATIC_TOL && abs(g - bl) <= KNOB_ACHROMATIC_TOL
+
+    /**
+     * Position-free & range-agnostic (Narrow / Medium / Wide) joystick detector.
+     *
+     * Scans the entire left control region (x in [0.04w, 0.44w], y in [0.32h, 0.95h])
+     * without assuming any fixed knob coordinates or stick range setting:
+     *  1. Locates the bright neutral circular inner knob disc (avg RGB ~210,210,208).
+     *  2. Walks 8 radial rays outward from the knob centroid past the inner disc to
+     *     measure the dark translucent outer halo ring (which scales directly with
+     *     Narrow / Medium / Wide settings in eFootball).
+     */
+    fun detectJoystickGeometry(
+        b: ByteBuffer,
+        w: Int,
+        h: Int,
+        stride: Int,
+        pixelStride: Int
+    ): KnobGeometry? {
+        if (w < 160 || h < 80 || stride < w * pixelStride || pixelStride < 3) return null
+        val t0 = System.nanoTime()
+        val limit = b.limit()
+        val scale = minOf(w, h) / 720f
+        if (!scale.isFinite() || scale <= 0f) return null
+
+        val x0 = (w * 0.04f).toInt().coerceIn(0, w - 1)
+        val x1 = (w * 0.44f).toInt().coerceIn(x0 + 1, w - 1)
+        val y0 = (h * 0.32f).toInt().coerceIn(0, h - 1)
+        val y1 = (h * 0.95f).toInt().coerceIn(y0 + 1, h - 1)
+        val step = 3
+
+        // Coarse grid accumulator to locate peak neutral-disc cell (works anywhere in left zone).
+        val cellPx = (14f * (minOf(w, h) / 288f)).toInt().coerceIn(8, 28)
+        val cols = ((x1 - x0) / cellPx + 1).coerceAtLeast(1)
+        val rows = ((y1 - y0) / cellPx + 1).coerceAtLeast(1)
+        val cellCounts = IntArray(cols * rows)
+
+        var y = y0
+        while (y <= y1) {
+            val rowBase = y.toLong() * stride
+            val cyIdx = ((y - y0) / cellPx).coerceIn(0, rows - 1)
+            var x = x0
+            while (x <= x1) {
+                val idx = rowBase + x.toLong() * pixelStride
+                if (idx >= 0L && idx + 2L < limit) {
+                    val off = idx.toInt()
+                    val r = px(b, off)
+                    val g = px(b, off + 1)
+                    val bl = px(b, off + 2)
+                    if (isKnobNeutralBright(r, g, bl) && r >= 165) {
+                        val cxIdx = ((x - x0) / cellPx).coerceIn(0, cols - 1)
+                        cellCounts[cyIdx * cols + cxIdx]++
+                    }
+                }
+                x += step
+            }
+            y += step
+        }
+
+        // Pick densest 3x3 cell neighborhood to isolate the circular knob disc cleanly.
+        var bestScore = 0
+        var bestCx = -1
+        var bestCy = -1
+        for (ry in 0 until rows) {
+            for (rx in 0 until cols) {
+                var sum = 0
+                for (dy in -1..1) {
+                    val ny = ry + dy
+                    if (ny !in 0 until rows) continue
+                    for (dx in -1..1) {
+                        val nx = rx + dx
+                        if (nx !in 0 until cols) continue
+                        sum += cellCounts[ny * cols + nx]
+                    }
+                }
+                if (sum > bestScore) {
+                    bestScore = sum
+                    bestCx = x0 + rx * cellPx + cellPx / 2
+                    bestCy = y0 + ry * cellPx + cellPx / 2
+                }
+            }
+        }
+        if (bestScore < 18 || bestCx < 0) {
+            antiLatency.recordWork(System.nanoTime() - t0)
+            return null
+        }
+
+        // Refine exact centroid + bounding box around the peak neighborhood.
+        val refineR = (42f * (minOf(w, h) / 288f)).toInt().coerceIn(20, 90)
+        val rx0 = (bestCx - refineR).coerceAtLeast(x0)
+        val rx1 = (bestCx + refineR).coerceAtMost(x1)
+        val ry0 = (bestCy - refineR).coerceAtLeast(y0)
+        val ry1 = (bestCy + refineR).coerceAtMost(y1)
+        var count = 0
+        var sumX = 0L
+        var sumY = 0L
+        var minX = Int.MAX_VALUE
+        var maxX = Int.MIN_VALUE
+        var minY = Int.MAX_VALUE
+        var maxY = Int.MIN_VALUE
+        var ry = ry0
+        while (ry <= ry1) {
+            val rowBase = ry.toLong() * stride
+            var rx = rx0
+            while (rx <= rx1) {
+                val idx = rowBase + rx.toLong() * pixelStride
+                if (idx >= 0L && idx + 2L < limit) {
+                    val off = idx.toInt()
+                    val r = px(b, off)
+                    val g = px(b, off + 1)
+                    val bl = px(b, off + 2)
+                    if (isKnobNeutralBright(r, g, bl) && r >= 160) {
+                        count++
+                        sumX += rx
+                        sumY += ry
+                        if (rx < minX) minX = rx
+                        if (rx > maxX) maxX = rx
+                        if (ry < minY) minY = ry
+                        if (ry > maxY) maxY = ry
+                    }
+                }
+                rx += 2
+            }
+            ry += 2
+        }
+        val spanW = (maxX - minX + 1).toFloat()
+        val spanH = (maxY - minY + 1).toFloat()
+        val minKnobDiam = 24f * (minOf(w, h) / 288f)
+        val maxKnobDiam = 78f * (minOf(w, h) / 288f)
+        if (count < 36 || spanW !in minKnobDiam..maxKnobDiam || spanH !in minKnobDiam..maxKnobDiam) {
+            antiLatency.recordWork(System.nanoTime() - t0)
+            return null
+        }
+        val aspect = minOf(spanW, spanH) / maxOf(spanW, spanH)
+        if (aspect < 0.72f) {
+            antiLatency.recordWork(System.nanoTime() - t0)
+            return null
+        }
+
+        val cx = sumX.toFloat() / count
+        val cy = sumY.toFloat() / count
+        val innerRadius = ((spanW + spanH) * 0.25f)
+        val expectedSamples = (PI.toFloat() * innerRadius * innerRadius / 4f).coerceAtLeast(1f)
+        val fillRatio = (count.toFloat() / expectedSamples).coerceIn(0f, 1f)
+        if (fillRatio < 0.45f) {
+            antiLatency.recordWork(System.nanoTime() - t0)
+            return null
+        }
+
+        // Measure outer dark-translucent halo radius along 8 rays (Narrow / Medium / Wide agnostic).
+        val pitch = com.assistant.vision.PitchColorModel.current()
+        val grassLumRef = if (pitch.isPitchFrame) pitch.grassLum else 110
+        val darkHaloMaxLum = (grassLumRef - 16).coerceIn(45, 110)
+        val maxHaloSearch = (minOf(w, h) * 0.26f).coerceIn(36f, 160f)
+        val rayRadii = FloatArray(8)
+        var validRays = 0
+        for (d in 0 until 8) {
+            val ang = d * PI / 4.0
+            val dx = kotlin.math.cos(ang).toFloat()
+            val dy = kotlin.math.sin(ang).toFloat()
+            var lastHaloDist = 0f
+            var sawDarkHalo = false
+            var nonHaloStreak = 0
+            var dist = innerRadius + 2f
+            while (dist <= maxHaloSearch) {
+                val sx = (cx + dx * dist).toInt()
+                val sy = (cy + dy * dist).toInt()
+                if (sx !in 0 until w || sy !in 0 until h) break
+                val idx = sy.toLong() * stride + sx.toLong() * pixelStride
+                if (idx < 0L || idx + 2L >= limit) break
+                val off = idx.toInt()
+                val r = px(b, off)
+                val g = px(b, off + 1)
+                val bl = px(b, off + 2)
+                val lum = (r * 77 + g * 150 + bl * 29) shr 8
+                val isHaloPx = lum <= darkHaloMaxLum || (abs(r - g) <= 22 && abs(g - bl) <= 22 && lum in 35..145)
+                if (isHaloPx) {
+                    sawDarkHalo = true
+                    lastHaloDist = dist
+                    nonHaloStreak = 0
+                } else if (sawDarkHalo) {
+                    nonHaloStreak++
+                    if (nonHaloStreak >= 3) break
+                } else {
+                    nonHaloStreak++
+                    if (nonHaloStreak >= 4) break
+                }
+                dist += 2f
+            }
+            if (sawDarkHalo && lastHaloDist >= innerRadius + 3f) {
+                rayRadii[validRays++] = lastHaloDist
+            }
+        }
+        val outerHaloRadius = if (validRays >= 4) {
+            java.util.Arrays.sort(rayRadii, 0, validRays)
+            rayRadii[validRays / 2]
+        } else {
+            // Fallback proportional to measured inner knob radius when halo blends on dark settings page
+            (innerRadius * 1.45f).coerceIn(innerRadius + 4f, maxHaloSearch)
+        }
+        val conf = (fillRatio * 0.65f + (validRays / 8f) * 0.35f).coerceIn(0f, 1f)
+        antiLatency.recordWork(System.nanoTime() - t0)
+        return KnobGeometry(
+            centerX = cx,
+            centerY = cy,
+            innerRadiusPx = innerRadius,
+            outerHaloRadiusPx = outerHaloRadius,
+            confidence = conf
+        )
+    }
 
     /**
      * Reads the knob deflection from the frame. centreX/centreY are
@@ -146,7 +372,8 @@ object JoystickKnobReader {
         val scale = minOf(w, h) / 720f
         if (!scale.isFinite() || scale <= 0f) return null
         val knobRadiusPx = KNOB_RADIUS_SOURCE_PX * scale
-        val maxDeflectPx = DispatchBounds.maxDragPx ?: (minOf(w, h) * 0.08f)
+        val maxDeflectPx = (DispatchBounds.maxDragPx ?: (minOf(w, h) * 0.08f))
+            .coerceIn(12f, minOf(w, h) * 0.25f)
         if (!maxDeflectPx.isFinite() || maxDeflectPx <= 0f) return null
         val windowR = knobRadiusPx + maxDeflectPx
         val x0 = maxOf(0, (centreX - windowR).toInt())
@@ -167,7 +394,7 @@ object JoystickKnobReader {
                     val r = px(b, off)
                     val g = px(b, off + 1)
                     val bl = px(b, off + 2)
-                    if (r in KNOB_GREY_MIN..255 && abs(r - g) <= KNOB_ACHROMATIC_TOL && abs(g - bl) <= KNOB_ACHROMATIC_TOL) {
+                    if (isKnobNeutralBright(r, g, bl)) {
                         count++
                         sumX += x
                         sumY += y
@@ -177,9 +404,6 @@ object JoystickKnobReader {
             }
             y += SCAN_STEP_PX
         }
-        // Expected disc samples at the scan step; confidence is the
-        // matched fraction of the disc. A partial disc (knob clipped
-        // by the window edge) scores low and fails the gate.
         val stepArea = (SCAN_STEP_PX * SCAN_STEP_PX).toFloat()
         val expected = (PI.toFloat() * knobRadiusPx * knobRadiusPx / stepArea)
         if (count < MIN_MATCH_SAMPLES || expected <= 0f) return null

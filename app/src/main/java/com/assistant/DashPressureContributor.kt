@@ -94,6 +94,7 @@ import kotlin.math.*
 
 
 object DashPressureContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "DashPressure", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = true, emergencyExempt = false)
     override val engineName = "DashPressure"
     override val capabilities = setOf(EngineCapability.DEFENSE, EngineCapability.MOVEMENT)
 

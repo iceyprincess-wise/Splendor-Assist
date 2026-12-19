@@ -50,6 +50,7 @@ data class DribbleDecision(
 )
 
 object DribbleEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "DribbleEngine")
 
     /** Inside this, a defender can tackle the carrier. */
     const val TACKLE_RADIUS_FRACTION_OF_HEIGHT = 0.08f

@@ -6,6 +6,7 @@ import android.os.PerformanceHintManager
 import android.os.Process
 
 object PerformanceHintEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "PerformanceHintEngine")
     @Volatile private var captureActive = false
     private var session: PerformanceHintManager.Session? = null
     private var sessionThreadId = -1

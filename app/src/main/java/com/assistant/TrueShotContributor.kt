@@ -8,6 +8,7 @@ import com.assistant.runtime.GameplayContributor
 import com.assistant.runtime.RuntimeFrame
 
 object TrueShotContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "TrueShot", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = false, emergencyExempt = false)
     override val engineName = "TrueShot"
     override val capabilities = setOf(EngineCapability.ATTACK)
     // No68-F-D10: trusted implies enabled (RuntimeFrame.trusted requires

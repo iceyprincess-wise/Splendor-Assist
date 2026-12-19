@@ -94,6 +94,12 @@ import kotlin.math.*
 
 
 object ConAIEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "ConAIEngine",
+        maxFrameAgeMs = 140L,
+        maxComputeBudgetMs = 2f
+    )
+
     private val metaDecisions = AtomicLong(0L)
     private val metaOverrides = AtomicLong(0L)
 

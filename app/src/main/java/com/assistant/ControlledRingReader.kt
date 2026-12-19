@@ -130,10 +130,17 @@ object ControlledRingReader {
     // (Fix 1): a new failure cause logs once, recovery resets it.
     private var ringNativeFailureCause: String? = null
 
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "ControlledRingReader",
+        maxFrameAgeMs = 130L,
+        maxComputeBudgetMs = 4f
+    )
+
     private const val SCAN_STEP_PX = 2
     private const val MIN_ROW_SPAN_PX = 14
     private const val MIN_ROW_MATCH = 3
     private const val MAX_ROW_GAP = 2
+    private const val MAX_RUN_GAP_PX = 40
 
     private fun px(b: ByteBuffer, idx: Int): Int = b.get(idx).toInt() and 0xFF
 
@@ -144,6 +151,170 @@ object ControlledRingReader {
     private fun isPale(r: Int, g: Int, bl: Int): Boolean =
         r >= PALE_RED_MIN && g >= PALE_GREEN_MIN && bl >= PALE_BLUE_MIN &&
             g - r >= PALE_GREEN_MINUS_RED && g - bl >= PALE_GREEN_MINUS_BLUE
+
+    private fun isCursorCyan(r: Int, g: Int, bl: Int): Boolean =
+        g >= 185 && bl >= 180 && r <= 105 && g - r >= 90 && bl - r >= 85
+
+    /**
+     * Extracts the densest contiguous horizontal run (gap <= MAX_RUN_GAP_PX) in one row,
+     * preventing a stray cyan/pale pixel elsewhere on the scanline from stretching span > 60px
+     * and discarding the real controlled-player ring.
+     */
+    private fun extractBestRowRun(
+        b: ByteBuffer,
+        w: Int,
+        y: Int,
+        stride: Int,
+        pixelStride: Int,
+        ri: Int,
+        rowMinX: IntArray,
+        rowMaxX: IntArray,
+        rowCyan: IntArray,
+        rowPale: IntArray,
+        rowCounting: BooleanArray
+    ) {
+        val limit = b.limit()
+        val rowBase = y.toLong() * stride
+        var curMin = Int.MAX_VALUE
+        var curMax = Int.MIN_VALUE
+        var curCyan = 0
+        var curPale = 0
+        var bestMin = Int.MAX_VALUE
+        var bestMax = Int.MIN_VALUE
+        var bestCyan = 0
+        var bestPale = 0
+
+        fun finishRun() {
+            if (curMin == Int.MAX_VALUE) return
+            val span = curMax - curMin + 1
+            val cnt = curCyan + curPale
+            if (span <= RING_MAX_WIDTH_PX.toInt() + 6 && cnt > (bestCyan + bestPale)) {
+                bestMin = curMin; bestMax = curMax; bestCyan = curCyan; bestPale = curPale
+            }
+            curMin = Int.MAX_VALUE; curMax = Int.MIN_VALUE; curCyan = 0; curPale = 0
+        }
+
+        var x = 0
+        while (x < w) {
+            val idx = rowBase + x.toLong() * pixelStride
+            if (idx >= 0L && idx + 2L < limit) {
+                val off = idx.toInt()
+                val r = px(b, off)
+                val g = px(b, off + 1)
+                val bl = px(b, off + 2)
+                val cyan = isCyan(r, g, bl)
+                val pale = !cyan && isPale(r, g, bl)
+                if (cyan || pale) {
+                    if (curMax != Int.MIN_VALUE && x - curMax > MAX_RUN_GAP_PX) {
+                        finishRun()
+                    }
+                    if (curMin == Int.MAX_VALUE) curMin = x
+                    curMax = x
+                    if (cyan) curCyan++ else curPale++
+                }
+            }
+            x += SCAN_STEP_PX
+        }
+        finishRun()
+        rowMinX[ri] = bestMin
+        rowMaxX[ri] = bestMax
+        rowCyan[ri] = bestCyan
+        rowPale[ri] = bestPale
+        val span = if (bestMin == Int.MAX_VALUE) 0 else bestMax - bestMin + 1
+        rowCounting[ri] = span in MIN_ROW_SPAN_PX..(RING_MAX_WIDTH_PX.toInt() + 6) && (bestCyan + bestPale) >= MIN_ROW_MATCH
+    }
+
+    /**
+     * Lightweight fallback when the feet ring is occluded: locates the compact bright-cyan
+     * controlled-player indicator triangle floating above the controlled player's head
+     * (measured tip RGB ~(10,239,244)) and projects down to the player center.
+     */
+    private fun detectCursorTriangleFallback(
+        b: ByteBuffer,
+        w: Int,
+        h: Int,
+        stride: Int,
+        pixelStride: Int
+    ): RingRead? {
+        if (w < 160 || h < 100) return null
+        val limit = b.limit()
+        val yStart = (h * 0.12f).toInt()
+        val yEnd = (h * 0.78f).toInt()
+        val xStart = (w * 0.04f).toInt()
+        val xEnd = (w * 0.96f).toInt()
+        var bestCount = 0
+        var bestCx = 0f
+        var bestCy = 0f
+        var bestW = 0f
+        var bestH = 0f
+
+        var y = yStart
+        while (y < yEnd) {
+            val rowBase = y.toLong() * stride
+            var x = xStart
+            while (x < xEnd) {
+                val idx = rowBase + x.toLong() * pixelStride
+                if (idx >= 0L && idx + 2L < limit) {
+                    val off = idx.toInt()
+                    if (isCursorCyan(px(b, off), px(b, off + 1), px(b, off + 2))) {
+                        // Measure compact local cluster around seed
+                        val rx0 = (x - 10).coerceAtLeast(xStart)
+                        val rx1 = (x + 10).coerceAtMost(xEnd - 1)
+                        val ry0 = (y - 6).coerceAtLeast(yStart)
+                        val ry1 = (y + 10).coerceAtMost(yEnd - 1)
+                        var cnt = 0; var sx = 0L; var sy = 0L
+                        var minX = Int.MAX_VALUE; var maxX = Int.MIN_VALUE
+                        var minY = Int.MAX_VALUE; var maxY = Int.MIN_VALUE
+                        var yy = ry0
+                        while (yy <= ry1) {
+                            val rBase = yy.toLong() * stride
+                            var xx = rx0
+                            while (xx <= rx1) {
+                                val ii = rBase + xx.toLong() * pixelStride
+                                if (ii >= 0L && ii + 2L < limit) {
+                                    val oo = ii.toInt()
+                                    if (isCursorCyan(px(b, oo), px(b, oo + 1), px(b, oo + 2))) {
+                                        cnt++; sx += xx; sy += yy
+                                        if (xx < minX) minX = xx; if (xx > maxX) maxX = xx
+                                        if (yy < minY) minY = yy; if (yy > maxY) maxY = yy
+                                    }
+                                }
+                                xx += 2
+                            }
+                            yy += 2
+                        }
+                        val cw = (maxX - minX + 1).toFloat()
+                        val ch = (maxY - minY + 1).toFloat()
+                        if (cnt in 4..48 && cw in 3f..18f && ch in 3f..16f && cnt > bestCount) {
+                            bestCount = cnt
+                            bestCx = sx.toFloat() / cnt
+                            bestCy = sy.toFloat() / cnt
+                            bestW = cw
+                            bestH = ch
+                        }
+                        x += 12
+                        continue
+                    }
+                }
+                x += 3
+            }
+            y += 3
+        }
+        if (bestCount < 4) return null
+        // Cursor triangle floats ~8.5% of frame height above the player torso/feet center.
+        val projectedY = (bestCy + h * 0.085f).coerceIn(0f, (h - 1).toFloat())
+        return RingRead(
+            centerX = bestCx,
+            centerY = projectedY,
+            state = RingState.PALE,
+            confidence = (bestCount / 16f).coerceIn(0.45f, 0.75f),
+            width = bestW,
+            height = bestH,
+            aspect = (bestH / bestW.coerceAtLeast(1f)).coerceIn(0.2f, 1.5f),
+            density = 0.45f,
+            matchedCount = bestCount
+        )
+    }
 
     /**
      * Reads the controlled-player ring from the live frame. Returns
@@ -167,6 +338,7 @@ object ControlledRingReader {
         pixelStride: Int
     ): RingRead? {
         if (w <= 0 || h <= 0 || stride <= 0 || pixelStride < 3) return null
+        val t0 = System.nanoTime()
         val rowCount = (h + SCAN_STEP_PX - 1) / SCAN_STEP_PX
         if (rowCount <= 0) return null
         if (cachedRowCount != rowCount) {
@@ -211,34 +383,27 @@ object ControlledRingReader {
         } else {
             ringNativeFailureCause = null
         }
-        var ri = 0
-        var y = 0
-        while (y < h && !nativeOk) {
-            var x = 0
-            while (x < w) {
-                val idx = y.toLong() * stride + x.toLong() * pixelStride
-                if (idx >= 0 && idx + 2 < b.limit()) {
-                    val off = idx.toInt()
-                    val r = px(b, off)
-                    val g = px(b, off + 1)
-                    val bl = px(b, off + 2)
-                    if (isCyan(r, g, bl)) {
-                        rowCyan[ri]++
-                        if (x < rowMinX[ri]) rowMinX[ri] = x
-                        if (x > rowMaxX[ri]) rowMaxX[ri] = x
-                    } else if (isPale(r, g, bl)) {
-                        rowPale[ri]++
-                        if (x < rowMinX[ri]) rowMinX[ri] = x
-                        if (x > rowMaxX[ri]) rowMaxX[ri] = x
+
+        if (nativeOk) {
+            // Repair only rows contaminated by a distant stray pixel across the same scanline.
+            for (i in 0 until rowCount) {
+                if (rowCounting[i] && rowMinX[i] != Int.MAX_VALUE) {
+                    val span = rowMaxX[i] - rowMinX[i] + 1
+                    if (span > RING_MAX_WIDTH_PX.toInt()) {
+                        extractBestRowRun(b, w, i * SCAN_STEP_PX, stride, pixelStride, i, rowMinX, rowMaxX, rowCyan, rowPale, rowCounting)
                     }
                 }
-                x += SCAN_STEP_PX
             }
-            val span = if (rowMinX[ri] == Int.MAX_VALUE) 0 else rowMaxX[ri] - rowMinX[ri] + 1
-            rowCounting[ri] = span >= MIN_ROW_SPAN_PX && rowCyan[ri] + rowPale[ri] >= MIN_ROW_MATCH
-            ri++
-            y += SCAN_STEP_PX
+        } else {
+            var ri = 0
+            var y = 0
+            while (y < h) {
+                extractBestRowRun(b, w, y, stride, pixelStride, ri, rowMinX, rowMaxX, rowCyan, rowPale, rowCounting)
+                ri++
+                y += SCAN_STEP_PX
+            }
         }
+
         var best: RingRead? = null
         var bandFirst = -1
         var bandLast = -1
@@ -263,6 +428,11 @@ object ControlledRingReader {
             }
         }
         flushBand()
+
+        if (best == null && com.assistant.vision.PitchColorModel.current().isPitchFrame) {
+            best = detectCursorTriangleFallback(b, w, h, stride, pixelStride)
+        }
+
         best?.let {
             val nowMs = System.currentTimeMillis()
             if (nowMs - lastRingLogMs >= 2_000L) {
@@ -277,6 +447,7 @@ object ControlledRingReader {
                 }
             }
         }
+        antiLatency.recordWork(System.nanoTime() - t0)
         return best
     }
 
@@ -343,14 +514,9 @@ object ControlledRingReader {
     }
 
     /**
-     * Merges a ring read into the player detections, replicating the
-     * NMS hand-off the retired branch relied on: if a USER detection
-     * already sits within the merge radius of the ring centre, it
-     * IS the controlled player — set its flag and emit nothing new.
-     * Otherwise append exactly one USER detection at the ring centre
-     * with the flag set. A null ring leaves the result untouched
-     * (fail-open). The merge radius is PlayerDetector's NMS radius
-     * (captureHeight * 0.025, clamped 3..12).
+     * Merges a ring read into the player detections using an anisotropic torso-above-feet window:
+     * in match camera perspective the jersey centroid sits 8-26 px ABOVE the feet ring, so an
+     * isotropic 7 px circle missed the player torso and spawned duplicate tracks.
      */
     fun mergeInto(
         result: PlayerDetectionResult,
@@ -358,17 +524,26 @@ object ControlledRingReader {
         captureHeight: Float
     ): PlayerDetectionResult {
         if (ring == null) return result
-        val radius = (captureHeight * 0.025f).coerceIn(3f, 12f)
-        val nearest = result.detections
-            .filter { it.isUserTeam }
-            .minByOrNull { (it.x - ring.centerX) * (it.x - ring.centerX) + (it.y - ring.centerY) * (it.y - ring.centerY) }
-        if (nearest != null) {
-            val dx = nearest.x - ring.centerX
-            val dy = nearest.y - ring.centerY
-            if (dx * dx + dy * dy < radius * radius) {
-                nearest.isControlled = true
-                return result
+        val rx = (captureHeight * 0.045f).coerceIn(8f, 16f)
+        val ryUp = (captureHeight * 0.095f).coerceIn(14f, 30f)
+        val ryDown = (captureHeight * 0.035f).coerceIn(6f, 12f)
+        var bestMatch: PlayerDetection? = null
+        var bestNormDistSq = Float.MAX_VALUE
+        for (i in 0 until result.detections.size) {
+            val d = result.detections[i]
+            if (!d.isUserTeam) continue
+            val dx = d.x - ring.centerX
+            val dy = d.y - ring.centerY
+            val ry = if (dy < 0f) ryUp else ryDown
+            val ndSq = (dx / rx) * (dx / rx) + (dy / ry) * (dy / ry)
+            if (ndSq <= 1f && ndSq < bestNormDistSq) {
+                bestNormDistSq = ndSq
+                bestMatch = d
             }
+        }
+        if (bestMatch != null) {
+            bestMatch.isControlled = true
+            return result
         }
         return result.copy(
             detections = result.detections + PlayerDetection(

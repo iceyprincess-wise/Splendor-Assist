@@ -71,6 +71,7 @@ data class GoalPostCalibration(
 )
 
 object GoalPostCalibrationEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "GoalPostCalibrationEngine")
 
     @Volatile private var latestCalibration = GoalPostCalibration(valid = false)
     @Volatile private var lastLogMs: Long = 0L

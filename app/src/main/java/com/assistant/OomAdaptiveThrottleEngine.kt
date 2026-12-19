@@ -5,6 +5,7 @@ import com.assistant.diagnostic.AdapterSignalBus
 import com.assistant.diagnostic.RuntimeLogger
 
 object OomAdaptiveThrottleEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "OomAdaptiveThrottleEngine")
 
     // CAPTUREFIX-1 (detector correction): adj is PROCESS-level, set by
     // ActivityManager from process state. 200 is the NORMAL level for a

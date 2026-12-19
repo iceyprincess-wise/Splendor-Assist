@@ -1,6 +1,7 @@
 package com.assistant
 
 object VisionPreprocessor {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "VisionPreprocessor")
     // Pre-allocate output buffer for zero-alloc JNI crossing: 8 ints per blob, max 10000 blobs
     private val nativeBlobBuffer = IntArray(80000)
     private val blobPool = Array(10000) { ConnectedComponentEngine.Blob(0, 0, 0, 0, 0, 0f, 0f, 0f) }

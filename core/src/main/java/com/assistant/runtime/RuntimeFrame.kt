@@ -438,14 +438,14 @@ data class RuntimeFrame(
      * alternation cannot identify the arrow man from the frame.
      * Reader (once live): PlayerSwitchContributor / marking 2v1 logic.
      */
-    val switchCandidateId: Int = -1
+    val switchCandidateId: Int = -1,
+    /** Live lock-free latency snapshot published by AntiLatencyHub for every engine consuming this frame. */
+    val latency: com.assistant.latency.LatencySnapshot = com.assistant.latency.AntiLatencyHub.current()
 ) {
-    // RF-D1/RF-D2: the old gate trusted a frame with a 0x0 capture size
-    // (reachable before the camera profile populates), a confidence above
-    // 1, a NaN entity, or NaN goal coords on a detected goal. Timestamps
-    // stay unchecked on purpose: 0 reads as ancient and stale-rejects,
-    // which is the safe direction.
-    val trusted: Boolean get() = enabled && confidence.isFinite() && confidence > 0f && confidence <= 1f &&
+    // RF-D1/RF-D2: computed ONCE at frame construction (was a getter recomputed ~105x/frame across
+    // all contributors and loops). Every field here is immutable, so caching eliminates thousands of
+    // entity-list scans per second with identical semantics.
+    val trusted: Boolean = enabled && confidence.isFinite() && confidence > 0f && confidence <= 1f &&
         ballX.isFinite() && ballY.isFinite() && ballVelocityX.isFinite() &&
         ballVelocityY.isFinite() && opticalVariance.isFinite() &&
         captureWidth.isFinite() && captureWidth > 0f &&
@@ -496,7 +496,9 @@ data class EngineContribution(
      * already taken on this class by PassMode (the hybrid pass
      * mode); a second `mode` parameter would not compile.
      */
-    val defenseMode: DefenseMode = DefenseMode.HOLD
+    val defenseMode: DefenseMode = DefenseMode.HOLD,
+    /** True when the producing engine already applied latency compensation so RDL/terminal skips double-stretching. */
+    val latencyCompensated: Boolean = false
 ) {
     val weight: Float
         get() = authority.coerceIn(0f, 1f) * confidence.coerceIn(0f, 1f)
@@ -506,6 +508,9 @@ data class EngineContribution(
 interface GameplayContributor {
     // SPLENDOR_V43_FAST_GATE: O(1) early culling to prevent heavy math on discarded frames
     fun fastGate(frame: RuntimeFrame): Boolean = true
+    /** Per-engine AntiLatency cleansing configuration wired automatically into AntiLatencyHub. */
+    val antiLatency: com.assistant.latency.EngineAntiLatency
+        get() = com.assistant.latency.AntiLatencyHub.forEngine(engineName)
     val engineName: String
     val capabilities: Set<EngineCapability>
     fun initialize() {}

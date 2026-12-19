@@ -84,6 +84,7 @@ data class OverloadPlan(
 )
 
 object OverloadMarkingEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "OverloadMarkingEngine")
 
     /** The overload target must be this close to our goal to be worth 2 men. */
     const val THREAT_RADIUS_FRACTION_OF_WIDTH = 0.40f

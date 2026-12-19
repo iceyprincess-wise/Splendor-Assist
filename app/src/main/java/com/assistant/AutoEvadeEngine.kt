@@ -94,6 +94,7 @@ import kotlin.math.sin
 
 
 class AutoEvadeEngine() {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "AutoEvadeEngine")
 
     companion object {
         @Volatile

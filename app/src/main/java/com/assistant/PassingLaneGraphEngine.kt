@@ -3,6 +3,7 @@ package com.assistant
 import kotlin.math.sqrt
 
 object PassingLaneGraphEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "PassingLaneGraphEngine")
 
     fun build(
         scene: SceneSnapshot,

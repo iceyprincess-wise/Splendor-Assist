@@ -96,15 +96,21 @@ import com.assistant.diagnostic.RuntimeLogger
 
 object BallDetector {
 
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "BallDetector",
+        maxFrameAgeMs = 120L,
+        maxComputeBudgetMs = 1f
+    )
+
     private const val MIN_CANDIDATE_CONFIDENCE = 0.12f
     private const val COAST_FRAMES = 4  // PHASE4: 15fps — 6 frames=400ms coast too long; 4=266ms
 
-    private var lastBallX = 0f
-    private var lastBallY = 0f
-    private var lastConfidence = 0f
+    @Volatile private var lastBallX = 0f
+    @Volatile private var lastBallY = 0f
+    @Volatile private var lastConfidence = 0f
 
-    private var initialized = false
-    private var lostFrames = 0
+    @Volatile private var initialized = false
+    @Volatile private var lostFrames = 0
 
     /**
      * Resets the smoothed ball state and the coast counter so unit tests

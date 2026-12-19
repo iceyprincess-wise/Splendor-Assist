@@ -36,6 +36,12 @@ import kotlin.math.*
  */
 object OpponentPassLaneEngine {
 
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "OpponentPassLaneEngine",
+        maxFrameAgeMs = 120L,
+        maxComputeBudgetMs = 2f
+    )
+
     // The same physical estimates DefenderInterceptionPredictionEngine
     // uses. Its constants are ESTIMATES, accuracy UNVERIFIED (6d note)
     // — reused here, never re-tuned: average pass velocity, defender
@@ -103,11 +109,8 @@ object OpponentPassLaneEngine {
         val ballSpeed = ESTIMATED_BALL_SPEED_PX_PER_SEC * speedScale
         val defSpeed = DEFENDER_MAX_SPEED_PX_PER_SEC * speedScale
         val movingSpeed = MOVING_SPEED_PX_PER_SEC * speedScale
-        // Embedded per-engine latency lead: under pipeline/server delay, project
-        // the receiver run further ahead so the pre-move lands on time.
-        val pulseLeadSec = try {
-            RuntimePulseEngine.snapshot().forwardLeadMs.coerceIn(0L, 120L) / 1000f
-        } catch (_: Throwable) { 0f }
+        // Single-budget de-stacked lead via AntiLatencyHub (never double-leads FrameAssembler).
+        val pulseLeadSec = antiLatency.computeLeadSeconds()
         val predictionSec = RECEIVER_PREDICTION_SEC + pulseLeadSec
 
         val result = ArrayList<LaneIntercept>(receivers.size)

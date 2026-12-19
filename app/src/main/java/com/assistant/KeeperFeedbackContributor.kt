@@ -10,6 +10,15 @@ import com.assistant.runtime.RuntimeFrame
 object KeeperFeedbackContributor : GameplayContributor {
     override val engineName = "KeeperFeedback"
     override val capabilities = setOf(EngineCapability.KEEPER, EngineCapability.DEFENSE)
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "KeeperFeedback",
+        maxFrameAgeMs = 115L,
+        maxComputeBudgetMs = 2f,
+        emergencyExempt = true
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && !frame.hasBall && (frame.ballX > 0f || frame.ballY > 0f)
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || frame.hasBall) return null

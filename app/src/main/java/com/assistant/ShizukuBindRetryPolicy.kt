@@ -46,6 +46,7 @@ class ShizukuBindRetryPolicy(
     private val attemptCooldownMs: Long = DEFAULT_ATTEMPT_COOLDOWN_MS,
     private val parkProbeIntervalMs: Long = DEFAULT_PARK_PROBE_INTERVAL_MS
 ) {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ShizukuBindRetryPolicy")
     companion object {
         /** Attempts at the 5 s cooldown before parking (~60 s of trying). */
         const val DEFAULT_MAX_ATTEMPTS_BEFORE_PARK = 12

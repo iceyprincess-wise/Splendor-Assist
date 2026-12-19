@@ -96,6 +96,15 @@ import kotlin.math.hypot
 object ForwardRunContributor : GameplayContributor {
     override val engineName = "ForwardRun"
     override val capabilities = setOf(EngineCapability.MOVEMENT, EngineCapability.ATTACK)
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "ForwardRun",
+        maxFrameAgeMs = 120L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = true
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && frame.hasBall && frame.viableLaneCount > 0
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || !frame.hasBall) return null
         // Without a viable lane, passTargetX/Y = 0 → hypot(0-ballX, 0-ballY) is

@@ -451,11 +451,31 @@ object PhysicalTouchGeteventPoller {
                         com.assistant.diagnostic.RuntimeLogger.log("GETEVENT first-raw device=$device line=[$first]", "SMART_ASSIST")
                     } catch (_: Throwable) { }
                 }
+                var fallbackFingers = 0
                 for (line in r.stdout.lines()) {
-                    when (parsePollLine(line)) {
-                        PollTouch.DOWN -> PhysicalTouchState.onGeteventDown()
-                        PollTouch.UP -> PhysicalTouchState.onGeteventUp()
-                        null -> { }
+                    if (line.contains("BTN_TOUCH")) {
+                        if (line.contains(" DOWN") || line.contains(" 00000001")) {
+                            fallbackFingers = maxOf(1, fallbackFingers)
+                            PhysicalTouchState.onGeteventDown()
+                        } else if (line.contains(" UP") || line.contains(" 00000000")) {
+                            fallbackFingers = 0
+                            PhysicalTouchState.onGeteventUp()
+                        }
+                    } else if (line.contains("ABS_MT_TRACKING_ID")) {
+                        when (parsePollLine(line)) {
+                            PollTouch.DOWN -> {
+                                fallbackFingers++
+                                PhysicalTouchState.onGeteventDown()
+                            }
+                            PollTouch.UP -> {
+                                fallbackFingers = (fallbackFingers - 1).coerceAtLeast(0)
+                                if (fallbackFingers == 0) PhysicalTouchState.onGeteventUp()
+                            }
+                            null -> { }
+                        }
+                    } else if (line.contains("ABS_MT_POSITION_X")) {
+                        if (fallbackFingers == 0) fallbackFingers = 1
+                        PhysicalTouchState.onGeteventDown()
                     }
                 }
             } catch (_: InterruptedException) { return }

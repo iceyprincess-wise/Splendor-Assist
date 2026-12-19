@@ -41,6 +41,12 @@ import com.assistant.runtime.RuntimeFrame
  */
 object ThroughPassSanitizerGateway {
 
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "ThroughPassSanitizerGateway",
+        maxFrameAgeMs = 115L,
+        maxComputeBudgetMs = 2f
+    )
+
     /** A press candidate older than this is not Ed's current press. */
     const val CANDIDATE_FRESH_MS = 250L
 
@@ -77,6 +83,8 @@ object ThroughPassSanitizerGateway {
     fun maybeSanitize(frame: RuntimeFrame, nowMs: Long = System.currentTimeMillis()): Boolean {
         if (!frame.trusted) return false
         if (!frame.throughPressed || !frame.throughLaneViable || !frame.hasBall) return false
+        if (PhysicalTouchState.isDown(nowMs)) return false
+        if (antiLatency.shouldSkipForLatency(frame.capturedAtNanos)) return false
         val candidateMs = ControlMappingTrainer.lastThroughPressMs()
         if (candidateMs <= 0L || candidateMs == lastSanitizedCandidateMs) return false
         if (nowMs - candidateMs > CANDIDATE_FRESH_MS) return false
@@ -121,7 +129,9 @@ object ThroughPassSanitizerGateway {
                 nearestDefenderX = defender.x,
                 nearestDefenderY = defender.y,
                 leadX = frame.throughLeadX,
-                leadY = frame.throughLeadY
+                leadY = frame.throughLeadY,
+                carrierX = frame.ballX,
+                carrierY = frame.ballY
             )
         } catch (_: Throwable) { false }
         if (ok) {

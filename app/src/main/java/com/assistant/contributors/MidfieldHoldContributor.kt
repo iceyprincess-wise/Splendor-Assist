@@ -83,6 +83,7 @@ import com.assistant.runtime.*
  * precedent).
  */
 object MidfieldHoldContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "MidfieldHold", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = true, emergencyExempt = false)
     override val engineName = "MidfieldHold"
     override val capabilities = setOf(EngineCapability.DEFENSE)
 

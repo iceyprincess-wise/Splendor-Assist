@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class AccessibilitySurvivalEngine private constructor(
     contextParam: Context?
 ) {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "AccessibilitySurvivalEngine")
     private var applicationContext: Context? = contextParam?.applicationContext
     companion object {
         private const val TAG = "SurvivalEngine"

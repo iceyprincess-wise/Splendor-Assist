@@ -59,14 +59,17 @@ object ShellInputBackend {
      */
     const val EVIDENCE_SHELL_EXIT_0_WEAK = "SHELL_EXIT_0_WEAK"
 
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "ShellInputBackend",
+        maxFrameAgeMs = 150L,
+        maxComputeBudgetMs = 40f,
+        emergencyExempt = true
+    )
+
     private const val TAG = "ShellInputBackend"
-
-    /** Bound for one `input` call: worst observed 367ms cold + margin. */
-    private const val INPUT_TIMEOUT_MS = 2_000L
-
-    /** Bound for waiting on the daemon shell service to connect. */
-    private const val BIND_WAIT_MS = 250L
-    private const val BIND_POLL_MS = 10L
+    private const val INPUT_TIMEOUT_MS = 450L
+    private const val BIND_WAIT_MS = 100L
+    private const val BIND_POLL_MS = 8L
 
     data class ShellDispatchResult(
         val ok: Boolean,

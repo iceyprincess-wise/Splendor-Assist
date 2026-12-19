@@ -3,6 +3,7 @@ package com.assistant
 import kotlin.math.abs
 
 object OverloadPlaystyleEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "OverloadPlaystyleEngine")
 
     private val DEFAULT_PITCH_W get() = com.assistant.vision.CameraProfile.captureWidthOrFallback()
     private val DEFAULT_PITCH_H get() = com.assistant.vision.CameraProfile.captureHeightOrFallback()

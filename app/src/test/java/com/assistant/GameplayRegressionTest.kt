@@ -145,7 +145,7 @@ class GameplayRegressionTest {
         val f = frame().copy(hasBall = true, ownerId = 1, entities = listOf(passer, receiver, opponent))
         assertNull(LaserPassDirectorEngine().contribute(f))
         val c = LaserPassDirectorEngine().contribute(f.copy(entities = listOf(passer, receiver, opponent.copy(y = 120f))))!!
-        assertEquals(200f, c.targetX); assertEquals(1, c.controlSlot)
+        assertEquals(200f, c.targetX); assertEquals(3, c.controlSlot)
     }
     @Test fun finisherAimsAwayFromObservedKeeperAndRequiresVisibleGoal() {
         val f = frame().copy(hasBall = true, ownerId = 1, goalDetected = true,

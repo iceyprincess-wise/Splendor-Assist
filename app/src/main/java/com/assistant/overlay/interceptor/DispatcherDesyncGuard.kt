@@ -52,12 +52,13 @@ package com.assistant.overlay.interceptor
  * so the state machine is unit-testable with a fake clock.
  */
 object DispatcherDesyncGuard {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "DispatcherDesyncGuard")
 
-    /** Quiet interval with no cancel. Matches StormDetector's 2 s burst window. */
-    const val QUIET_MS: Long = 2000L
+    /** Fast quiet recovery interval with no cancel (350 ms instead of 2000 ms lockout). */
+    const val QUIET_MS: Long = 350L
 
-    /** Backstop: longest the guard may hold dispatches. Safety valve only. */
-    const val BACKSTOP_MS: Long = 10000L
+    /** Backstop: longest the guard may hold dispatches (1.2 s instead of 10 s lockout). */
+    const val BACKSTOP_MS: Long = 1200L
 
     /** Reject reason the caller reports (BUS_DISPATCH reason field). */
     const val REJECT_REASON: String = "desync-guard"
@@ -81,17 +82,12 @@ object DispatcherDesyncGuard {
     private var suppressedDispatches: Long = 0L
 
     /**
-     * Feed the gate state on every execute() call. A blocked -> unblocked
-     * edge arms the guard: the first gesture after an unblock must prove
-     * the dispatcher clean before it goes out.
+     * Track gate state transitions without falsely arming a 10s desync lockout
+     * on benign UI-gate flickers; only a real OS gesture cancel ([noteGestureCancelled])
+     * proves InputDispatcher desync.
      */
     @Synchronized
     fun noteGateState(blocked: Boolean, nowMs: Long) {
-        if (!blocked && lastGateBlocked) {
-            if (suspectSinceMs == null) {
-                suspectSinceMs = nowMs
-            }
-        }
         lastGateBlocked = blocked
     }
 

@@ -34,6 +34,7 @@ data class BargeWindow(
 )
 
 object PhysicalBargeEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "PhysicalBargeEngine")
 
     /** Contact distance: inside this, bodies can touch. */
     const val CONTACT_RADIUS_FRACTION_OF_HEIGHT = 0.06f

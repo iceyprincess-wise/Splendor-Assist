@@ -1,6 +1,7 @@
 package com.assistant.overlay.interceptor
 
 object PanicSaveEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "PanicSaveEngine")
 
     fun shouldPanic(
         decision: ThreatDecision

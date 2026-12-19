@@ -4,6 +4,7 @@ import kotlin.math.*
 import kotlin.math.hypot
 
 object SharpTouchTimingEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "SharpTouchTimingEngine")
 
     // No68-I-D14: MIN_SWEET_SPOT_PX (18f) deleted — the old band treated a
     // ball closer than 18 px as worse than the 18-38 px band. A ball already

@@ -21,6 +21,7 @@ import kotlin.math.hypot
  * double-claiming point-blank situations that are really shots.
  */
 object CrossDeliveryContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CrossDelivery", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = false, emergencyExempt = false)
     override val engineName = "CrossDelivery"
     override val capabilities = setOf(EngineCapability.ATTACK, EngineCapability.PASSING)
 

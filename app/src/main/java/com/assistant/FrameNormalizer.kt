@@ -5,6 +5,7 @@ package com.assistant
 import java.nio.ByteBuffer
 
 object FrameNormalizer {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "FrameNormalizer")
 
     data class FrameMetadata(
         // Letter F (item 19): deltaNanos deleted — PROVEN zero readers

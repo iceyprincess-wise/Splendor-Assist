@@ -7,6 +7,7 @@ import java.io.BufferedReader
 import java.io.FileReader
 
 object TouchQualityEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "TouchQualityEngine")
 
     private const val POLL_MS = 500L
     private const val STALL_THRESHOLD_CYCLES = 2 // 2 cycles * 500ms = 1000ms max touch unresponsiveness

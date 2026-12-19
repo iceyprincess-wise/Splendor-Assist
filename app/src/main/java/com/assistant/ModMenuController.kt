@@ -30,6 +30,7 @@ import com.assistant.diagnostic.InAppLiveDisplay
 import com.assistant.diagnostic.RuntimeLogger
 
 class ModMenuController(private val context: Context) {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ModMenuController")
 
     private val fpsPreferences by lazy { context.getSharedPreferences("splendor_capture", Context.MODE_PRIVATE) }
 

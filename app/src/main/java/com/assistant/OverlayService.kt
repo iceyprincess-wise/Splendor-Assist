@@ -105,6 +105,23 @@ class OverlayService : Service(), ComponentCallbacks2 {
         fun captureState(): CaptureState =
             instance?.readCaptureState() ?: CaptureState.IDLE
 
+        val antiLatency = com.assistant.latency.EngineAntiLatency(
+            engineName = "OverlayService",
+            maxFrameAgeMs = 185L,
+            maxComputeBudgetMs = 25f,
+            emergencyExempt = true
+        )
+
+        /**
+         * Proactively releases non-essential heavy native allocations (ML Kit OCR recognizer,
+         * reusable OCR bitmap, pooled OCR snapshots) when DeathWatch / OS detects PRESSURE (1)
+         * or CRITICAL (2) memory before HyperOS LMK can SIGKILL the process.
+         */
+        @JvmStatic
+        fun shedMemoryLoad(tier: Int) {
+            try { instance?.shedMemoryLoadImpl(tier) } catch (_: Throwable) {}
+        }
+
         // CAPTUREAUTHORITY (Phase 2, piece 2): backend-3 entry point. A
         // screencap frame (already decoded to RGBA bytes) enters the SAME
         // vision coroutine as a MediaProjection frame. Returns false when
@@ -290,7 +307,43 @@ class OverlayService : Service(), ComponentCallbacks2 {
     private val RECREATE_COOLDOWN_MS = 15_000L
     private var reusableBitmap: Bitmap? = null
     private val taskExecutionLock = ReentrantLock()
-    private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private val recognizerLock = Any()
+    @Volatile private var recognizer: com.google.mlkit.vision.text.TextRecognizer? = null
+
+    private fun acquireRecognizer(): com.google.mlkit.vision.text.TextRecognizer {
+        val current = recognizer
+        if (current != null) return current
+        return synchronized(recognizerLock) {
+            recognizer ?: TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).also {
+                recognizer = it
+            }
+        }
+    }
+
+    private fun releaseRecognizerIfIdle() {
+        if (ocrInFlight.get()) return
+        val toClose = synchronized(recognizerLock) {
+            if (ocrInFlight.get()) null else recognizer.also { recognizer = null }
+        }
+        if (toClose != null) {
+            try { toClose.close() } catch (_: Throwable) {}
+        }
+    }
+
+    internal fun shedMemoryLoadImpl(tier: Int) {
+        if (tier < RuntimePulseEngine.MEMORY_PRESSURE) return
+        releaseRecognizerIfIdle()
+        if (taskExecutionLock.tryLock()) {
+            try {
+                reusableBitmap?.recycle()
+                reusableBitmap = null
+            } finally {
+                taskExecutionLock.unlock()
+            }
+        }
+        try { com.assistant.SnapshotBufferPool.evict() } catch (_: Throwable) {}
+        RuntimeLogger.log("MEMORY_SHED tier=$tier: released idle ML Kit OCR + OCR bitmaps", "MEMORY")
+    }
 
     @Volatile private var lastFrameProcessedMs = 0L
     private val dedupIgnoreRects = ThreadLocal.withInitial { IntArray(64 * 4) }
@@ -303,104 +356,23 @@ class OverlayService : Service(), ComponentCallbacks2 {
     private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
 
     @Volatile private var visionStartTimeMs = 0L
-    // Raised from 1_000L to 2_500L so a transient GC/PostPairReader spike does not
-    // prematurely abandon vision and storm SurfaceFlinger with ImageReader recreations.
     private val VISION_STUCK_HEAL_MS = 2_500L
 
-    // Vision-fix (Gemini vision report, 2026-12-08): a slow-but-not-wedged
-    // frame (under the 1 s heal) still dispatched on a stale frame — the
-    // N4 guards check generation only, never age. Lead compensation tops
-    // out at 200 ms, so a frame older than 500 ms (10 frames at 20 fps)
-    // must not dispatch or keeper-scan. VisionCore/assemble already ran,
-    // so only the dispatch segment is skipped; the dedup path already
-    // skips onFrame the same way, so no consumer depends on onFrame
-    // running for every processed frame.
-    private val STALE_DISPATCH_MAX_MS = 500L
+    // Tightened from 500ms -> 185ms so stale frames never dispatch delayed passes/shots.
+    private val STALE_DISPATCH_MAX_MS = 185L
     @Volatile private var staleDispatchSkips = 0L
     @Volatile private var lastStaleDispatchLogMs = 0L
 
-    // No68-C-D18: one-shot arm for the stuck-vision heal (see the
-    // VISION_BUSY branch in imageAvailableListener). Reset in the vision
-    // coroutine's finally block when the in-flight frame completes.
     @Volatile private var visionStuckHealArmed = false
-
-    // N7: throttle for the CAPTURE GATE OVERRIDE witness log (below).
-    @Volatile private var lastGateOverrideLogMs = 0L
-
-    // #160 (manual boost): last boost-interval state, so the engage /
-    // release log fires once per transition, never per frame.
-    @Volatile private var lastBoostIntervalState = false
 
     private val captureFrameIntervalMs: Long
         get() {
             val memory = com.assistant.MemoryCaptureGateEngine.recommendedIntervalMs()
-            // No68-C-D4 (superseded by #116, gap 2): the brake used to be
-            // read here from LoadShedCaptureBrakeEngine.recommendedIntervalMs()
-            // — a :survival-only singleton field read from the MAIN process.
-            // The brake engine starts only in PerformanceEngineService
-            // (:survival) and every fast-brake setter is called only by
-            // :survival engines, so the main-process copy of executionBrake
-            // was NEVER written: the read returned 0L always, and the
-            // in-game interval was 16 ms in every level (NONE/LIGHT/HEAVY
-            // identical — the trace's "LIGHT/HEAVY -> 33 ms" never happened).
-            // The brake now arrives the way #115's degrade reads it: the
-            // registry device snapshot, published by the :survival brake
-            // engine every 500 ms. Same 15 s freshness rule as
-            // VisionCore.isVisionDegraded — a stale snapshot (dead shed)
-            // reads brake 0, so a dead shed can never slow capture.
-            // Gap 2: under a live brake the in-game interval is now the
-            // brake's own 66 ms (LIGHT) / 100 ms (HEAVY) — HEAVY admits
-            // ~10 fps instead of ~60 fps, so HEAVY is measurably different
-            // from NONE in-game. NONE is unchanged (16 ms, memory gate).
-            // The decision engines themselves are untouched: same decisions
-            // on the freshest admitted frame, lower cadence under shed.
-            // LIGHTWEIGHT-1: load-shed brake deleted — capture interval no
-            // longer follows the brake (memory gate + ManualBoost only).
-            val brake = 0L
-            val combined = if (brake > 0L) maxOf(memory, brake) else memory
-            // #160 (manual boost): the user-armed boost is a manual brake.
-            // While it is active the in-game interval is max(combined,
-            // 100 ms) — the HEAVY-equivalent rate — so the vision pipeline
-            // admits ~10 fps instead of ~60 fps for the window. D1 note:
-            // the AUTOMATIC memory gate still cannot slow in-game capture
-            // (it caps at 16 ms in-game); only a live :survival brake or
-            // this user-authorized boost can raise it. Evaluated per
-            // frame, so it applies on the next frame gate (the safe
-            // window), never mid-frame. Transition logged once below.
-            // LIGHTWEIGHT-2D: ManualBoost rewired — the boost is a manual
-            // performance brake (100 ms capture interval); the engine is
-            // being removed, so the boost can never be active anymore.
-            // The button still exists until 2F removes it; tapping it now
-            // arms nothing. Capture interval follows the memory gate only.
-            val boostActive = false
-            val combinedWithBoost = if (boostActive) maxOf(combined, 100L) else combined
-            if (boostActive != lastBoostIntervalState) {
-                lastBoostIntervalState = boostActive
-                try { com.assistant.diagnostic.RuntimeLogger.log(
-                    if (boostActive) "MANUAL_BOOST capture interval 100 ms (boost armed; HEAVY-equivalent, user-authorized)"
-                    else "MANUAL_BOOST capture interval released (boost ended; back to memory/brake interval)",
-                    "MANUAL_BOOST"
-                ) } catch (_: Throwable) {}
-            }
-            // P3: off-match rate adapter — lowers the processed-frame
-            // interval to 200 ms ONLY while the game is not foreground,
-            // and restores the full in-game interval otherwise. Ball
-            // absence NEVER lowers in-game (batch 5b fix): v219 showed
-            // ballTrust=0 in-game lowering the rate to 200 ms, which
-            // starved the very detection that would restore the ball
-            // (ball unseen -> slower -> ball stays unseen). In-game the
-            // interval is now `combined` un-capped (#116: the old 33 ms
-            // cap is gone — it crushed the brake's 66/100 ms to 33 ms);
-            // D1 holds — memory still cannot slow in-game capture (the
-            // memory gate itself caps at 16 ms in-game), only the live
-            // brake can raise the in-game interval. Transitions are
-            // logged (rare by construction: re-lowering needs the game
-            // to leave the foreground).
-            val interval = try {
+            return try {
                 val wasLowered = com.assistant.OffMatchRateAdapter.isLowered()
                 val i = com.assistant.OffMatchRateAdapter.intervalMs(
                     com.assistant.VisionTrust.isGameForeground(),
-                    combinedWithBoost
+                    memory
                 )
                 if (com.assistant.OffMatchRateAdapter.isLowered() != wasLowered) {
                     try { com.assistant.diagnostic.RuntimeLogger.log(
@@ -409,26 +381,7 @@ class OverlayService : Service(), ComponentCallbacks2 {
                     ) } catch (_: Throwable) {}
                 }
                 i
-            } catch (_: Throwable) { combinedWithBoost }
-            // N7: in-game the memory brake is capped to 16 ms (at target
-            // 60 fps), so a CRITICAL tier changes nothing here — log the
-            // ACTUAL effective interval (not a capped guess) so the next
-            // audit is not misled. In-game only: out of game the memory
-            // interval applies in full, so there is no override to witness.
-            if (com.assistant.MemoryCaptureGateEngine.captureThrottle >= 3) {
-                val inGame = try { com.assistant.VisionTrust.isGameForeground() } catch (_: Throwable) { false }
-                if (inGame) {
-                    val nowMs = System.currentTimeMillis()
-                    if (nowMs - lastGateOverrideLogMs > 30_000L) {
-                        lastGateOverrideLogMs = nowMs
-                        try { com.assistant.diagnostic.RuntimeLogger.log(
-                            "CAPTURE GATE OVERRIDE: memory CRITICAL (throttle=3) but memory asked ${memory}ms, brake=${brake}ms, effective in-game interval=${interval}ms",
-                            "MEMORY"
-                        ) } catch (_: Throwable) {}
-                    }
-                }
-            }
-            return interval
+            } catch (_: Throwable) { memory }
         }
 
     @Volatile private var captureFrameCount = 0L
@@ -726,24 +679,14 @@ class OverlayService : Service(), ComponentCallbacks2 {
         pixelStride: Int,
         capturedAtNanos: Long
     ) {
+        val frameGeneration = visionGeneration.get()
         visionScope.launch {
+            if (frameGeneration != visionGeneration.get()) return@launch
             // Letter G: feed the coexistence governor every frame so its
             // pressure level (and the OCR/analytics/diagnostics gates) is
             // driven by the real frame cadence, not left at GREEN forever.
             com.assistant.GameCoexistenceGovernor.onFrameStart()
             val visionStartedNanos = System.nanoTime()
-            // N4: the generation this coroutine belongs to. Abandoning a
-            // wedged coroutine bumps visionGeneration; this coroutine must
-            // then return early (guards below) and must not clear the new
-            // frame's flag in finally.
-            val frameGeneration = visionGeneration.get()
-            // C1 (batch 5b): t0 keeps the visionStartedNanos initializer —
-            // the restored in-coroutine dedup block READS t0 first
-            // (stage("dedup", t0)), so the initializer is genuinely used,
-            // not redundant. The old "initializer is redundant" warning
-            // fired only because the P7-era coroutine reassigned t0 before
-            // its first read; with the dedup read restored, the warning
-            // cannot fire. The explicit `: Long` type stays.
             var t0: Long = visionStartedNanos
             visionStage = "launch"
             visionStageStartedMs = System.currentTimeMillis()
@@ -1196,22 +1139,32 @@ class OverlayService : Service(), ComponentCallbacks2 {
     // B1: the log names the blocking stage — the last stage the wedged
     // coroutine reached (visionStage) is the suspect.
     // Callers of abandonWedgedVision below: this heal and restartCapture().
+    private fun postCaptureMaintenance(taskName: String, block: () -> Unit) {
+        val h = captureIoHandler ?: captureIoThread?.looper?.let { Handler(it) }
+        if (h != null) {
+            h.post {
+                try { block() } catch (t: Throwable) {
+                    try { android.util.Log.w("OverlayService", "$taskName failed ($t)") } catch (_: Throwable) {}
+                }
+            }
+        } else {
+            Thread({
+                try { block() } catch (t: Throwable) {
+                    try { android.util.Log.w("OverlayService", "$taskName failed ($t)") } catch (_: Throwable) {}
+                }
+            }, "Splendor-CapMaint").apply { isDaemon = true; start() }
+        }
+    }
+
     private fun armStuckVisionHeal(source: String) {
         val busyNow = System.currentTimeMillis()
         if (visionStartTimeMs <= 0L || busyNow - visionStartTimeMs <= VISION_STUCK_HEAL_MS || visionStuckHealArmed) return
         visionStuckHealArmed = true
         try { RuntimeLogger.log("VISION_STUCK source=$source inFlightMs=${busyNow - visionStartTimeMs} busySkips=$visionBusySkips stage=$visionStage stageMs=${busyNow - visionStageStartedMs} (recreating capture surfaces)", "OVERLAY") } catch (t: Throwable) { try { android.util.Log.w("OverlayService", "VISION_STUCK field log failed ($t)") } catch (_: Throwable) {} }
-        keepAliveHandler.post {
-            try {
-                // Only abandon AND recreate if the frame is STILL wedged when this runs.
-                // Previously recreateCaptureSurfaces() sat outside this guard and tore down
-                // ImageReader unconditionally even after a transient slow frame recovered.
-                if (visionStartTimeMs > 0L && System.currentTimeMillis() - visionStartTimeMs > VISION_STUCK_HEAL_MS) {
-                    abandonWedgedVision()
-                    recreateCaptureSurfaces()
-                }
-            } catch (t: Throwable) {
-                try { android.util.Log.w("OverlayService", "VISION_STUCK heal failed ($t)") } catch (_: Throwable) {}
+        postCaptureMaintenance("VISION_STUCK heal") {
+            if (visionStartTimeMs > 0L && System.currentTimeMillis() - visionStartTimeMs > VISION_STUCK_HEAL_MS) {
+                abandonWedgedVision()
+                recreateCaptureSurfaces()
             }
         }
     }
@@ -1662,12 +1615,15 @@ class OverlayService : Service(), ComponentCallbacks2 {
             if (scale > 0f) (finalHeight / scale).toInt() else finalHeight
         )
         try {
-            val liveRotation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                display?.rotation ?: @Suppress("DEPRECATION") windowManager.defaultDisplay?.rotation ?: 0
+            val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display ?: @Suppress("DEPRECATION") windowManager.defaultDisplay
             } else {
-                @Suppress("DEPRECATION") windowManager.defaultDisplay?.rotation ?: 0
+                @Suppress("DEPRECATION") windowManager.defaultDisplay
             }
+            val liveRotation = activeDisplay?.rotation ?: 0
             com.assistant.vision.CameraProfile.setDisplayRotation(liveRotation)
+            val refreshHz = activeDisplay?.refreshRate ?: 60f
+            com.assistant.latency.AntiLatencyHub.recordDisplayRefreshHz(refreshHz)
         } catch (_: Throwable) { }
         com.assistant.vision.CameraProfile.logDiagnosticsOnce()
         try { com.assistant.execution.DispatchBounds.set(finalWidth.toFloat(), finalHeight.toFloat()) } catch (_: Throwable) {}
@@ -1728,72 +1684,53 @@ class OverlayService : Service(), ComponentCallbacks2 {
         keepAliveRunnable?.let { keepAliveHandler.removeCallbacks(it) }
         keepAliveRunnable = object : Runnable {
             override fun run() {
-                val mpActive = try {
-                    captureLock.lock()
-                    mediaProjection != null && captureState != CaptureState.REVOKED
-                } finally {
-                    captureLock.unlock()
-                }
-                
-                if (mpActive) {
-                    val now = System.currentTimeMillis()
-                    if (now - lastFrameProcessedMs > 10000L && lastFrameProcessedMs > 0L) {
-                        RuntimeLogger.log("KEEPALIVE: Capture stale for >10s. Proactively replacing ImageReader to prevent HyperOS silent kill.", "OVERLAY")
+                // Run lock acquisition & surface recreation off main thread so SurfaceFlinger/UI never stalls.
+                postCaptureMaintenance("KEEPALIVE") {
+                    val mpActive = try {
+                        captureLock.lock()
+                        mediaProjection != null && captureState != CaptureState.REVOKED
+                    } finally {
+                        captureLock.unlock()
+                    }
+                    if (mpActive) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastFrameProcessedMs > 10000L && lastFrameProcessedMs > 0L) {
+                            RuntimeLogger.log("KEEPALIVE: Capture stale for >10s. Proactively replacing ImageReader to prevent HyperOS silent kill.", "OVERLAY")
+                            try {
+                                abandonWedgedVision()
+                                val result = recreateCaptureSurfaces()
+                                if (result == CaptureResult.SUCCESS) {
+                                    lastFrameProcessedMs = System.currentTimeMillis()
+                                } else {
+                                    RuntimeLogger.log("KEEPALIVE replace failed: $result (stale timestamp kept)", "OVERLAY")
+                                }
+                            } catch (e: Exception) {
+                                RuntimeLogger.log("KEEPALIVE replace failed: ${e.message}", "OVERLAY")
+                            }
+                        }
                         try {
-                            // No68-C-D16: the old code reset the freshness
-                            // timestamp unconditionally, so a FAILED recreate
-                            // masked the stall for another 10 s and the
-                            // keepalive could loop forever on a dead capture
-                            // believing it had healed. Only a SUCCESS counts
-                            // as fresh; a failure leaves the stale timestamp
-                            // so the next 45 s poll (and the 30 s recovery
-                            // checker) still see the real stall.
-                            // CRASH-FIX (2026-12-10): abandon BEFORE
-                            // recreate — same order as the stuck-heal.
-                            abandonWedgedVision()
-                            val result = recreateCaptureSurfaces()
-                            if (result == CaptureResult.SUCCESS) {
-                                lastFrameProcessedMs = System.currentTimeMillis()
+                            val orientW: Int
+                            val orientH: Int
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                val orientBounds = windowManager.currentWindowMetrics.bounds
+                                orientW = (orientBounds.width() * 0.4f).toInt() and 0xFFFFFFFE.toInt()
+                                orientH = (orientBounds.height() * 0.4f).toInt() and 0xFFFFFFFE.toInt()
                             } else {
-                                RuntimeLogger.log("KEEPALIVE replace failed: $result (stale timestamp kept)", "OVERLAY")
+                                val orientMetrics = DisplayMetrics()
+                                @Suppress("DEPRECATION")
+                                windowManager.defaultDisplay.getRealMetrics(orientMetrics)
+                                orientW = (orientMetrics.widthPixels * 0.4f).toInt() and 0xFFFFFFFE.toInt()
+                                orientH = (orientMetrics.heightPixels * 0.4f).toInt() and 0xFFFFFFFE.toInt()
+                            }
+                            if (orientW > 0 && orientH > 0 && (orientW != currentWidth || orientH != currentHeight)) {
+                                RuntimeLogger.log("KEEPALIVE: display size changed " + currentWidth + "x" + currentHeight + " -> " + orientW + "x" + orientH + "; recreating capture surfaces (orientation change)", "OVERLAY")
+                                abandonWedgedVision()
+                                recreateCaptureSurfaces()
                             }
                         } catch (e: Exception) {
-                            RuntimeLogger.log("KEEPALIVE replace failed: ${e.message}", "OVERLAY")
+                            RuntimeLogger.log("KEEPALIVE orientation check failed: " + e.message, "OVERLAY")
                         }
                     }
-                    // SPLENDOR_P6_ORIENTATION_BEGIN
-                    // Capture geometry is sampled once at (re)create time and
-                    // never re-checked on rotation: a service started in
-                    // portrait keeps a 288x640 virtual display after the game
-                    // rotates to landscape (live 288x640 vs expected 640x288).
-                    // Recreate when the window bounds no longer match the live
-                    // capture size, so geometry follows the display. Same 0.4
-                    // scale as recreateCaptureSurfacesInternal.
-                    try {
-                        val orientW: Int
-                        val orientH: Int
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            val orientBounds = windowManager.currentWindowMetrics.bounds
-                            orientW = (orientBounds.width() * 0.4f).toInt() and 0xFFFFFFFE.toInt()
-                            orientH = (orientBounds.height() * 0.4f).toInt() and 0xFFFFFFFE.toInt()
-                        } else {
-                            val orientMetrics = DisplayMetrics()
-                            @Suppress("DEPRECATION")
-                            windowManager.defaultDisplay.getRealMetrics(orientMetrics)
-                            orientW = (orientMetrics.widthPixels * 0.4f).toInt() and 0xFFFFFFFE.toInt()
-                            orientH = (orientMetrics.heightPixels * 0.4f).toInt() and 0xFFFFFFFE.toInt()
-                        }
-                        if (orientW > 0 && orientH > 0 && (orientW != currentWidth || orientH != currentHeight)) {
-                            RuntimeLogger.log("KEEPALIVE: display size changed " + currentWidth + "x" + currentHeight + " -> " + orientW + "x" + orientH + "; recreating capture surfaces (orientation change)", "OVERLAY")
-                            // CRASH-FIX (2026-12-10): abandon BEFORE
-                            // recreate — same order as the stuck-heal.
-                            abandonWedgedVision()
-                            recreateCaptureSurfaces()
-                        }
-                    } catch (e: Exception) {
-                        RuntimeLogger.log("KEEPALIVE orientation check failed: " + e.message, "OVERLAY")
-                    }
-                    // SPLENDOR_P6_ORIENTATION_END
                 }
                 keepAliveHandler.postDelayed(this, 45000L)
             }
@@ -1844,7 +1781,7 @@ class OverlayService : Service(), ComponentCallbacks2 {
             val heightForClosure = snapH.toFloat()
             handedToRecognizer = true
 
-            recognizer.process(InputImage.fromBitmap(snap, 0))
+            acquireRecognizer().process(InputImage.fromBitmap(snap, 0))
                 .addOnCompleteListener(ocrCompletionExecutor) { task ->
                     try {
                         try {
@@ -1880,6 +1817,9 @@ class OverlayService : Service(), ComponentCallbacks2 {
                         }
                     } finally {
                         ocrInFlight.set(false)
+                        if (RuntimePulseEngine.memoryTier >= RuntimePulseEngine.MEMORY_PRESSURE) {
+                            releaseRecognizerIfIdle()
+                        }
                     }
                 }
         } catch (_: Throwable) {
@@ -1895,13 +1835,9 @@ class OverlayService : Service(), ComponentCallbacks2 {
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
-        // Immediately resize MediaProjection & refresh CameraProfile/DispatchBounds on
-        // portrait <-> landscape switch instead of waiting up to 45 s for keepalive.
         if (captureState == CaptureState.ACTIVE || captureState == CaptureState.AUTHORIZED) {
-            keepAliveHandler.post {
-                try {
-                    recreateCaptureSurfaces()
-                } catch (_: Throwable) { }
+            postCaptureMaintenance("onConfigurationChanged") {
+                recreateCaptureSurfaces()
             }
         }
     }
@@ -1910,14 +1846,7 @@ class OverlayService : Service(), ComponentCallbacks2 {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW || level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
-            if (taskExecutionLock.tryLock()) {
-                try {
-                    reusableBitmap?.recycle()
-                    reusableBitmap = null
-                } finally {
-                    taskExecutionLock.unlock()
-                }
-            }
+            shedMemoryLoadImpl(RuntimePulseEngine.MEMORY_PRESSURE)
         }
     }
 
@@ -1968,7 +1897,12 @@ class OverlayService : Service(), ComponentCallbacks2 {
         ocrIoThread = null
         ocrIoHandler = null
         try { ocrCompletionExecutor.shutdownNow() } catch (_: Throwable) {}
-        try { recognizer.close() } catch (_: Throwable) {}
+        try {
+            synchronized(recognizerLock) {
+                recognizer?.close()
+                recognizer = null
+            }
+        } catch (_: Throwable) {}
         if (taskExecutionLock.tryLock()) {
             try {
                 reusableBitmap?.recycle()
@@ -1986,6 +1920,7 @@ class OverlayService : Service(), ComponentCallbacks2 {
         } catch (_: Throwable) {}
 
         try { com.assistant.RuntimeSelfHealEngine.stop() } catch (_: Throwable) {}
+        try { RuntimeLogger.flushAll(200L) } catch (_: Throwable) {}
         instance = null
 
         super.onDestroy()

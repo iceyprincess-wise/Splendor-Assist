@@ -74,9 +74,7 @@ object ShotContributor : GameplayContributor {
         val shotType = ShotTypeEngine.select(frame, aimX, aimY)
         aimX = shotType?.aimX ?: aimX
         aimY = shotType?.aimY ?: aimY
-        val pulse = try { com.assistant.RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
-        val durationHint = (shotType?.durationHintMs ?: 30L) +
-            ((pulse?.holdStretchMs ?: 0f) * 0.08f).toLong().coerceIn(0L, 12L)
+        val durationHint = antiLatency.cleanseDuration(shotType?.durationHintMs ?: 26L, isDiscreteTap = true)
 
         if (frame.matchStateKnown && frame.matchPhase == MatchPhase.LATE) {
             authority = when {
@@ -96,4 +94,11 @@ object ShotContributor : GameplayContributor {
             durationHintMs = durationHint
         )
     }
+
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "Shot",
+        maxFrameAgeMs = 105L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = false
+    )
 }

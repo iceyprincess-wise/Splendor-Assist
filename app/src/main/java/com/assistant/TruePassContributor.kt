@@ -11,6 +11,7 @@ import kotlin.math.hypot
  * instant one-touch release under pressure and user-intent directional channeling.
  */
 object TruePassContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "TruePass", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = false, emergencyExempt = false)
     override val engineName = "TruePass"
     override val capabilities = setOf(EngineCapability.PASSING, EngineCapability.ATTACK)
 

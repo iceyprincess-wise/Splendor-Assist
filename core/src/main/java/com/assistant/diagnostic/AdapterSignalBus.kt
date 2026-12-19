@@ -31,6 +31,7 @@ package com.assistant.diagnostic
  * silently fresh. 0 means "never published".
  */
 object AdapterSignalBus {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "AdapterSignalBus")
 
     /**
      * One immutable generation of every bus signal. Defaults are the

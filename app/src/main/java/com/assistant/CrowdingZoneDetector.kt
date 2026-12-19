@@ -95,6 +95,7 @@ import kotlin.math.*
 
 
 object CrowdingZoneDetector {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CrowdingZoneDetector")
 
     private const val DENSITY_THRESHOLD = 0.75f
     private const val CONFIDENCE_THRESHOLD = 0.45f

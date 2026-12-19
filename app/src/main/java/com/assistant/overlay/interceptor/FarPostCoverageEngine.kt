@@ -3,6 +3,7 @@ package com.assistant.overlay.interceptor
 import com.assistant.GoalPostCalibration
 
 object FarPostCoverageEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "FarPostCoverageEngine")
 
     /**
      * L2 (batch 1): the anchored overload. A far-post coverage claim is

@@ -41,6 +41,12 @@ object PlayerDetector {
         fun bind(c: Int) { count = c }
     }
 
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "PlayerDetector",
+        maxFrameAgeMs = 130L,
+        maxComputeBudgetMs = 3f
+    )
+
     fun detect(
         blobs: List<ConnectedComponentEngine.Blob>
     ): PlayerDetectionResult {
@@ -51,10 +57,17 @@ object PlayerDetector {
                 detections = emptyList()
             )
         }
+        val t0 = System.nanoTime()
 
+        val captureHeight = com.assistant.vision.CameraProfile.captureHeightOrFallback()
+        val capW = com.assistant.vision.CameraProfile.captureWidth.toFloat()
+        val capH = com.assistant.vision.CameraProfile.captureHeight.toFloat()
+        val pitch = com.assistant.vision.PitchColorModel.current()
+        val livePitchFilter = pitch.isPitchFrame && capW >= 200f && capH >= 120f
         var rawCount = 0
 
-        for (blob in blobs) {
+        for (bi in 0 until blobs.size) {
+            val blob = blobs[bi]
             if (blob.pixelCount < MIN_PIXEL_COUNT) continue
 
             val width = (blob.maxX - blob.minX + 1).coerceAtLeast(1)
@@ -70,15 +83,28 @@ object PlayerDetector {
             val centerX = (blob.minX + blob.maxX) * 0.5f
             val centerY = (blob.minY + blob.maxY) * 0.5f
 
+            if (livePitchFilter) {
+                // Exclude HUD/overlays (scoreboard, top pills, radar, action buttons, joystick)
+                if (centerY < capH * 0.11f) continue
+                if (centerY > capH * 0.78f && centerX in (capW * 0.40f)..(capW * 0.60f)) continue
+                if (centerX > capW * 0.73f && centerY > capH * 0.46f && blob.pixelCount > 80) continue
+                if (centerX < capW * 0.24f && centerY > capH * 0.56f && blob.pixelCount > 80) continue
+                // Reject huge background/banner/crowd blobs and pitch-grass patches
+                if (blob.pixelCount > (capW * capH * 0.015f).toInt().coerceAtLeast(500)) continue
+                if (pitch.isGrass(blob.averageRed.toInt(), blob.averageGreen.toInt(), blob.averageBlue.toInt())) continue
+                // Reject elongated pitch lines pretending to be white jerseys
+                if (aspectRatio < 0.24f && longSide > 22f) continue
+            }
+
             // OMEGA FIX: Dynamic Wide Camera Depth Scaling
-            val captureHeight = com.assistant.vision.CameraProfile.captureHeightOrFallback()
             val depthFactor = if (centerY < captureHeight * 0.5f) 0.25f else 1.0f
             val effectivePixelCount = blob.pixelCount / depthFactor
 
-            val jersey = JerseyColorSegmentation.classify(
+            val jersey = JerseyColorSegmentation.classifyAdaptive(
                 blob.averageRed,
                 blob.averageGreen,
-                blob.averageBlue
+                blob.averageBlue,
+                isPitchFrame = livePitchFilter
             )
 
             if (jersey.team != JerseyColorSegmentation.Team.USER && jersey.team != JerseyColorSegmentation.Team.OPPONENT) continue
@@ -103,11 +129,13 @@ object PlayerDetector {
                 pd.y = centerY
                 pd.confidence = confidence
                 pd.isUserTeam = jersey.team == JerseyColorSegmentation.Team.USER
+                pd.isControlled = false
                 rawCount++
             }
         }
 
         java.util.Arrays.sort(rawPool, 0, rawCount, compareByDescending<PlayerDetection> { it.confidence })
+        antiLatency.recordWork(System.nanoTime() - t0)
 
         // NMS: suppress lower-confidence detection if it overlaps a better one
         var keptCount = 0

@@ -18,6 +18,15 @@ object SmartAssistUltimateCorrectorContributor : GameplayContributor {
         EngineCapability.KEEPER
     )
 
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "SAUltimateCorrector",
+        maxFrameAgeMs = 110L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = false
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean = frame.trusted
+
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted) return null
         val scene = SceneTracker.current()

@@ -96,6 +96,14 @@ import kotlin.math.*
 object InterceptMatrixContributor : GameplayContributor {
     override val engineName = "InterceptMatrix"
     override val capabilities = setOf(EngineCapability.DEFENSE)
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "InterceptMatrix",
+        maxFrameAgeMs = 110L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = true
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean = frame.trusted && !frame.hasBall
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || frame.hasBall) return null

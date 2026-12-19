@@ -26,6 +26,7 @@ data class ThreatDecision(
 const val PANIC_PRIORITY_THRESHOLD = 150
 
 object ThreatPriorityEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ThreatPriorityEngine")
 
     // No63-D25: the coordinate parameters used to default to x=0, y=0,
     // width=1, height=1 — a caller that forgot coordinates silently

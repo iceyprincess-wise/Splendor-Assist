@@ -20,6 +20,7 @@ package com.assistant
 // NOT a consumer; the defensive layer is the one place on the keeper
 // path where the keeper's position changes a decision.
 object KeeperTrajectoryPredictor {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "KeeperTrajectoryPredictor")
 
     // Item 12 (C2/K): the look-ahead horizon, now the single source of
     // truth — SceneTracker used to hardcode 6f at its two feed sites.

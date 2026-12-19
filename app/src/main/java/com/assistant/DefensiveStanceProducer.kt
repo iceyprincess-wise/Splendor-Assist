@@ -56,6 +56,7 @@ data class DefensiveStance(
 )
 
 object DefensiveStanceProducer {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "DefensiveStanceProducer")
 
     /** D14 tight line: at most a quarter of the pitch width. */
     const val MAX_LINE_SPREAD_FRACTION = 0.25f

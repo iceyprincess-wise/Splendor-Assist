@@ -9,6 +9,13 @@ import com.assistant.execution.ExecutionSource
 // the class body never read it (the swipe routes through
 // HybridExecutionTerminal); the only construction site passes nothing now.
 class LatencyDefeatingInputEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "LatencyDefeatingInputEngine",
+        maxFrameAgeMs = 110L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = false
+    )
+
     private companion object {
         const val MIN_STROKE_DURATION_MS = 1L
         // Phase 100 is a dedicated zero-latency reservation key, NOT an
@@ -28,24 +35,17 @@ fun injectZeroLatencySwipe(
     // do not compensate). Each calling gameplay engine holds its own value.
     latencyCompensationMs: Long = 0L
 ): Boolean {
+    val t0 = System.nanoTime()
     val targetStartX = startX.coerceAtLeast(0f)
     val targetStartY = startY.coerceAtLeast(0f)
     val targetEndX = endX.coerceAtLeast(0f)
     val targetEndY = endY.coerceAtLeast(0f)
 
-    // Live input latency, not an assumed constant. InputLatencyEngine
-    // measures main-thread dispatch latency continuously; it is 0 until
-    // the first measurement lands, so the declared fallback is kept only
-    // for that window. The value extends the stroke so a congested device
-    // does not drop the swipe inside a server validation frame.
-    val effectiveCompMs = if (latencyCompensationMs > 0L) {
-        latencyCompensationMs
-    } else {
-        try { RuntimePulseEngine.snapshot().localDispatchMs } catch (_: Throwable) { 0L }
-    }
-    val localDispatchLatencyMs = effectiveCompMs.coerceIn(0L, 250L)
-    val pingCompensatedDuration = if (localDispatchLatencyMs > 0L)
-        restrictedDuration + (localDispatchLatencyMs / 4L).coerceAtMost(25L) else restrictedDuration
+    // Cleanse swipe duration via AntiLatencyHub: crisp taps stay inside [14, 34] ms
+    // without congestion bloat; callers supplying explicit compensation only nudge holds.
+    val isDiscrete = restrictedDuration <= 34L
+    val extraComp = if (!isDiscrete && latencyCompensationMs > 0L) (latencyCompensationMs / 8L).coerceIn(0L, 10L) else 0L
+    val cleansedDuration = antiLatency.cleanseDuration(restrictedDuration + extraComp, isDiscreteTap = isDiscrete)
 
     val request = ExecutionRequest(
             source = ExecutionSource.SMART_ASSIST,
@@ -56,8 +56,9 @@ fun injectZeroLatencySwipe(
             startY = targetStartY,
             endX = targetEndX,
             endY = targetEndY,
-            duration = pingCompensatedDuration.coerceAtLeast(MIN_STROKE_DURATION_MS)
+            duration = cleansedDuration.coerceAtLeast(MIN_STROKE_DURATION_MS)
         )
+    antiLatency.recordWork(System.nanoTime() - t0)
         
     // D-23-03: route through the terminal (single entry point); route()
     // is a pure passthrough to CentralExecutionBus.submit, so this is

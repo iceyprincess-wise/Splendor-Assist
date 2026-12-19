@@ -9,6 +9,7 @@ import com.assistant.runtime.RuntimeFrame
 import kotlin.math.*
 
 object ShotOpportunityContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ShotOpportunity", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = false, emergencyExempt = false)
     override val engineName = "ShotOpportunity"
     override val capabilities = setOf(EngineCapability.ATTACK)
     override fun fastGate(frame: RuntimeFrame): Boolean =

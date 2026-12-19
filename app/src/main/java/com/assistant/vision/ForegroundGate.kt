@@ -16,6 +16,7 @@ import android.os.Bundle
  * Rule: while any of OUR activities is on screen, the frame is not game truth.
  */
 object ForegroundGate {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ForegroundGate")
 
     @Volatile private var started = 0
     @Volatile private var installed = false

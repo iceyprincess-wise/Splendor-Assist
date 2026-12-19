@@ -28,6 +28,7 @@ import com.assistant.diagnostic.registry.AdapterHealthRegistry
  * re-delivery, so the two scanners cannot fight each other.
  */
 object AdapterRecoveryEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "AdapterRecoveryEngine")
 
     private val handler =
         Handler(Looper.getMainLooper())

@@ -41,6 +41,7 @@ import com.assistant.runtime.RuntimeFrame
  * (Phase 4), not to this detector.
  */
 object ShotTrajectoryDetector {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ShotTrajectoryDetector")
 
     /** Which source produced this hypothesis — the fusion engine keys on it. */
     enum class ShotSource { TRAJECTORY }

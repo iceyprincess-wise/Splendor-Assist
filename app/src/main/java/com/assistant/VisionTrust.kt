@@ -29,6 +29,12 @@ object VisionTrust {
     @Volatile private var lastPackageEventMs = 0L
     @Volatile private var gameOffSinceMs = 0L
 
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "VisionTrust",
+        maxFrameAgeMs = 150L,
+        maxComputeBudgetMs = 1f
+    )
+
     private fun applyForegroundPolicy(candidate: Boolean, packageEvent: Boolean = false, force: Boolean = false) {
         val now = android.os.SystemClock.elapsedRealtime()
         if (packageEvent && now - lastPackageEventMs < 250L) return
@@ -43,8 +49,9 @@ object VisionTrust {
             OverrideStore.Mode.AUTO -> {
                 // COLLECT_ZERO: a forced write is authoritative ground
                 // truth (an activity started/stopped) — it must never be
-                // dwell-dropped. Package-event path keeps the dwell.
-                if (!force && now - lastAutoTransitionMs < 2000L && candidate != foregroundIsGame) return
+                // dwell-dropped. Package-event path keeps a short 300ms dwell
+                // so returning to eFootball unlocks instantly instead of stalling 2s.
+                if (!force && now - lastAutoTransitionMs < 300L && candidate != foregroundIsGame) return
                 if (candidate != foregroundIsGame) lastAutoTransitionMs = now
                 foregroundIsGame = candidate
             }

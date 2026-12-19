@@ -372,6 +372,7 @@ object RuntimeLogger {
         "com.assistant.events.",
         "com.assistant.audit.",
         "com.assistant.execution.",
+        "com.assistant.latency.",
         "com.assistant.render.",
         "com.assistant.runtime."
     )
@@ -424,52 +425,104 @@ object RuntimeLogger {
     @Volatile private var writesSinceRotateCheck = 0
     private const val ROTATE_CHECK_STRIDE = 256
 
-    @Synchronized
+    private val mainGrouperLock = Any()
+    private val telemetryGrouperLock = Any()
+    private val heartbeatGrouperLock = Any()
+    private val chainWriteLock = Any()
+    private var chainStream: java.io.FileOutputStream? = null
+    private var chainStreamFile: File? = null
+    private var chainStreamBaseLen = 0L
+
     fun log(
         message: String,
         tag: String
     ) {
-
         val date = threadLocalDate.get()!!
         date.time = System.currentTimeMillis()
         val timestamp = dateFormat.get()!!.format(date)
 
-        // Avoid per-log Throwable().stackTrace unwinding (~111k unwinds per session)
-        // under the global log monitor; group by tag location instead.
-        val logEntry = mainGrouper.format(timestamp, "tag/$tag", "[$tag] $message\n")
+        // Fine-grained lock only around grouper state; never holds global monitor across executor submit.
+        val logEntry = synchronized(mainGrouperLock) {
+            mainGrouper.format(timestamp, "tag/$tag", "[$tag] $message\n")
+        }
 
-        // P2: urgent lines flush to disk immediately; routine lines batch under LogBatcher.
+        // Urgent lines flush to disk immediately; routine lines batch under LogBatcher.
         writeToAll(logEntry, isUrgentLog(tag, message))
     }
 
+    /**
+     * Loss-proof death-window chain log.
+     * Writes directly to a persistent unbuffered FileOutputStream (bypassing both the
+     * 256-slot async queue and LogBatcher's userspace buffer) so an instant LMK SIGKILL
+     * can never drop recent execution-chain records, while avoiding open/close FUSE churn
+     * by keeping the file descriptor open across appends.
+     */
     fun execution(
-        stage:String,
-        details:String
-    ){
-        // Asynchronous batched write onto RuntimeLogIO so SmartAssistBus never stalls
-        // on synchronous FUSE FileOutputStream open/write/close during live matches.
+        stage: String,
+        details: String
+    ) {
+        val file = executionChainLog ?: return
         val ts = now()
-        append(executionChainLog, "$ts: [$stage] $details\n", urgent = false)
+        val bytes = "$ts: [$stage] $details\n".toByteArray(Charsets.UTF_8)
+        synchronized(chainWriteLock) {
+            try {
+                if (chainStream != null && (chainStreamFile != file || !file.exists() || file.length() < chainStreamBaseLen)) {
+                    try { chainStream?.close() } catch (_: Throwable) {}
+                    chainStream = null
+                    chainStreamFile = null
+                    chainStreamBaseLen = 0L
+                }
+                if (chainStream == null) {
+                    chainStreamBaseLen = if (file.exists()) file.length() else 0L
+                    chainStream = java.io.FileOutputStream(file, true)
+                    chainStreamFile = file
+                }
+                chainStream!!.write(bytes)
+                chainStream!!.flush()
+            } catch (e: Throwable) {
+                try { chainStream?.close() } catch (_: Throwable) {}
+                chainStream = null
+                chainStreamFile = null
+                droppedWrites.incrementAndGet()
+                try { android.util.Log.e("RuntimeLogger", "Execution chain write failed", e) } catch (_: Throwable) {}
+            }
+        }
     }
 
-    @Synchronized
+    /**
+     * Drains all buffered log streams synchronously (bounded wait) so crash handlers,
+     * LMK memory warnings, and service shutdown never lose trailing buffered lines.
+     */
+    fun flushAll(timeoutMs: Long = 250L) {
+        synchronized(chainWriteLock) {
+            try { chainStream?.flush() } catch (_: Throwable) {}
+        }
+        val latch = java.util.concurrent.CountDownLatch(1)
+        try {
+            logIoExecutor.execute {
+                try { LogBatcher.flushAll() } catch (_: Throwable) {} finally { latch.countDown() }
+            }
+            latch.await(timeoutMs.coerceIn(10L, 1000L), java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+        }
+    }
+
     fun telemetry(
-        details:String
-    ){
-        append(
-            telemetryLog,
+        details: String
+    ) {
+        val entry = synchronized(telemetryGrouperLock) {
             telemetryGrouper.format(now(), "tag/TELEMETRY", "$details\n")
-        )
+        }
+        append(telemetryLog, entry)
     }
 
-    @Synchronized
     fun heartbeat(
-        details:String
-    ){
-        append(
-            heartbeatLog,
+        details: String
+    ) {
+        val entry = synchronized(heartbeatGrouperLock) {
             heartbeatGrouper.format(now(), "tag/HEARTBEAT", "$details\n")
-        )
+        }
+        append(heartbeatLog, entry)
     }
 
     private fun now(): String {
@@ -483,7 +536,7 @@ object RuntimeLogger {
 
     private val logIoExecutor = java.util.concurrent.ThreadPoolExecutor(
         1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
-        java.util.concurrent.ArrayBlockingQueue<Runnable>(256),
+        java.util.concurrent.ArrayBlockingQueue<Runnable>(512),
         java.util.concurrent.ThreadFactory { r ->
             Thread(r, "RuntimeLogIO").apply {
                 isDaemon = true
@@ -497,7 +550,8 @@ object RuntimeLogger {
     )
 
     internal fun isUrgentLog(tag: String, message: String): Boolean =
-        tag == "HEAL" || message.contains("CRITICAL") || message.contains("FATAL")
+        tag == "HEAL" || tag == "DEATHWATCH" || tag == "PULSE" ||
+            message.contains("CRITICAL") || message.contains("FATAL")
 
     private fun append(
         file:File?,

@@ -86,6 +86,7 @@ import kotlin.math.min
  * BALL_GOAL mode, not on every ball-only frame.
  */
 object PostPairReader {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "PostPairReader")
 
     /** Near/mid post pixel: min channel >= 195 (measured post min 195). */
     const val WHITE_MIN = 195

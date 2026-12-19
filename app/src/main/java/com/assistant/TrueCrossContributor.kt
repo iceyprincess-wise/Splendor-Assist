@@ -12,6 +12,16 @@ import kotlin.math.hypot
 object TrueCrossContributor : GameplayContributor {
     override val engineName = "TrueCross"
     override val capabilities = setOf(EngineCapability.ATTACK, EngineCapability.PASSING)
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "TrueCross",
+        maxFrameAgeMs = 115L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = false
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && frame.hasBall && frame.goalDetected &&
+            (frame.viableLaneCount > 0 || frame.bestLaneConfidence > 0f)
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || !frame.hasBall) return null

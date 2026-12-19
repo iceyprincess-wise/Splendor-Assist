@@ -38,11 +38,11 @@ object DeathWatch {
     // SPLENDOR_P11_D8: cap for the single shared report file (see reportFile()).
     private const val REPORT_MAX_BYTES = 256L * 1024L
     
-    // UPGRADE: 5000L -> 15000L. On the Helio G81-Ultra (4GB RAM), 5s heartbeats 
-    // cause excessive Binder IPC to ActivityManager and Disk I/O. 15s is plenty 
-    // accurate to detect LMK/ANR/SIGSEGV while drastically reducing CPU wakeups 
-    // and GC pressure during eFootball 2027 15fps/30fps gameplay.
+    // Marker write stays 30s to keep disk I/O tiny; lightweight RAM probe runs every 10s
+    // so Android 14/15/16 HyperOS 4 LMK pressure is detected and shed BEFORE the kill.
     private const val HEARTBEAT_MS = 30000L
+    private const val MEM_PROBE_MS = 10000L
+    private const val PROBES_PER_MARKER = 3
 
     @Volatile private var installed = false
     @Volatile private var appContext: Context? = null
@@ -117,18 +117,26 @@ object DeathWatch {
         marker = m
         beat(c, "START")
 
-        // orderly VM exit removes the marker; SIGKILL cannot
+        // orderly VM exit flushes logs and removes the marker; SIGKILL cannot
         try {
             Runtime.getRuntime().addShutdownHook(Thread {
+                try { com.assistant.diagnostic.RuntimeLogger.flushAll(150L) } catch (_: Throwable) {}
                 try { m.delete() } catch (t: Throwable) { android.util.Log.e("DeathWatch", "marker delete on shutdown failed", t) }
             })
         } catch (t: Throwable) { android.util.Log.e("DeathWatch", "shutdown hook install failed", t) }
 
         val t = Thread {
+            var probeTick = 0
             while (true) {
                 try {
-                    Thread.sleep(HEARTBEAT_MS)
-                    beat(c, "ALIVE")
+                    Thread.sleep(MEM_PROBE_MS)
+                    probeTick++
+                    if (probeTick >= PROBES_PER_MARKER) {
+                        probeTick = 0
+                        beat(c, "ALIVE")
+                    } else {
+                        memory(c)
+                    }
                 } catch (t: Throwable) {
                     android.util.Log.e("DeathWatch", "deathwatch heartbeat loop failed, continuing", t)
                 }
@@ -176,21 +184,56 @@ object DeathWatch {
         }
     }
 
-    /** returns "availMB|lowMemory|thresholdMB" and refreshes main-process memory recovery */
+    /** Reads kernel MemAvailable from /proc/meminfo (in bytes), or -1L if unreadable. */
+    private fun readProcMemAvailableBytes(): Long = try {
+        var found = -1L
+        File("/proc/meminfo").bufferedReader().use { reader ->
+            var lines = 0
+            while (lines < 12) {
+                val line = reader.readLine() ?: break
+                lines++
+                if (line.startsWith("MemAvailable:")) {
+                    val kb = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull()
+                    if (kb != null && kb > 0L) found = kb * 1024L
+                    break
+                }
+            }
+        }
+        found
+    } catch (_: Throwable) { -1L }
+
+    /** returns "availMB|lowMemory|thresholdMB" and drives real RAM sensing + proactive LMK shedding */
     private fun memory(c: Context): String = try {
         val am = c.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val info = ActivityManager.MemoryInfo()
         am.getMemoryInfo(info)
+        val procAvail = readProcMemAvailableBytes()
+        val effectiveAvail = if (procAvail > 0L) minOf(info.availMem, procAvail) else info.availMem
         if (procName == c.packageName) {
+            val tier = try {
+                RuntimePulseEngine.onMemoryReading(effectiveAvail, info.threshold, info.lowMemory)
+            } catch (_: Throwable) { RuntimePulseEngine.MEMORY_NORMAL }
             try {
-                MemoryCaptureGateEngine.refreshMemoryRecovery(
-                    info.availMem,
-                    info.threshold,
-                    info.lowMemory
-                )
+                MemoryCaptureGateEngine.refreshMemoryRecovery(effectiveAvail, info.threshold, info.lowMemory)
             } catch (_: Throwable) { }
+            if (tier >= RuntimePulseEngine.MEMORY_PRESSURE) {
+                try {
+                    val report = if (tier >= RuntimePulseEngine.MEMORY_CRITICAL) {
+                        NonEssentialCacheEvictor.evict()
+                    } else {
+                        NonEssentialCacheEvictor.evictIfDue()
+                    }
+                    if (report != null && report.freedBytes > 0L) {
+                        log(NonEssentialCacheEvictor.logLine(report))
+                    }
+                } catch (_: Throwable) { }
+                try { OverlayService.shedMemoryLoad(tier) } catch (_: Throwable) { }
+                if (tier >= RuntimePulseEngine.MEMORY_CRITICAL) {
+                    try { com.assistant.diagnostic.RuntimeLogger.flushAll(150L) } catch (_: Throwable) { }
+                }
+            }
         }
-        val avail = (info.availMem / 1048576L).toString()
+        val avail = (effectiveAvail / 1048576L).toString()
         val thresh = (info.threshold / 1048576L).toString()
         "$avail|${info.lowMemory}|$thresh"
     } catch (_: Throwable) { "?|?|?" }

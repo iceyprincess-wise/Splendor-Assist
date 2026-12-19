@@ -27,6 +27,7 @@ import com.assistant.runtime.*
  * (200 ms) after a lost duel.
  */
 object PhysicalBargeContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "PhysicalBarge", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = false, emergencyExempt = false)
     override val engineName = "PhysicalBarge"
     override val capabilities = setOf(EngineCapability.DEFENSE)
 

@@ -32,6 +32,12 @@ import kotlin.math.hypot
 object TrueThroughPassContributor : GameplayContributor {
     override val engineName = "TrueThroughPass"
     override val capabilities = setOf(EngineCapability.PASSING, EngineCapability.ATTACK)
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "TrueThroughPass",
+        maxFrameAgeMs = 115L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = false
+    )
 
     /**
      * Autonomous through initiation. OFF by default — Ed must turn it
@@ -72,11 +78,10 @@ object TrueThroughPassContributor : GameplayContributor {
                 dx * dx + dy * dy
             } ?: return null
 
-        // Embedded per-engine latency & congestion adaptation (no separate perf engine).
-        val pulse = try { RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
-        val extraLeadSec = (pulse?.forwardLeadMs?.coerceIn(0L, 100L) ?: 0L) / 1000f
+        // Single-budget residual lead via AntiLatencyHub (never double-stacks on FrameAssembler).
+        val extraLeadSec = antiLatency.computeLeadSeconds()
 
-        // Predicted point = receiver + B9 direction-aware lead + pipeline latency lead.
+        // Predicted point = receiver + B9 direction-aware lead + residual pipeline lead.
         val predictedX = frame.throughReceiverX + frame.throughLeadX + target.velocityXPerSecond * extraLeadSec
         val predictedY = frame.throughReceiverY + frame.throughLeadY + target.velocityYPerSecond * extraLeadSec
 
@@ -93,7 +98,7 @@ object TrueThroughPassContributor : GameplayContributor {
             if (offsideAlready) return null
         }
 
-        val durationMs = 60L + ((pulse?.holdStretchMs ?: 0f) * 0.12f).toLong().coerceIn(0L, 18L)
+        val durationMs = antiLatency.cleanseDuration(24L, isDiscreteTap = true)
         val authority = (if (frame.bestLaneConfidence > 0f) frame.bestLaneConfidence else frame.confidence)
             .coerceIn(0.35f, 1f)
 
@@ -106,7 +111,8 @@ object TrueThroughPassContributor : GameplayContributor {
             targetEntityId = target.id,
             authority = authority,
             confidence = frame.confidence,
-            durationHintMs = durationMs
+            durationHintMs = durationMs,
+            latencyCompensated = true
         )
     }
 }

@@ -36,6 +36,7 @@ import com.assistant.diagnostic.RuntimeLogger
  * 60 s (user pressed Back) clears it.
  */
 object GamePlanGate {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "GamePlanGate")
 
     /**
      * One OCR text block, reduced to what the gate needs: text + centre as

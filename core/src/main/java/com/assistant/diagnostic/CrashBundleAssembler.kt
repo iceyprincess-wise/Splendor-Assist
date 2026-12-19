@@ -15,6 +15,7 @@ import java.util.Locale
 // formats. It never touches onFrame/collect()/route()/execute() and
 // never writes an engine parameter.
 object CrashBundleAssembler {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CrashBundleAssembler")
 
     const val BUNDLE_CATEGORY = "AGENT_CRASH_INVESTIGATION"
     const val DEATH_BLOCK_MARKER = "===== ABNORMAL PROCESS DEATH ====="

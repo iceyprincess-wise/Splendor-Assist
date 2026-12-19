@@ -20,6 +20,16 @@ object PressEvadeContributor : GameplayContributor {
     private const val LANE_ESCAPE_CONFIDENCE = 0.35f
     private const val LATERAL_STEP_PX = 140f
 
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "PressEvade",
+        maxFrameAgeMs = 115L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = true
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && frame.hasBall && frame.defenderDensity >= PRESSURE_THRESHOLD
+
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || !frame.hasBall) return null
         if (frame.defenderDensity < PRESSURE_THRESHOLD) return null

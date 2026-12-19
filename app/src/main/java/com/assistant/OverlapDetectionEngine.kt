@@ -3,6 +3,7 @@ package com.assistant
 import kotlin.math.hypot
 
 object OverlapDetectionEngine{
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "OverlapDetectionEngine")
 
     fun analyze(
         runs:RunPredictionResult

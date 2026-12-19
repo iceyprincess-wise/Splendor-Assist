@@ -31,6 +31,7 @@ import com.assistant.runtime.*
  * tactical PASS candidate. No arbitration change was made.
  */
 object DecoyRunContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "DecoyRun", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = false, emergencyExempt = false)
     override val engineName = "DecoyRun"
     override val capabilities = setOf(EngineCapability.PASSING, EngineCapability.ATTACK, EngineCapability.MOVEMENT)
 

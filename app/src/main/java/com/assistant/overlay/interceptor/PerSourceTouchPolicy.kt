@@ -50,6 +50,7 @@ import com.assistant.execution.ExecutionSource
  * duplicate the split-boolean logic; it only decides WHO must be touching.
  */
 object PerSourceTouchPolicy {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "PerSourceTouchPolicy")
 
     /**
      * Whether a dispatch from [source] requires an authorizing user touch.
@@ -118,20 +119,20 @@ object PerSourceTouchPolicy {
      * isUserTouchAuthorizing()), "post-lift" (200..2000 ms after a
      * lift, from the real finger signal). "none" authorises nothing.
      */
-    /** Post-lift authorization opens right after the 35 ms (1 30fps tick) InputDispatcher settle guard. */
-    const val POST_LIFT_MIN_MS = 35L
-    const val POST_LIFT_MAX_MS = 2000L
+    /** Post-lift authorization opens right after the 18 ms settle guard and closes at 450 ms to prevent 2 s ghost tails. */
+    const val POST_LIFT_MIN_MS = 18L
+    const val POST_LIFT_MAX_MS = 450L
 
     fun authorizationLeg(source: ExecutionSource): String {
         if (!requiresTouch(source)) return "exempt"
-        if (UserTouchState.isUserTouchAuthorizing()) return "touch-authorizing"
-        // G3 (v341) + 30fps latency fix: post-lift window from the REAL finger
-        // signal opens at 35 ms (matching GestureExecutionAuthority's 35 ms
-        // settle hold-off — previously 200 ms blocked 6 full 30 fps frames
-        // after every tap/flick).
+        val nowMs = System.currentTimeMillis()
+        // Never authorize while the user's physical finger is actively held down
+        // (eliminates guaranteed upstream -> over-finger rejection loops).
+        if (com.assistant.PhysicalTouchState.isDown(nowMs)) return "none"
+        if (UserTouchState.isUserTouchAuthorizing(nowMs)) return "touch-authorizing"
         val liftMs = com.assistant.PhysicalTouchState.lastLiftMs()
         if (liftMs != 0L) {
-            val ageMs = System.currentTimeMillis() - liftMs
+            val ageMs = nowMs - liftMs
             if (ageMs in POST_LIFT_MIN_MS..POST_LIFT_MAX_MS) return "post-lift"
         }
         return "none"

@@ -37,6 +37,7 @@ import kotlin.math.hypot
  * Pure Kotlin (no Android): pinned in the batch-1 harness (group 20).
  */
 object FrameEffectVerifier {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "FrameEffectVerifier")
 
     fun effectConfirmed(pre: RuntimeFrame, post: RuntimeFrame, actionClass: ActionClass?): Boolean {
         if (!pre.ballX.isFinite() || !pre.ballY.isFinite() ||

@@ -413,20 +413,30 @@ object GoalkeeperActionRouter {
             else -> "SAVE"
         }
 
-        // No64-D33: name every decision-path engine and its output in the
-        // log, so a live session proves which engines are active. The line
-        // is built by the pure decisionLogLine() above; the RuntimeLogger
-        // call itself is guarded so a logging failure can never fail
-        // routing (HybridExecutionTerminal.route precedent).
-        try {
-            com.assistant.diagnostic.RuntimeLogger.log(
-                decisionLogLine(action, anticipation, panicOverride, panic, safety, collision, cross, keeperBias, farPostCoverage, nearPostCoverage, crossIntercept, longBallThreat, routerArm, decision.isOneVsOne),
-                "GOALKEEPER"
-            )
-        } catch (_: Throwable) {
-            // Logging must never fail routing.
+        val nowLog = System.currentTimeMillis()
+        if (action != lastLoggedAction || nowLog - lastDecisionLogMs >= 500L) {
+            lastLoggedAction = action
+            lastDecisionLogMs = nowLog
+            try {
+                com.assistant.diagnostic.RuntimeLogger.log(
+                    decisionLogLine(action, anticipation, panicOverride, panic, safety, collision, cross, keeperBias, farPostCoverage, nearPostCoverage, crossIntercept, longBallThreat, routerArm, decision.isOneVsOne),
+                    "GOALKEEPER"
+                )
+            } catch (_: Throwable) {
+                // Logging must never fail routing.
+            }
         }
 
         return action
     }
+
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "GoalkeeperActionRouter",
+        maxFrameAgeMs = 110L,
+        maxComputeBudgetMs = 2f,
+        emergencyExempt = true
+    )
+
+    @Volatile private var lastLoggedAction: GoalkeeperAction? = null
+    @Volatile private var lastDecisionLogMs: Long = 0L
 }

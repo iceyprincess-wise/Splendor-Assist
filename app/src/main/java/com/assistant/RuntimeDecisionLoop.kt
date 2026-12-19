@@ -6,7 +6,10 @@ import com.assistant.execution.CentralExecutionBus
 import com.assistant.execution.ContributionRegistry
 import com.assistant.execution.ExecutionRequest
 import com.assistant.execution.ExecutionSource
+import com.assistant.execution.GestureBudgetGate
 import com.assistant.execution.HybridExecutionTerminal
+import com.assistant.latency.AntiLatencyHub
+import com.assistant.latency.EngineAntiLatency
 import com.assistant.overlay.interceptor.PerSourceTouchPolicy
 import com.assistant.runtime.ActionClass
 import com.assistant.runtime.EngineContribution
@@ -19,6 +22,17 @@ import kotlin.math.hypot
 import kotlin.math.sin
 
 object RuntimeDecisionLoop {
+
+    val antiLatency = EngineAntiLatency(
+        engineName = "RuntimeDecisionLoop",
+        maxFrameAgeMs = 150L,
+        maxComputeBudgetMs = 8f,
+        allowDurationStretch = true
+    )
+
+    private val actionValues = ActionClass.values()
+    private val coolingCache = BooleanArray(actionValues.size)
+    private val confFactorCache = FloatArray(actionValues.size) { 1f }
 
     private const val MAX_OPTICAL_VARIANCE_FOR_ACTION = 0.85f
     private var lastCaptureId = -1L
@@ -84,12 +98,9 @@ object RuntimeDecisionLoop {
     private val idleFgForceOff = AtomicLong(0L)
     private val idleFgNotGame = AtomicLong(0L)
     private val idleFgDisabled = AtomicLong(0L)
-    // COLLECT_ZERO ramp (Ed 22:36 WAT): when the fg gate re-opens after
-    // a starved period, release the load gradually — collect every 4th
-    // frame for the first 20 ramp frames, then every 2nd for the next
-    // 20, then every frame. Frame-skipping so arbitration is never
-    // biased toward particular engines.
-    private const val COLLECT_RAMP_FRAMES = 12
+    // COLLECT_ZERO ramp: tight 4-frame release (~130 ms) so returning to eFootball
+    // unlocks swiftly without stalling decisions.
+    private const val COLLECT_RAMP_FRAMES = 4
     private const val COLLECT_RAMP_MIN_STARVED_FRAMES = 15L
     @Volatile private var rampFramesRemaining = 0
     @Volatile private var rampFrameIndex = 0
@@ -153,6 +164,13 @@ object RuntimeDecisionLoop {
         decisions.incrementAndGet()
         lastUpdatedMs = System.currentTimeMillis()
 
+        // Early stale-frame latency cull before running 65 gameplay contributors.
+        if (antiLatency.shouldSkipForLatency(frame.capturedAtNanos, isEmergency = frame.panic)) {
+            staleFrame.incrementAndGet()
+            lastAction = "idle-latency-stale"
+            return false
+        }
+
         // COLLECT_ZERO: name the fg sub-cause instead of guessing — the
         // merged idleFg hid whether the block was own UI, FORCE_OFF,
         // AUTO-not-game, or disabled. Zero behaviour change: the gate
@@ -187,7 +205,7 @@ object RuntimeDecisionLoop {
         }
 
         // COLLECT_ZERO ramp: only engage after real prolonged fg absence (>= 15 frames / 0.5 s),
-        // and finish in 12 frames so transient UI flickers never stall decisions for 1.3 seconds.
+        // and finish in 4 frames (~130 ms) so transient UI flickers never stall decisions.
         if (idleFgSinceCollect.get() >= COLLECT_RAMP_MIN_STARVED_FRAMES && rampFramesRemaining <= 0) {
             rampFramesRemaining = COLLECT_RAMP_FRAMES
             rampFrameIndex = 0
@@ -197,7 +215,7 @@ object RuntimeDecisionLoop {
             rampFrameIndex++
             rampFramesRemaining--
             val collectThisFrame = when {
-                rampFrameIndex <= 6 -> rampFrameIndex % 2 == 1
+                rampFrameIndex <= 2 -> rampFrameIndex % 2 == 1
                 else -> true
             }
             if (rampFrameIndex >= COLLECT_RAMP_FRAMES) {
@@ -238,181 +256,183 @@ object RuntimeDecisionLoop {
         // a through pass on its own. Best-effort (never fails onFrame).
         try { ThroughPassSanitizerGateway.maybeSanitize(frame) } catch (_: Throwable) { }
 
-        // SPLENDOR_AUTHORITY_REACHES_ARBITRATION_V1 - the master authority
-        // slider used to reach RuntimeObservation only, so it could not change
-        // what the engine actually did. Scale the weight every arbiter reads
-        // (weight = authority * confidence) by the operator authority. At the
-        // 100% default the factor is 1.0, so default behaviour is unchanged.
-        // LIGHTWEIGHT-1 (corrected 2G): authority constant 100 (the Mod Menu
-        // default; factor 1.0, behaviour unchanged). RuntimePerformanceCoordinator
-        // was NOT deleted — it still exists with live callers; only the Mod Menu
-        // authority write path was removed in Piece 1.
-        val authorityFactor = try {
-            (SmartAssistRepository.configuration().authority / 100f).coerceIn(0.1f, 1f)
-        } catch (_: Throwable) { 1f }
-        val matchReadyForSlots = ControlMappingTrainer.matchActive ||
-            (MatchStateEngine.current().known &&
-                ControlMappingTrainer.uiMode != ControlMappingTrainer.UiMode.SETTINGS)
-        val contributions = ArrayList<EngineContribution>()
-        idleFgSinceCollect.set(0L)
-        for (c in GameplayEngineRegistry.collect(frame)) {
-            if (ActionOutcomeVerifier.cooling(c.actionClass)) continue
-            val scaled = c.copy(confidence = c.confidence * ActionOutcomeVerifier.confidenceFactor(c.actionClass) * EngineCreditStore.credit(c.engine))
-            val reqSlot = requiredControlSlot(scaled)
-            if (reqSlot == 0 || (matchReadyForSlots && ControlMappingTrainer.isSlotTrained(reqSlot))) {
-                contributions.add(if (authorityFactor >= 1f) scaled else scaled.copy(authority = (scaled.authority * authorityFactor).coerceIn(0f, 1f)))
-            } else {
-                if (scaled.actionClass == ActionClass.TACKLE || scaled.actionClass == ActionClass.PRESSURE_CALL) {
-                    val nowDrop = System.currentTimeMillis()
-                    if (nowDrop - lastSlotDropLogMs >= 5_000L) {
-                        lastSlotDropLogMs = nowDrop
-                        try {
-                            com.assistant.diagnostic.RuntimeLogger.log(
-                                "SLOT-DROP action=${scaled.actionClass} slot=$reqSlot engine=${scaled.engine} matchActive=${ControlMappingTrainer.matchActive} matchKnown=${MatchStateEngine.current().known}",
-                                "SLOT"
-                            )
-                        } catch (_: Throwable) { }
+        val decideStartNanos = System.nanoTime()
+        try {
+            val authorityFactor = try {
+                (SmartAssistRepository.configuration().authority / 100f).coerceIn(0.1f, 1f)
+            } catch (_: Throwable) { 1f }
+            val matchReadyForSlots = ControlMappingTrainer.matchActive ||
+                (MatchStateEngine.current().known &&
+                    ControlMappingTrainer.uiMode != ControlMappingTrainer.UiMode.SETTINGS)
+
+            // Cache cooling & confidenceFactor once per frame (12 calls instead of ~120 synchronized calls).
+            for (i in actionValues.indices) {
+                val ac = actionValues[i]
+                coolingCache[i] = ActionOutcomeVerifier.cooling(ac)
+                confFactorCache[i] = ActionOutcomeVerifier.confidenceFactor(ac)
+            }
+
+            val contributions = ArrayList<EngineContribution>()
+            idleFgSinceCollect.set(0L)
+            for (c in GameplayEngineRegistry.collect(frame)) {
+                val ord = c.actionClass.ordinal
+                if (coolingCache[ord]) continue
+                val scaled = c.copy(confidence = c.confidence * confFactorCache[ord] * EngineCreditStore.credit(c.engine))
+                val reqSlot = requiredControlSlot(scaled)
+                if (reqSlot == 0 || (matchReadyForSlots && ControlMappingTrainer.isSlotTrained(reqSlot))) {
+                    contributions.add(if (authorityFactor >= 1f) scaled else scaled.copy(authority = (scaled.authority * authorityFactor).coerceIn(0f, 1f)))
+                } else {
+                    if (scaled.actionClass == ActionClass.TACKLE || scaled.actionClass == ActionClass.PRESSURE_CALL) {
+                        val nowDrop = System.currentTimeMillis()
+                        if (nowDrop - lastSlotDropLogMs >= 5_000L) {
+                            lastSlotDropLogMs = nowDrop
+                            try {
+                                com.assistant.diagnostic.RuntimeLogger.log(
+                                    "SLOT-DROP action=${scaled.actionClass} slot=$reqSlot engine=${scaled.engine} matchActive=${ControlMappingTrainer.matchActive} matchKnown=${MatchStateEngine.current().known}",
+                                    "SLOT"
+                                )
+                            } catch (_: Throwable) { }
+                        }
                     }
                 }
             }
-        }
-        val netHold = false
-        
-        // ConAI Meta-Arbiter decision loop
-        val best = ConAIEngine.arbitrate(frame, contributions, netHold)
+            val netHold = false
 
-        if (best == null) maybeTriggerParkedLane(frame)
+            // ConAI Meta-Arbiter decision loop
+            val best = ConAIEngine.arbitrate(frame, contributions, netHold)
 
-        val parked = if (best == null) ContributionRegistry.drainBest() else null
+            if (best == null) maybeTriggerParkedLane(frame)
 
-        val chooseNullBefore = chooseNull.get()
-        val rawRequest = chooseRequest(best, parked, frame)
-        val request = rawRequest?.copy(gestureEnvelope = mintOrRefreshGestureEnvelope(android.os.SystemClock.elapsedRealtime()))
-        if (request == null) {
-            if (chooseNull.get() == chooseNullBefore) {
-                idleNoContribution.incrementAndGet()
-                lastAction = "idle-no-contribution"
-            } else {
-                lastAction = "idle-choose-null"
-            }
-            return false
-        }
+            val parked = if (best == null) ContributionRegistry.drainBest() else null
 
-        // ── Crowding Zone detection ─────────────────────────────────
-        // Runs BEFORE amplifiers. Arms the duration cap and updates
-        // AdapterSignalBus.crowdingZone for LagVerdictEngine next poll.
-        val inCrowdedZone = CrowdingZoneDetector.evaluate(frame)
-
-        val finalRequest = request
-
-        // ── Captaincy Skill amplification ────────────────────────────────
-        // Compatibility timing policy driven by a local fatigue proxy.
-        // Do NOT stretch PASS gestures: in eFootball, holding Pass charges
-        // the power bar and makes the carrier hold the ball until tackled.
-        val captaincy = CaptaincySkillEngine.evaluate(frame)
-        val resolvedRequest = if (captaincy.active && finalRequest.actionClass != ActionClass.PASS) {
-            val liftedDuration = (finalRequest.duration * captaincy.teamLiftFactor).toLong()
-            finalRequest.copy(
-                duration = (liftedDuration + captaincy.composureBoostMs)
-                    .coerceIn(15L, 85L)
-            )
-        } else finalRequest
-
-        // ── Crowding Zone saturation cap ──────────────────────────────
-        // Penalty box / corner: both amplifiers peak simultaneously.
-        // Cap at 45ms so inputs stay deliberate, not desperate spam.
-        val terminalRequest = if (inCrowdedZone && resolvedRequest.duration > 45L) {
-            resolvedRequest.copy(duration = resolvedRequest.duration.coerceAtMost(45L))
-        } else resolvedRequest
-
-        if (HybridExecutionTerminal.isMovementHold(terminalRequest) && !PerSourceTouchPolicy.isAuthorizationSatisfied(terminalRequest.source)) {
-            moveHeldNoTouch.incrementAndGet()
-            lastAction = "idle-no-touch-move"
-            return false
-        }
-
-        val requestSlot = slotForRequest(terminalRequest.actionClass)
-        if (requestSlot >= 0 && frame.userIntentMask and UserIntentVision.slotBit(requestSlot) != 0) {
-            intentHeld.incrementAndGet()
-            lastAction = "idle-intent-held"
-            return false
-        }
-
-        // User Pass-tap channeling: if the user just tapped Pass (Slot 3) on hardware
-        // evdev within 160 ms, never queue a second delayed assist PASS tap on top of
-        // theirs (a duplicate Pass tap re-charges the power bar and causes dispossession).
-        if (terminalRequest.actionClass == ActionClass.PASS &&
-            PhysicalTouchState.wasSlotRecentlyTapped(UserIntentVision.SLOT_PASS, 160L)
-        ) {
-            intentHeld.incrementAndGet()
-            lastAction = "idle-user-pass-channel"
-            return false
-        }
-
-        if (requestSlot == 0) {
-            val userDir = frame.userIntentDirection
-            if (userDir != null && userDir.magnitude >= com.assistant.overlay.interceptor.JoystickKnobReader.MIN_DIRECTION_MAGNITUDE) {
-                val rdx = terminalRequest.endX - terminalRequest.startX
-                val rdy = terminalRequest.endY - terminalRequest.startY
-                val rlen = hypot(rdx, rdy)
-                if (rlen > 0f) {
-                    val dot = (rdx / rlen) * userDir.dirX + (rdy / rlen) * userDir.dirY
-                    if (dot < 0f) {
-                        intentDirectionHeld.incrementAndGet()
-                        lastAction = "idle-intent-opposed"
-                        return false
-                    }
+            val chooseNullBefore = chooseNull.get()
+            val rawRequest = chooseRequest(best, parked, frame)
+            val request = rawRequest?.copy(gestureEnvelope = mintOrRefreshGestureEnvelope(android.os.SystemClock.elapsedRealtime()))
+            if (request == null) {
+                if (chooseNull.get() == chooseNullBefore) {
+                    idleNoContribution.incrementAndGet()
+                    lastAction = "idle-no-contribution"
+                } else {
+                    lastAction = "idle-choose-null"
                 }
+                return false
             }
-        }
 
-        // SHOT / PASS AIM STEER: pre-steer the stick toward the shot or pass aim
-        // before the button tap lands so the carrier opens hips cleanly instead of
-        // firing off-balance along a stale stick angle.
-        if ((terminalRequest.actionClass == ActionClass.SHOT || terminalRequest.actionClass == ActionClass.PASS) && best != null) {
-            routeShotAimSteer(best, terminalRequest, frame)
-        }
+            // ── Crowding Zone detection ─────────────────────────────────
+            // Runs BEFORE amplifiers. Arms the duration cap and updates
+            // AdapterSignalBus.crowdingZone for LagVerdictEngine next poll.
+            val inCrowdedZone = CrowdingZoneDetector.evaluate(frame)
 
-        // Register before publishing: the bus consumer runs on another thread.
-        ActionOutcomeVerifier.recordDispatch(terminalRequest, frame)
-        val accepted = HybridExecutionTerminal.route(terminalRequest)
-        // G2 (item 20): timing-feedback submit leg — only when the bus accepts.
-        if (accepted) GestureTimingFeedbackEngine.recordSubmission(terminalRequest.actionId)
-        // PULSE-3: submit leg (measurement only).
-        if (accepted) try { com.assistant.RuntimePulseEngine.recordSubmit(terminalRequest.actionId.hashCode(), frame.capturedAtNanos, System.nanoTime()) } catch (_: Throwable) { }
-        if (!accepted) {
-            routeRejected.incrementAndGet()
-            ActionOutcomeVerifier.cancelDispatch(terminalRequest.actionId)
-            // L5 / Q68-55 (batch 1): the decision-error hook, wired at the
-            // dispatch site — a route rejection is a decision that failed
-            // to execute. (SmartAssistMetrics.noteDecisionError had zero
-            // callers before this round.)
-            SmartAssistMetrics.noteDecisionError()
-        }
-        if (accepted) {
-            routed.incrementAndGet()
-            // Queue item 13: the route-accept recordDispatch call is
-            // DELETED — the end-to-end leg now records once per executed
-            // gesture at the consume site (SmartAssistAccessibilityEngine
-            // .executeDirectRequest), which covers every dispatch path
-            // (RDL's own accepted branch executed zero times in v220,
-            // so the leg never recorded). See PipelineLatencyMonitor.
+            val finalRequest = request
 
-            // L5 / Q68-55 (batch 1): the action-triggered hook, wired at
-            // the dispatch site. (noteActionTriggered had zero callers
-            // before this round; the snapshot published permanent 0s.)
-            SmartAssistMetrics.noteActionTriggered()
-            try {
-                com.assistant.events.GameplayEventHub.emit(
-                    "routed",
-                    "source=${request.source} phase=${request.phase}"
+            // ── Captaincy Skill amplification ────────────────────────────────
+            // Compatibility timing policy driven by a local fatigue proxy.
+            // Never stretch discrete action buttons (PASS/SHOT/TACKLE/THROUGH/CROSS/SWITCH/PRESSURE_CALL):
+            // holding charges the power bar or delays release.
+            val captaincy = CaptaincySkillEngine.evaluate(frame)
+            val isDiscreteAction = isDiscreteButtonAction(finalRequest.actionClass)
+            val resolvedRequest = if (captaincy.active && !isDiscreteAction) {
+                val liftedDuration = (finalRequest.duration * captaincy.teamLiftFactor).toLong()
+                finalRequest.copy(
+                    duration = antiLatency.cleanseDuration(
+                        liftedDuration + captaincy.composureBoostMs,
+                        isDiscreteTap = false
+                    )
                 )
-            } catch (_: Throwable) {
+            } else finalRequest
+
+            // ── Crowding Zone saturation cap ──────────────────────────────
+            // Penalty box / corner: both amplifiers peak simultaneously.
+            // Cap at 42ms so inputs stay deliberate, not desperate spam.
+            val terminalRequest = if (inCrowdedZone && resolvedRequest.duration > 42L) {
+                resolvedRequest.copy(duration = resolvedRequest.duration.coerceAtMost(42L))
+            } else resolvedRequest
+
+            if (HybridExecutionTerminal.isMovementHold(terminalRequest) && !PerSourceTouchPolicy.isAuthorizationSatisfied(terminalRequest.source)) {
+                moveHeldNoTouch.incrementAndGet()
+                lastAction = "idle-no-touch-move"
+                return false
             }
+
+            val requestSlot = slotForRequest(terminalRequest.actionClass)
+            if (requestSlot >= 0 && frame.userIntentMask and UserIntentVision.slotBit(requestSlot) != 0) {
+                intentHeld.incrementAndGet()
+                lastAction = "idle-intent-held"
+                return false
+            }
+
+            // User Pass-tap channeling: if the user just tapped Pass (Slot 3) on hardware
+            // evdev within 160 ms, never queue a second delayed assist PASS tap on top of
+            // theirs (a duplicate Pass tap re-charges the power bar and causes dispossession).
+            if (terminalRequest.actionClass == ActionClass.PASS &&
+                PhysicalTouchState.wasSlotRecentlyTapped(UserIntentVision.SLOT_PASS, 160L)
+            ) {
+                intentHeld.incrementAndGet()
+                lastAction = "idle-user-pass-channel"
+                return false
+            }
+
+            if (requestSlot == 0) {
+                val userDir = frame.userIntentDirection
+                if (userDir != null && userDir.magnitude >= com.assistant.overlay.interceptor.JoystickKnobReader.MIN_DIRECTION_MAGNITUDE) {
+                    val rdx = terminalRequest.endX - terminalRequest.startX
+                    val rdy = terminalRequest.endY - terminalRequest.startY
+                    val rlen = hypot(rdx, rdy)
+                    if (rlen > 0f) {
+                        val dot = (rdx / rlen) * userDir.dirX + (rdy / rlen) * userDir.dirY
+                        if (dot < 0f) {
+                            intentDirectionHeld.incrementAndGet()
+                            lastAction = "idle-intent-opposed"
+                            return false
+                        }
+                    }
+                }
+            }
+
+            // Register before publishing: the bus consumer runs on another thread.
+            ActionOutcomeVerifier.recordDispatch(terminalRequest, frame)
+            val accepted = HybridExecutionTerminal.route(terminalRequest)
+            // G2 (item 20): timing-feedback submit leg — only when the bus accepts.
+            if (accepted) GestureTimingFeedbackEngine.recordSubmission(terminalRequest.actionId)
+            // PULSE-3: submit leg (measurement only).
+            if (accepted) try { com.assistant.RuntimePulseEngine.recordSubmit(terminalRequest.actionId.hashCode(), frame.capturedAtNanos, System.nanoTime()) } catch (_: Throwable) { }
+            if (!accepted) {
+                if (!GestureBudgetGate.isDeferred(terminalRequest.actionId)) {
+                    routeRejected.incrementAndGet()
+                    ActionOutcomeVerifier.cancelDispatch(terminalRequest.actionId)
+                    SmartAssistMetrics.noteDecisionError()
+                }
+            }
+            if (accepted) {
+                routed.incrementAndGet()
+                SmartAssistMetrics.noteActionTriggered()
+                try {
+                    com.assistant.events.GameplayEventHub.emit(
+                        "routed",
+                        "source=${request.source} phase=${request.phase}"
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+            lastAction = describe(best, parked)
+            lastWeight = best?.weight ?: 0f
+            return accepted
+        } finally {
+            val elapsedNanos = System.nanoTime() - decideStartNanos
+            antiLatency.recordWork(elapsedNanos)
+            AntiLatencyHub.recordDecideStage(elapsedNanos / 1_000_000f)
         }
-        lastAction = describe(best, parked)
-        lastWeight = best?.weight ?: 0f
-        return accepted
+    }
+
+    private fun isDiscreteButtonAction(actionClass: ActionClass?): Boolean = when (actionClass) {
+        ActionClass.PASS,
+        ActionClass.SHOT,
+        ActionClass.TACKLE,
+        ActionClass.THROUGH,
+        ActionClass.CROSS,
+        ActionClass.SWITCH,
+        ActionClass.PRESSURE_CALL -> true
+        else -> false
     }
 
     // ── Output stage: AnalogDeflection + JoystickSlewLimiter ─────────
@@ -517,49 +537,6 @@ object RuntimeDecisionLoop {
         return if (rlen > 0f) (rx / rlen) to (ry / rlen) else (toX to toY)
     }
 
-    // SHOT / PASS AIM STEER: the game's real aim input is the left stick,
-    // and a SHOT/PASS routes only a button tap — the stick stays wherever
-    // the last MOVE left it (or centred), so the kick goes in the stick's
-    // stale direction unless pre-steered. Pre-steer obeys the live touch
-    // authorization gate and never fights the user's held joystick or stick
-    // direction. Duration is capped to 16..24 ms so the button tap fires
-    // crisply on the very next gesture tick without delaying release.
-    private fun routeShotAimSteer(best: EngineContribution, shotRequest: ExecutionRequest, frame: RuntimeFrame) {
-        if (!PerSourceTouchPolicy.isAuthorizationSatisfied(ExecutionSource.SMART_ASSIST)) return
-        if (frame.userIntentMask and UserIntentVision.slotBit(0) != 0) return
-        val originX = best.aimOriginX ?: frame.ballX
-        val originY = best.aimOriginY ?: frame.ballY
-        val dx = best.targetX - originX
-        val dy = best.targetY - originY
-        val distance = hypot(dx, dy)
-        if (!distance.isFinite() || distance <= 0f) return
-        val dirX = dx / distance
-        val dirY = dy / distance
-        val userDir = frame.userIntentDirection
-        if (userDir != null && userDir.magnitude >= com.assistant.overlay.interceptor.JoystickKnobReader.MIN_DIRECTION_MAGNITUDE) {
-            if (dirX * userDir.dirX + dirY * userDir.dirY < 0f) return
-        }
-        val (slewX, slewY) = slewLimitDirection(dirX, dirY, frame.hasBall, urgent = true)
-        val deflection = analogDeflectionRadius(distance)
-        val joyX = frameWidth() * ControlMappingTrainer.joystickCenterX()
-        val joyY = frameHeight() * ControlMappingTrainer.joystickCenterY()
-        val preSteerDuration = shotRequest.duration.coerceIn(16L, 24L)
-        val move = ExecutionRequest(
-            source = ExecutionSource.SMART_ASSIST,
-            phase = ActionClass.MOVE.ordinal,
-            startX = joyX,
-            startY = joyY,
-            endX = (joyX + slewX * deflection).coerceIn(0f, frameWidth() - 1f),
-            endY = (joyY + slewY * deflection).coerceIn(0f, frameHeight() - 1f),
-            duration = preSteerDuration,
-            gestureEnvelope = shotRequest.gestureEnvelope,
-            aimMotion = null,
-            actionClass = ActionClass.MOVE,
-            engine = best.engine
-        )
-        HybridExecutionTerminal.route(move)
-    }
-
     internal fun chooseRequest(
         best: EngineContribution?,
         parked: ExecutionRequest?,
@@ -567,50 +544,19 @@ object RuntimeDecisionLoop {
     ): ExecutionRequest? {
         // SWITCH (Phase 5, step 2): a switch request is only
         // meaningful when the game cursor is known — the switch is
-        // FROM the cursor player TOWARD the target point. frame.cursorId
-        // is null when no ring was seen this frame (or the ring was ambiguous); without it there is no "from" to
-        // switch away from, so the request dies here. Placed BEFORE
-        // the parked return so the parked lane cannot smuggle a
-        // cursor-less switch through: the effective class is the
-        // parked entry's when best is null, best's otherwise.
-        // Fail-open: every other class is untouched, and a SWITCH
-        // with a known cursor passes.
+        // FROM the cursor player TOWARD the target point.
         if ((parked?.actionClass == ActionClass.SWITCH || best?.actionClass == ActionClass.SWITCH) && frame.cursorId == null) {
             chooseNull.incrementAndGet()
             return null
         }
-        // D-23-02/D3: the drained entry is a PARKED contribution (the only
-        // source that parks is SMART_ASSIST), not an emergency - emergency
-        // sources (GK/INT) bypass the map entirely. The old code compared
-        // its priority against SMART_ASSIST's (90 > 90), which could never
-        // be true, so the branch was dead and the drained entry was
-        // silently dropped whenever a ConAI best existed. Precedence is
-        // now explicit: a parked entry is the fallback when arbitration
-        // has no best; it never outranks a live best (bus rings already
-        // give GK/INT priority over SMART_ASSIST).
         if (parked != null && best == null) {
             return parked
         }
         if (best == null) return null
 
-        // PRESSURE_CALL — Call for Pressure (2026-11-29): flick the
-        // Pressure button UP. Konami's Call for Pressure is a GAME
-        // COMMAND on the arrow-marked (Next Player Indicator) second
-        // man — the game drives him while the joystick steers the
-        // controlled man — so it is NOT a joystick move and must not
-        // go through the aim-origin/deflection path below (that path
-        // would flick toward the ball, not up). The swipe starts on
-        // the Pressure button (slot 4, the Dash & Pressure button —
-        // see requiredControlSlot) and flicks straight up by the standard
-        // 8%-of-min-dimension radius, at the 20 ms tap duration. The
-        // target is carried only for the dispatch log. Same
-        // slot-trained gate as every slot-routed action: an untrained
-        // slot 4 means no flick, never a joystick fallback.
-        // DECISION ownership: the marking builder decides WHEN to call
-        // (trap moment, escape-route cover, short bursts) and emits a
-        // PRESSURE_CALL contribution; this branch is only the
-        // actuation. The beaten tracker judges the burst by owner
-        // continuity (see BeatenPresserTracker.noteAttempt).
+        val latSnap = AntiLatencyHub.current()
+
+        // PRESSURE_CALL — Call for Pressure: flick Pressure button (Slot 4) straight UP.
         if (best.actionClass == ActionClass.PRESSURE_CALL) {
             val pressureSlot = requiredControlSlot(best)
             val matchReadyForSlots = ControlMappingTrainer.matchActive ||
@@ -620,15 +566,15 @@ object RuntimeDecisionLoop {
             val center = ControlMappingTrainer.slotCenter(pressureSlot)
             val flickStartX = center.first * frameWidth()
             val flickStartY = center.second * frameHeight()
-            val flickRadius = minOf(frameWidth(), frameHeight()) * 0.08f
-            val pulse = try { RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
-            val forwardLatencyNanos = (pulse?.forwardLeadMs?.coerceIn(0L, 120L) ?: 0L) * 1_000_000L
-            val congestionStretchMs = ((pulse?.holdStretchMs ?: 0f) * 0.10f).toLong().coerceIn(0L, 15L)
+            val flickRadius = (minOf(frameWidth(), frameHeight()) * 0.085f).coerceIn(18f, 30f)
+            val forwardLatencyNanos = if (best.latencyCompensated) 0L
+            else (latSnap.residualLeadMs.coerceIn(0f, 100f).toLong() * 1_000_000L)
             val flickMotion = com.assistant.execution.AimMotion(
                 flickStartX, flickStartY, best.targetX, best.targetY,
                 0f, 0f, frame.predictedAtNanos, flickRadius, frameWidth(), frameHeight(),
                 forwardLatencyNanos = forwardLatencyNanos
             )
+            val rawDur = (ControlMappingTrainer.personalDuration(best.actionClass, best.durationHintMs) * executionBias(best.actionClass)).toLong()
             return ExecutionRequest(
                 aimMotion = flickMotion,
                 actionClass = best.actionClass,
@@ -641,7 +587,7 @@ object RuntimeDecisionLoop {
                 startY = flickStartY,
                 endX = flickStartX,
                 endY = (flickStartY - flickRadius).coerceIn(0f, frameHeight() - 1f),
-                duration = ((ControlMappingTrainer.personalDuration(best.actionClass, best.durationHintMs) * executionBias(best.actionClass)).toLong() + congestionStretchMs).coerceIn(15L, 85L)
+                duration = antiLatency.cleanseDuration(rawDur, isDiscreteTap = true)
             )
         }
 
@@ -693,7 +639,20 @@ object RuntimeDecisionLoop {
             } else {
                 dirX to dirY
             }
-            deflectionRadius = analogDeflectionRadius(distance)
+            // Button geometry:
+            // - PASS/SHOT/TACKLE: compact 10..15px directional micro-flick staying 100% inside
+            //   the ~27.5px button circle so taps always register cleanly without dragging off.
+            // - THROUGH/CROSS/SWITCH: crisp 18..30px directional flick.
+            // - Joystick (slot 0): analog deflection bounded by measured knob maxDragPx.
+            deflectionRadius = when {
+                controlSlot == 0 -> analogDeflectionRadius(distance)
+                best.actionClass == ActionClass.PASS ||
+                    best.actionClass == ActionClass.SHOT ||
+                    best.actionClass == ActionClass.TACKLE ->
+                    (minOf(frameWidth(), frameHeight()) * 0.048f).coerceIn(10f, 15f)
+                else ->
+                    (minOf(frameWidth(), frameHeight()) * 0.085f).coerceIn(18f, 30f)
+            }
             leadX = (startX + aimDirX * deflectionRadius).coerceIn(0f, frameWidth() - 1f)
             leadY = (startY + aimDirY * deflectionRadius).coerceIn(0f, frameHeight() - 1f)
             if (controlSlot == 0 && hypot(leadX - startX, leadY - startY) < 2f) {
@@ -708,16 +667,16 @@ object RuntimeDecisionLoop {
         val origin = frame.entities.firstOrNull { it.id == best.aimEntityId } ?: if (controlSlot == 0) mover else null
         val originVx = origin?.velocityXPerSecond ?: frame.ballVelocityXPerSecond
         val originVy = origin?.velocityYPerSecond ?: frame.ballVelocityYPerSecond
-        // Embedded per-engine latency & congestion adaptation (no separate perf service):
-        // forwardLeadMs feeds AimMotion's velocity lead (capped 0..120ms); holdStretchMs
-        // extends duration modestly under server congestion (capped 0..15ms) EXCEPT on
-        // PASS, where extra hold time charges eFootball's power bar and delays ball release.
-        val pulse = try { RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
-        val forwardLatencyNanos = (pulse?.forwardLeadMs?.coerceIn(0L, 120L) ?: 0L) * 1_000_000L
-        val congestionStretchMs = if (best.actionClass == ActionClass.PASS) {
+        // De-stacked lead via AntiLatencyHub (residualLeadMs subtracts lead already applied
+        // by FrameAssembler; 0 if contributor already compensated). Zero congestion stretch
+        // on discrete buttons so taps stay instant and never over-charge power bars.
+        val forwardLatencyNanos = if (best.latencyCompensated) 0L
+        else (latSnap.residualLeadMs.coerceIn(0f, 100f).toLong() * 1_000_000L)
+        val isDiscrete = isDiscreteButtonAction(best.actionClass)
+        val congestionStretchMs = if (isDiscrete || best.latencyCompensated) {
             0L
         } else {
-            ((pulse?.holdStretchMs ?: 0f) * 0.10f).toLong().coerceIn(0L, 15L)
+            (latSnap.holdStretchMs / 2L).coerceIn(0L, 12L)
         }
         val motion = com.assistant.execution.AimMotion(aimOriginX, aimOriginY, best.targetX, best.targetY,
             (target?.velocityXPerSecond ?: 0f) - originVx, (target?.velocityYPerSecond ?: 0f) - originVy,
@@ -736,13 +695,19 @@ object RuntimeDecisionLoop {
             endX = leadX.coerceAtLeast(0f),
             endY = leadY.coerceAtLeast(0f),
             duration = run {
-                val base = ((ControlMappingTrainer.personalDuration(best.actionClass, best.durationHintMs) * executionBias(best.actionClass)).toLong() + congestionStretchMs).coerceIn(15L, 85L)
-                if (best.barge) base.coerceAtMost(20L) else base
+                val raw = (ControlMappingTrainer.personalDuration(best.actionClass, best.durationHintMs) * executionBias(best.actionClass)).toLong()
+                val clean = if (isDiscrete) {
+                    antiLatency.cleanseDuration(raw, isDiscreteTap = true)
+                } else {
+                    antiLatency.cleanseDuration(raw + congestionStretchMs, isDiscreteTap = false)
+                }
+                if (best.barge) clean.coerceAtMost(20L) else clean
             }
         )
     }
 
     private fun maybeTriggerParkedLane(frame: RuntimeFrame) {
+        if (PhysicalTouchState.isDown() || GestureBudgetGate.isFingerBlocking()) return
         val now = SystemClock.elapsedRealtime()
         if (now - lastParkedTriggerMs < PARKED_TRIGGER_MIN_INTERVAL_MS) return
         val service = SmartAssistAccessibilityEngine.globalInstance ?: return
@@ -801,7 +766,7 @@ object RuntimeDecisionLoop {
         ActionClass.PRESSURE_CALL -> 4
         ActionClass.SHOT, ActionClass.TACKLE -> 2
         ActionClass.PASS, ActionClass.CROSS, ActionClass.SWITCH -> 3
-        ActionClass.MOVE, ActionClass.EVADE -> 0
+        ActionClass.MOVE, ActionClass.EVADE, ActionClass.DEFEND, ActionClass.KEEPER -> 0
         else -> -1
     }
 

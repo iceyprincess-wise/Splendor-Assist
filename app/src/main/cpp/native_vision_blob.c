@@ -133,6 +133,46 @@ Java_com_assistant_NativeBridge_nativeExtractBlobs(
         return -3;
     }
 
+    // Adaptive pitch-grass exclusion (active ONLY on full match frames >= 64x64
+    // where >= 20% of the playable pitch region is green grass; small/synthetic
+    // test buffers run the exact original rule unchanged).
+    int isPitchFrame = 0;
+    int grassR = 0, grassG = 0, grassB = 0, grassLum = 120;
+    if (width >= 64 && height >= 64) {
+        int gx0 = width / 10;
+        int gx1 = width - gx0;
+        int gy0 = (height * 18) / 100;
+        int gy1 = (height * 82) / 100;
+        int stepX = (gx1 - gx0) / 8;
+        int stepY = (gy1 - gy0) / 8;
+        if (stepX < 1) stepX = 1;
+        if (stepY < 1) stepY = 1;
+        int totalSamples = 0, grassSamples = 0;
+        int sumGR = 0, sumGG = 0, sumGB = 0;
+        for (int sy = gy0; sy < gy1; sy += stepY) {
+            const uint8_t* srow = pixels + (size_t)sy * (size_t)rowStride;
+            for (int sx = gx0; sx < gx1; sx += stepX) {
+                const uint8_t* sp = srow + (size_t)sx * (size_t)pixelStride;
+                int sr = sp[0], sg = sp[1], sb = sp[2];
+                totalSamples++;
+                if (sg > sr + 8 && sg > sb + 12 && sg >= 70 && sg <= 200 && sr >= 30 && sr <= 160 && sb >= 15 && sb <= 130) {
+                    sumGR += sr; sumGG += sg; sumGB += sb;
+                    grassSamples++;
+                }
+            }
+        }
+        if (totalSamples > 0 && grassSamples * 5 >= totalSamples && grassSamples >= 8) {
+            isPitchFrame = 1;
+            grassR = sumGR / grassSamples;
+            grassG = sumGG / grassSamples;
+            grassB = sumGB / grassSamples;
+            grassLum = (grassR * 13933 + grassG * 46871 + grassB * 4732) >> 16;
+        }
+    }
+    const int pitchBandTop = height / 7;
+    const int pitchBandBot = (height * 7) / 8;
+    const int darkKitMaxLum = (grassLum > 42) ? (grassLum - 32) : 10;
+
     // Pass 1: Assign labels (8-connectivity) using 2 rolling rows and
     // accumulate per-label bbox/count/RGB sums directly in L1 cache.
     for (int y = 0; y < height; y++) {
@@ -141,6 +181,7 @@ Java_com_assistant_NativeBridge_nativeExtractBlobs(
         int* prevLabels = g_rowLabels[(y - 1) & 1];
         unsigned char* curKinds = g_rowKinds[y & 1];
         unsigned char* prevKinds = g_rowKinds[(y - 1) & 1];
+        const int inPitchBand = isPitchFrame && y >= pitchBandTop && y <= pitchBandBot;
 
         for (int x = 0; x < width; x++) {
             const uint8_t* p = row + (size_t)x * (size_t)pixelStride;
@@ -149,10 +190,37 @@ Java_com_assistant_NativeBridge_nativeExtractBlobs(
             int b = p[2];
 
             int lum = (r * 13933 + g * 46871 + b * 4732) >> 16;
-            const int kind = foreground_kind(r, g, b);
+            int kind = foreground_kind(r, g, b);
+            int isForeground = 0;
+
+            if (isPitchFrame) {
+                int dr = r - grassR; if (dr < 0) dr = -dr;
+                int dg = g - grassG; if (dg < 0) dg = -dg;
+                int db = b - grassB; if (db < 0) db = -db;
+                int isPitchGrass = (g > r + 6 && g > b + 8 && dr <= 28 && dg <= 30 && db <= 28);
+                if (isPitchGrass && kind != 4) {
+                    kind = 0;
+                    isForeground = 0;
+                } else if (kind != 1) {
+                    isForeground = 1;
+                } else if (lum >= thresholdInt) {
+                    isForeground = 1;
+                } else if (inPitchBand && lum <= darkKitMaxLum && lum >= 8) {
+                    // Dark/black/navy kits inside the playable pitch band (not grass shadow).
+                    kind = 5;
+                    isForeground = 1;
+                } else if (inPitchBand && (r - g > 38 || r - b > 48)) {
+                    // Red/maroon/orange kits inside the playable pitch band.
+                    kind = 6;
+                    isForeground = 1;
+                }
+            } else {
+                isForeground = (kind != 1 || lum >= thresholdInt);
+            }
+
             curKinds[x] = (unsigned char)kind;
 
-            if (kind != 1 || lum >= thresholdInt) {
+            if (isForeground) {
                 int label = 0;
                 int leftLabel = 0, topLabel = 0, topLeftLabel = 0, topRightLabel = 0;
 

@@ -95,6 +95,7 @@ import kotlin.math.*
 
 
 object InAppAgentCore {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "InAppAgentCore")
 
     private const val INITIAL_DELAY_MS = 500L
     private const val CYCLE_DELAY_MS = 2_000L

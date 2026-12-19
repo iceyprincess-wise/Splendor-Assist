@@ -43,6 +43,15 @@ import kotlin.math.*
 object AgilityContributor : GameplayContributor {
     override val engineName = "Agility"
     override val capabilities = setOf(EngineCapability.MOVEMENT, EngineCapability.SUPPORT)
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "Agility",
+        maxFrameAgeMs = 110L,
+        maxComputeBudgetMs = 3f,
+        allowDurationStretch = true
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.hasBall || lastShieldActive || burstLatch.isLatched
 
     // Caller-supplied native model configuration (SPLENDOR_AGILITY_UNITS_V5).
     // Calibrated to the live 640x288 / 288x640 capture geometry (minDim = 288 px,

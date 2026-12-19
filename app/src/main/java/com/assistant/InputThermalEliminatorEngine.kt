@@ -67,6 +67,7 @@ import com.assistant.diagnostic.RuntimeLogger
 
 
 object InputThermalEliminatorEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "InputThermalEliminatorEngine")
 
     @Volatile private var running = false
     @Volatile var thermalStatus = "UNKNOWN"; private set

@@ -95,6 +95,7 @@ import kotlinx.coroutines.isActive
 
 
 object CaptaincySkillEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CaptaincySkillEngine")
 
     // Fatigue proxy: below this floor, fatigue is negligible, skip
     private const val FATIGUE_ACTIVATION_FLOOR = 0.20f

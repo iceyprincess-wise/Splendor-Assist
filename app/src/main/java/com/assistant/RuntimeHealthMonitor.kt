@@ -5,6 +5,7 @@ import com.assistant.runtime.GameplayEngineRegistry
 import java.util.concurrent.atomic.AtomicLong
 
 object RuntimeHealthMonitor {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "RuntimeHealthMonitor")
 
     private const val FRAME_STALE_MS = 3000L
     private const val DECISION_STALE_MS = 3000L

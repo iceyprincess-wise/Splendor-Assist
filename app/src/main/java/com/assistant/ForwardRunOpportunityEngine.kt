@@ -94,6 +94,7 @@ import kotlin.math.*
 
 
 object ForwardRunOpportunityEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ForwardRunOpportunityEngine")
 
     fun evaluate(
         strength:Int

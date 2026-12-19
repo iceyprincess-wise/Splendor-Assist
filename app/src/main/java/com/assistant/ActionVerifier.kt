@@ -95,6 +95,7 @@ import kotlin.math.*
 
 
 object ActionVerifier {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ActionVerifier")
 
     fun verify(
         action: AgentAction,

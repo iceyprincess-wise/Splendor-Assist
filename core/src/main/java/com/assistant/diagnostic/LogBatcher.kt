@@ -45,10 +45,10 @@ import java.io.FileOutputStream
 object LogBatcher {
 
     /** Flush once this many bytes are buffered for one file. */
-    const val FLUSH_BYTES = 8192L
+    const val FLUSH_BYTES = 4096L
 
     /** Flush when the oldest buffered line is this old (bounds disk delay). */
-    const val FLUSH_AGE_MS = 1000L
+    const val FLUSH_AGE_MS = 500L
 
     private class Sink(val file: File) {
         var out: BufferedOutputStream? = null
@@ -81,7 +81,7 @@ object LogBatcher {
         }
         if (sink.out == null) {
             sink.baseLength = if (file.exists()) file.length() else 0L
-            sink.out = BufferedOutputStream(FileOutputStream(file, true), 8192)
+            sink.out = BufferedOutputStream(FileOutputStream(file, true), 4096)
             sink.bufferedBytes = 0L
             sink.oldestBufferedMs = 0L
         }
@@ -97,6 +97,13 @@ object LogBatcher {
     /** Pushes every buffered byte for [file] to disk; keeps the stream open. */
     fun flush(file: File) {
         sinks[file]?.let { flushSink(it) }
+    }
+
+    /** Pushes every buffered byte across ALL open sinks (called on crash, LMK warning, or shutdown). */
+    fun flushAll() {
+        for (sink in sinks.values) {
+            flushSink(sink)
+        }
     }
 
     /** Test hook: flushes and closes every stream. No production caller uses it. */

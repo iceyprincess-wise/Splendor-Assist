@@ -96,6 +96,15 @@ import kotlin.math.*
 object InstantInterceptContributor : GameplayContributor {
     override val engineName   = "InstantIntercept"
     override val capabilities = setOf(EngineCapability.DEFENSE)
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "InstantIntercept",
+        maxFrameAgeMs = 110L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = true
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && !frame.hasBall && NativeBridge.isNativeReady()
 
     // Fix 11 (#143): the per-call FloatArray(5) is a reused field buffer.
     // Safe on both counts: contribute() runs only inside

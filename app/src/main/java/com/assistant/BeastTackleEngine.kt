@@ -46,6 +46,7 @@ data class BeastWindow(
 )
 
 object BeastTackleEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "BeastTackleEngine")
 
     /** Inside this, the presser can go in hard. */
     const val BEAST_RADIUS_FRACTION_OF_HEIGHT = 0.12f

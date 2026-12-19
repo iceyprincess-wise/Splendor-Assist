@@ -38,6 +38,7 @@ data class SetPieceDetection(
 )
 
 object SetPieceEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "SetPieceEngine")
 
     /** Ball speed below this is "dead" (px/s in capture space). */
     const val DEAD_BALL_SPEED_PX_PER_S = 25f

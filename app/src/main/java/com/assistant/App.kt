@@ -100,11 +100,15 @@ class App : Application() {
                         10 -> {
                             RuntimePulseEngine.onMemoryTrim(level)
                             MemoryCaptureGateEngine.onTierChange("PRESSURE", memoryAvailMb())
+                            try { NonEssentialCacheEvictor.evictIfDue() } catch (_: Throwable) { }
+                            try { OverlayService.shedMemoryLoad(RuntimePulseEngine.MEMORY_PRESSURE) } catch (_: Throwable) { }
                         }
                         15 -> {
                             RuntimePulseEngine.onMemoryTrim(level)
                             MemoryCaptureGateEngine.onTierChange("CRITICAL", memoryAvailMb())
-                            try { NonEssentialCacheEvictor.evictIfDue() } catch (_: Throwable) { }
+                            try { NonEssentialCacheEvictor.evict() } catch (_: Throwable) { }
+                            try { OverlayService.shedMemoryLoad(RuntimePulseEngine.MEMORY_CRITICAL) } catch (_: Throwable) { }
+                            try { RuntimeLogger.flushAll(150L) } catch (_: Throwable) { }
                         }
                         else -> { /* 20 UI_HIDDEN, 40/60/80: not pressure, ignore */ }
                     }
@@ -115,7 +119,9 @@ class App : Application() {
                     if (getCurrentProcessName() != packageName) return
                     RuntimePulseEngine.onLowMemory()
                     MemoryCaptureGateEngine.onTierChange("CRITICAL", memoryAvailMb())
-                    try { NonEssentialCacheEvictor.evictIfDue() } catch (_: Throwable) { }
+                    try { NonEssentialCacheEvictor.evict() } catch (_: Throwable) { }
+                    try { OverlayService.shedMemoryLoad(RuntimePulseEngine.MEMORY_CRITICAL) } catch (_: Throwable) { }
+                    try { RuntimeLogger.flushAll(150L) } catch (_: Throwable) { }
                 } catch (_: Throwable) { }
             }
         })

@@ -30,6 +30,7 @@ class GlobalCrashHandler(
 
     override fun uncaughtException(t: Thread, e: Throwable) {
         try { CrashForensics.onUncaught(t, e) } catch (t2: Throwable) { android.util.Log.e("GlobalCrashHandler", "CrashForensics.onUncaught failed", t2) }
+        try { com.assistant.diagnostic.RuntimeLogger.flushAll(200L) } catch (_: Throwable) { }
         try {
             writeJavaCrashMarker(t)
         } catch (t2: Throwable) { android.util.Log.e("GlobalCrashHandler", "writeJavaCrashMarker failed", t2) }

@@ -3,6 +3,7 @@ package com.assistant
 import kotlin.math.max
 
 object OffsideRiskEstimationEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "OffsideRiskEstimationEngine")
 
     /**
      * Analyzes offside risks across passing lanes relative to the opponent's offside line.

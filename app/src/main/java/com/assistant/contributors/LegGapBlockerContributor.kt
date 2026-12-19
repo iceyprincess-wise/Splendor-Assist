@@ -16,6 +16,7 @@ import com.assistant.runtime.*
  * the ordinary press / marking owns the frame.
  */
 object LegGapBlockerContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "LegGapBlocker", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = true, emergencyExempt = false)
     override val engineName = "LegGapBlocker"
     override val capabilities = setOf(EngineCapability.DEFENSE)
 

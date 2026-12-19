@@ -25,6 +25,7 @@ import com.assistant.runtime.RuntimeFrame
  * their authority by the scale. No new contributor, no new dispatch.
  */
 object StaminaEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "StaminaEngine")
 
     const val MIN_PRESS_SCALE = 0.55f
     const val MAX_PRESS_SCALE = 1.0f

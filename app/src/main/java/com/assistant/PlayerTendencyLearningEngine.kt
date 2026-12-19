@@ -1,6 +1,7 @@
 package com.assistant
 
 object PlayerTendencyLearningEngine{
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "PlayerTendencyLearningEngine")
 
     fun analyze(
         tactical:TacticalIntelligenceResult,

@@ -86,15 +86,25 @@ object GestureTimingFeedbackEngine {
         }
     }
 
-    /**
-     * Called periodically to detect gestures that were submitted but
-     * never dispatched (bus staleness / queue expiry). Zero-allocation fast path
-     * when no submissions are pending.
-     */
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "GestureTimingFeedbackEngine",
+        maxFrameAgeMs = 150L,
+        maxComputeBudgetMs = 2f
+    )
+
+    @Volatile private var lastExpiryLogMs = 0L
+
+    @Synchronized
+    fun cancelSubmission(actionId: String) {
+        pendingSubmitMs.remove(actionId)
+    }
+
     @Synchronized
     fun checkExpiry() {
         if (pendingSubmitMs.isEmpty()) return
         val now = System.currentTimeMillis()
+        var expiredNow = 0
+        var maxLate = 0L
         val it = pendingSubmitMs.entries.iterator()
         while (it.hasNext()) {
             val entry = it.next()
@@ -102,9 +112,16 @@ object GestureTimingFeedbackEngine {
             if (lateMs > TIMEOUT_MS) {
                 it.remove()
                 expiredCount++
-                AdapterSignalBus.publishInput("BUS_STALE_PURGE", lateMs)
+                expiredNow++
+                if (lateMs > maxLate) maxLate = lateMs
+            }
+        }
+        if (expiredNow > 0) {
+            AdapterSignalBus.publishInput("BUS_STALE_PURGE", maxLate)
+            if (now - lastExpiryLogMs >= 5_000L) {
+                lastExpiryLogMs = now
                 RuntimeLogger.log(
-                    "GestureDispatch EXPIRED after ${TIMEOUT_MS}ms — bus queue pressure " +
+                    "GestureDispatch EXPIRED batch=$expiredNow after ${TIMEOUT_MS}ms — bus queue pressure " +
                         "(total expired=$expiredCount).",
                     "INPUT"
                 )
@@ -115,7 +132,7 @@ object GestureTimingFeedbackEngine {
     @Synchronized
     fun reset() {
         avgDispatchMs = 0f; expiredCount = 0L; measuredCount = 0L
-        lastDispatchMs = 0L; pendingSubmitMs.clear()
+        lastDispatchMs = 0L; lastExpiryLogMs = 0L; pendingSubmitMs.clear()
     }
 }
 

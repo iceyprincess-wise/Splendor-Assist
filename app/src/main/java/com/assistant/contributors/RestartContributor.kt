@@ -15,6 +15,7 @@ import com.assistant.runtime.*
  * frame. Silent in open play and on the opponent's restarts.
  */
 object RestartContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "Restart", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = false, emergencyExempt = false)
     override val engineName = "Restart"
     override val capabilities = setOf(EngineCapability.PASSING, EngineCapability.SUPPORT)
 

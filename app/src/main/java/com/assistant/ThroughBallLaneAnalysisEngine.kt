@@ -4,6 +4,7 @@ import com.assistant.runtime.PassMode
 import kotlin.math.*
 
 object ThroughBallLaneAnalysisEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ThroughBallLaneAnalysisEngine")
 
     fun analyze(
         graph: PassingLaneGraph

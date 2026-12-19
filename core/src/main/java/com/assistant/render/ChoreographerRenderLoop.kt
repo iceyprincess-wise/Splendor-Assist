@@ -4,6 +4,7 @@ import android.view.Choreographer
 import com.assistant.diagnostic.RuntimeLogger
 
 object ChoreographerRenderLoop : Choreographer.FrameCallback {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ChoreographerRenderLoop")
     // CRL-D3: lifecycle flags are @Volatile — postUpdate is provably called
     // from a background thread (OverlayService.processBitmapForOCR, :1099),
     // while start/stop/doFrame run on the main thread, so the flags must be

@@ -19,6 +19,7 @@ import com.assistant.runtime.*
  * outranks recycling but never outranks a save.
  */
 object KeeperDistributionContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "KeeperDistribution", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = false, emergencyExempt = true)
     override val engineName = "KeeperDistribution"
     override val capabilities = setOf(EngineCapability.KEEPER, EngineCapability.PASSING)
 

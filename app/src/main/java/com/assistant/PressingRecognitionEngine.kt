@@ -1,6 +1,7 @@
 package com.assistant
 
 object PressingRecognitionEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "PressingRecognitionEngine")
     // No68-I-D24: the old metric was INVERTED. It read the MEAN of the
     // normalised pressure grid, but normalisation divides out the intensity:
     // on the harness geometry (288x640, grid 8x6) a concentrated 11-man

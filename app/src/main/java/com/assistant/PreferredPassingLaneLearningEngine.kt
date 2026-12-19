@@ -1,6 +1,7 @@
 package com.assistant
 
 object PreferredPassingLaneLearningEngine{
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "PreferredPassingLaneLearningEngine")
 
     fun analyze(
         graph:PassingLaneGraph,

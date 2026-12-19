@@ -22,6 +22,7 @@ import com.assistant.runtime.*
  * / Beast owns the frame.
  */
 object BodyWeightPressContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "BodyWeightPress", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = true, emergencyExempt = false)
     override val engineName = "BodyWeightPress"
     override val capabilities = setOf(EngineCapability.DEFENSE)
 

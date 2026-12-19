@@ -1,6 +1,7 @@
 package com.assistant
 
 object TouchRecoveryEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "TouchRecoveryEngine")
 
     fun recover(
         pressure: Int,

@@ -188,6 +188,12 @@ object RuntimeCoordinator {
         // read stale into the next epoch.
         try { GoalPostCalibrationEngine.reset() } catch (_: Throwable) {}
         try { GoalkeeperDetector.reset() } catch (_: Throwable) {}
+        try { JerseyColorSegmentation.resetAdaptiveKits() } catch (_: Throwable) {}
+        try { com.assistant.vision.PitchColorModel.reset() } catch (_: Throwable) {}
+        try { com.assistant.vision.RadarDetector.reset() } catch (_: Throwable) {}
+        try { com.assistant.vision.MatchScreenClassifier.reset() } catch (_: Throwable) {}
+        try { com.assistant.execution.GestureBudgetGate.reset() } catch (_: Throwable) {}
+        try { com.assistant.latency.AntiLatencyHub.reset() } catch (_: Throwable) {}
         // No66-D40: same treatment for the runtime metrics counters — without
         // this the dashboard snapshot mixed epochs after an in-process restart.
         try { com.assistant.diagnostic.RuntimeMetricsRegistry.reset() } catch (_: Throwable) {}
@@ -294,6 +300,7 @@ object RuntimeCoordinator {
         try { GameplayDecisionEngine.gameplayActivationDiagnostics() } catch (_: Throwable) {}
         try { TrueTargetPassingEngine.currentReceiverRankingResult() } catch (_: Throwable) {}
         try { SmartAssistMetrics.snapshot() } catch (_: Throwable) {}
+        try { GestureExecutionAuthority.ensureBudgetGateWired() } catch (_: Throwable) {}
     }
 
     private fun transition(stage: String) {

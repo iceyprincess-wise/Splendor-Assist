@@ -94,6 +94,7 @@ package com.assistant
 
 
 object CounterPressRecognitionEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CounterPressRecognitionEngine")
     private var previousPossession = false
     private var lastLossAt = Long.MIN_VALUE
     // No68-G-D11: pressure measured at the loss (or the first valid

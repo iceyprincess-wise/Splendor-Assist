@@ -94,6 +94,7 @@ import kotlin.math.*
 
 
 object CrossPrecisionEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CrossPrecisionEngine")
     fun calculate(x: Float, y: Float, strength: Int): CrossPrecisionResult {
         val out = FloatArray(3)
         NativePorts.cross(x, y, strength, out)

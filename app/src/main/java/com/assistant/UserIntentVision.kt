@@ -108,14 +108,24 @@ object UserIntentVision {
     @Volatile private var lastDirectionMs: Long = 0L
     private var lastDirectionLogMs: Long = 0L
 
-    private fun isGreenRgb(rgb: IntArray) = rgb[1] > rgb[0] + 8 && rgb[1] > rgb[2] + 8
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "UserIntentVision",
+        maxFrameAgeMs = 110L,
+        maxComputeBudgetMs = 2f
+    )
+
+    private fun isGreenRgb(rgb: IntArray): Boolean {
+        val r = rgb[0]; val g = rgb[1]; val b = rgb[2]
+        // Standard green button OR translucent sage-glass in-match button (B>=88, G>R+5, G>B+3)
+        return (g > r + 8 && g > b + 8) ||
+            (b >= 88 && abs(r - b) <= 42 && g > r + 5 && g > b + 3)
+    }
     private fun isGrayRgb(rgb: IntArray) =
-        abs(rgb[0] - rgb[1]) <= 14 && abs(rgb[1] - rgb[2]) <= 14 && rgb[0] in 110..215
+        abs(rgb[0] - rgb[1]) <= 18 && abs(rgb[1] - rgb[2]) <= 18 && rgb[0] in 110..240
     private fun isJoystickRgb(rgb: IntArray) = isGreenRgb(rgb) || isGrayRgb(rgb)
 
     private fun joystickReadCenter(w: Int, h: Int): Pair<Float, Float> =
-        if (w > h) ButtonMappingEngine.center(
-            ButtonMappingEngine.Button.JOYSTICK,
+        if (w > h) ButtonMappingEngine.resolvedJoystickCenter(
             ButtonMappingEngine.Orientation.LANDSCAPE
         ) else Pair(
             ControlMappingTrainer.joystickCenterX(),
@@ -173,6 +183,7 @@ object UserIntentVision {
     /** Per-frame pixel observation. Called only from the trainer's IN_MATCH branch. */
     fun observeFrame(b: ByteBuffer, w: Int, h: Int, stride: Int, pixelStride: Int) {
         if (w <= 0 || h <= 0) return
+        val t0 = System.nanoTime()
         val now = System.currentTimeMillis()
         if (TouchSourceDiscriminator.isAppGestureActive(now)) return
         val touching = UserTouchState.isTouching() || PhysicalTouchState.isDown(now)
@@ -215,6 +226,7 @@ object UserIntentVision {
                 } catch (_: Throwable) { }
             }
         }
+        antiLatency.recordWork(System.nanoTime() - t0)
     }
 
     /** True while a Shoot-hold candidate is active (hardware evdev authoritative when live, else pixel fallback). */

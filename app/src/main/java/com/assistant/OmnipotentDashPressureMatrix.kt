@@ -116,19 +116,19 @@ object OmnipotentDashPressureMatrix {
         // No68-H-D24: fixed 40ms cooldown — the old comment claimed it
         // "was 40ms +/- 4ms random jitter feeding a live request", but no
         // jitter exists in the code; the value is a plain constant.
-        val adaptiveCooldownMs = 40L // Fixed 40ms, no jitter.
+        val adaptiveCooldownMs = 90L
 
         // No64-D30 (F9): the Interception switch gates this INT emergency
-        // offer — it used to offer unconditionally while the switch was off.
+        // offer — paced and gated on no physical finger down to prevent over-finger flooding.
         if (
             offerEmergency &&
             com.assistant.overlay.interceptor.InterceptionRuntimeRegistry.enabled &&
             com.assistant.overlay.interceptor.InterceptionRuntimeRegistry.autoIntercept &&
             isPlayerHoldingPressure &&
+            !PhysicalTouchState.isDown(now) &&
             now - lastMatrixTimestamp >= adaptiveCooldownMs
         ) {
-            val pulse = try { RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
-            val adaptiveDuration = 42L + ((pulse?.holdStretchMs ?: 0f) * 0.08f).toLong().coerceIn(0L, 12L)
+            val adaptiveDuration = antiLatency.cleanseDuration(36L, isDiscreteTap = false)
             val ddx = targetX - defX
             val ddy = targetY - defY
             val ddist = hypot(ddx.toDouble(), ddy.toDouble()).toFloat()
@@ -167,6 +167,13 @@ object OmnipotentDashPressureMatrix {
 
         return (packedX shl 32) or (packedY and 0xFFFFFFFFL)
     }
+
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "OmnipotentDashPressureMatrix",
+        maxFrameAgeMs = 110L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = true
+    )
 
     fun unpackX(packed: Long): Float =
         Float.fromBits((packed shr 32).toInt())

@@ -95,6 +95,16 @@ import kotlin.math.*
 object DefenseContributor : GameplayContributor {
     override val engineName = "Defense"
     override val capabilities = setOf(EngineCapability.DEFENSE)
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "Defense",
+        maxFrameAgeMs = 120L,
+        maxComputeBudgetMs = 3f,
+        allowDurationStretch = true
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && !frame.hasBall && frame.defenderDensity > 0f
+
     private val outStopper = FloatArray(4)
 
     // DEFECT 4 (beaten presser) — previous-TRUSTED-frame continuity, the
@@ -376,7 +386,10 @@ object DefenseContributor : GameplayContributor {
             // is rendered by RuntimeDecisionLoop.chooseRequest as a short
             // hard swipe (duration clamped to <= 20 ms). NaN is falsy
             // (> 0f is false), so no extra finiteness guard is needed.
-            durationHintMs = if (outStopper[3].isFinite()) outStopper[3].toLong().coerceIn(15L, 85L) else 30L,
+            durationHintMs = antiLatency.cleanseDuration(
+                if (outStopper[3].isFinite()) outStopper[3].toLong().coerceIn(16L, 54L) else 28L,
+                isDiscreteTap = false
+            ),
             barge = outStopper[2] > 0f,
             // DEFECT 15: the stopper is a press — PRESS, honestly.
             // targetEntityId names the defender so ActionOutcomeVerifier
