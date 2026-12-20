@@ -1,0 +1,243 @@
+package com.assistant
+
+import android.app.Activity
+import android.graphics.Color
+import android.graphics.Typeface
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import com.assistant.audit.SelfAuditRegistry
+import com.assistant.compliance.ComplianceState
+import com.assistant.diagnostic.InAppLiveDisplay
+import com.assistant.diagnostic.RuntimeMetricsRegistry
+import com.assistant.survival.AdapterHealthCounts
+import java.lang.ref.WeakReference
+import java.util.concurrent.Executors
+
+@android.annotation.SuppressLint("StaticFieldLeak")
+object DashboardInjector {
+
+    private const val DASHBOARD_TAG = "splendor_dashboard_overlay"
+
+    private var activeContainer: LinearLayout? = null
+    private var activeHandler: Handler? = null
+    private var activeRunnable: DashboardRefreshRunnable? = null
+    
+    private val bgExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "Splendor-DashboardPoll").apply { priority = Thread.MIN_PRIORITY }
+    }
+
+    fun attach(activity: Activity) {
+        val root = activity.findViewById<ViewGroup>(android.R.id.content)
+
+        // Cleanup previous state
+        detach()
+
+        val container = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            setPadding(40, 40, 40, 120)
+            tag = DASHBOARD_TAG
+        }
+
+        val title = TextView(activity).apply {
+            text = "SPLENDOR ASSIST PRO"
+            textSize = 22f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+        }
+
+
+        val metrics = TextView(activity).apply {
+            textSize = 12f
+            setTextColor(Color.YELLOW)
+        }
+
+        val status = TextView(activity).apply {
+            text = ComplianceState.summary(activity)
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.CYAN)
+        }
+
+        val launch = Button(activity).apply {
+            text = "ACTIVATE ALL ADAPTERS"
+            setOnClickListener {
+                // P0 FIX: IgnitionEngine.ignite() returns Unit. Do not assign or check as Boolean.
+                IgnitionEngine.ignite(activity.applicationContext)
+                
+                status.text = ComplianceState.summary(activity)
+            }
+        }
+
+        container.addView(title)
+        container.addView(metrics)
+        container.addView(status)
+        container.addView(launch)
+
+        root.addView(container, ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+
+        activeContainer = container
+        
+        val handler = Handler(Looper.getMainLooper())
+        activeHandler = handler
+        
+        val runnable = DashboardRefreshRunnable(
+            WeakReference(activity), 
+            WeakReference(metrics), 
+            WeakReference(status), 
+            handler
+        )
+        activeRunnable = runnable
+        handler.post(runnable)
+    }
+
+    fun detach() {
+        activeHandler?.removeCallbacksAndMessages(null)
+        activeHandler = null
+        activeRunnable = null
+        
+        activeContainer?.let { previous ->
+            try {
+                (previous.parent as? ViewGroup)?.removeView(previous)
+            } catch (_: Exception) {}
+        }
+        activeContainer = null
+    }
+
+    private class DashboardRefreshRunnable(
+        private val activityRef: WeakReference<Activity>,
+        private val metricsRef: WeakReference<TextView>,
+        private val statusRef: WeakReference<TextView>,
+        private val handler: Handler
+    ) : Runnable {
+        override fun run() {
+            val activity = activityRef.get()
+            val metricsView = metricsRef.get()
+            val statusView = statusRef.get()
+
+            if (activity == null || metricsView == null || statusView == null) {
+                return 
+            }
+
+            // Offload heavy string building to background thread
+            bgExecutor.execute {
+                val metricsText = buildString {
+                    append(RuntimeMetricsRegistry.snapshot()).append("\n\n")
+                    // AHC-D2 (batch 5): one atomic read of the adapter
+                    // ledger + counts (ledger first, the old display
+                    // order) instead of two separate snapshots that could
+                    // straddle a watchdog scan.
+                    append(AdapterHealthCounts.combinedSnapshot()).append("\n\n")
+                    append(SelfAuditRegistry.snapshot()).append("\n\n")
+                    // No62-D18 + No62-D8: the overlay's liveness
+                    // (OverlaySurvivalRegistry.state(), wired this round
+                    // — it had zero readers before) and the live
+                    // self-mask rect count (OverlaySelfMask.count(),
+                    // likewise unread before) share one line next to the
+                    // audit snapshot. Both are point-in-time reads on
+                    // the background refresh thread; count() reads a
+                    // ConcurrentHashMap size and state() is @Synchronized.
+                    append("Overlay survival: ").append(com.assistant.survival.OverlaySurvivalRegistry.state())
+                        .append(" | selfMask rects: ").append(com.assistant.vision.OverlaySelfMask.count()).append("\n\n")
+                    append(com.assistant.recovery.RecoveryMetricsRegistry.snapshot())
+                    // No63-D1/D27/D28: the accessibility-survival state
+                    // (wired this round — it had zero readers before),
+                    // the latest keeper decision (written only, no reader
+                    // before) and the keeper metrics snapshot (likewise
+                    // unread before) join the metrics block. All three are
+                    // point-in-time reads on the background refresh
+                    // thread; the registries are @Volatile/@Synchronized
+                    // and snapshot() reads AtomicLongs.
+                    append("\nAccessibility survival: ").append(com.assistant.survival.AccessibilitySurvivalRegistry.state()).append("\n")
+                    val gkDecision = com.assistant.overlay.interceptor.GoalkeeperDecisionRegistry.latestDecision
+                    append("GK decision: ").append(if (gkDecision == null) "none" else "${gkDecision.threat} ${gkDecision.zone} ${gkDecision.direction} pri=${gkDecision.priority}").append("\n")
+                    append(com.assistant.overlay.interceptor.GoalkeeperMetricsRegistry.snapshot()).append("\n")
+                    // LIGHTWEIGHT-2E3: bridge deleted — the ball line reads
+                    // the live scene instead of the bridge's publish counters.
+                    // Point-in-time read on the background refresh thread,
+                    // like the registries above.
+                    val ballScene = com.assistant.SceneTracker.current()
+                    append("Ball telemetry: confidence=").append(ballScene.confidence)
+                        .append(" visible=").append(ballScene.trackedBallVisible)
+                        .append(" updatedMs=").append(ballScene.timestamp).append("\n")
+                    val diagSnap = com.assistant.RuntimeDiagnosticsRegistry.current()
+                    // F3 (Letter F): first live reader for a
+                    // previously write-only output — ForegroundGate
+                    // stats. (FilterEngine score read deleted with
+                    // the engine, Dec 10.)
+                    // Point-in-time reads on the background refresh
+                    // thread, like the registries above.
+                    append("Foreground gate: ").append(com.assistant.vision.ForegroundGate.stats()).append("\n")
+                    append("Vision config: enabled=").append(diagSnap.visionConfiguration.enabled)
+                        .append(" blob=").append(diagSnap.visionConfiguration.blobThreshold)
+                        .append(" trackingEnabled=").append(diagSnap.trackingConfiguration.enabled).append("\n")
+                    // GER-D6 (batch 5): the last-accepted-contribution
+                    // map was write-only — its first reader. Compact
+                    // engine:action pairs (52 engines max, one line).
+                    val lastContrib = com.assistant.runtime.GameplayEngineRegistry.lastContributionSnapshot()
+                    append("Last contributions: ").append(if (lastContrib.isEmpty()) "none yet" else lastContrib.entries.sortedBy { it.key }.joinToString(", ") { (name, c) -> "$name:${c.actionClass}" }).append("\n")
+                    // O37-5 (batch 5): the dropped-write counter was
+                    // session-header + logcat only — its first in-app
+                    // reader. Non-zero means log lines were lost.
+                    append("Dropped log writes: ").append(com.assistant.diagnostic.RuntimeLogger.droppedWriteCount()).append("\n")
+                    // Q68-51 (batch 5b): eight SmartAssistMetrics snapshot
+                    // fns had zero readers — their first readers. One
+                    // compact line each; the maps are small counter maps,
+                    // read point-in-time on the background refresh thread.
+                    append("GK shadow: ").append(com.assistant.SmartAssistMetrics.goalkeeperShadowRuntimeSnapshot()).append("\n")
+                    append("Gameplay downstream: ").append(com.assistant.SmartAssistMetrics.gameplayDownstreamRuntimeSnapshot()).append("\n")
+                    append("Gameplay amplification: ").append(com.assistant.SmartAssistMetrics.gameplayAmplificationRuntimeSnapshot()).append("\n")
+                    append("Magnetic feet: ").append(com.assistant.SmartAssistMetrics.magneticFeetRuntimeSnapshot()).append("\n")
+                    append("Crossing lane: ").append(com.assistant.SmartAssistMetrics.crossingLaneRuntimeSnapshot()).append("\n")
+                    append("Magnetic feet activation: ").append(com.assistant.SmartAssistMetrics.magneticFeetActivationRuntimeSnapshot()).append("\n")
+                    append("Gameplay activation: ").append(com.assistant.SmartAssistMetrics.gameplayActivationRuntimeSnapshot()).append("\n")
+                    append("Controller entry: ").append(com.assistant.SmartAssistMetrics.controllerEntryRuntimeSnapshot()).append("\n")
+                    // Q62-2 (batch 5b): OverlaySelfMask.mask() — the rect
+                    // LIST itself — had zero readers (only count() was
+                    // read, above). The rects the mask is currently
+                    // suppressing, one line; the list is small (one rect
+                    // per masked UI element).
+                    append("Self-mask rects: ").append(com.assistant.vision.OverlaySelfMask.mask().joinToString(", ")).append("\n")
+                    // Phase N (N-7): NodeNotificationHub.activeNodeCount()
+                    // had zero production readers — the hub knew how many
+                    // foundation nodes were attached and nobody ever read
+                    // it. First live reader: this line. Point-in-time read
+                    // on the background refresh thread, like the lines
+                    // above; activeNodes is a ConcurrentHashMap set.
+                    append("Foundation nodes: ").append(com.assistant.diagnostic.notification.NodeNotificationHub.activeNodeCount()).append(" active\n")
+                }
+                
+                val statusText = ComplianceState.summary(activity)
+                
+
+                // Post only the final text to Main Thread
+                handler.post {
+                    if (metricsView.isAttachedToWindow) {
+                        metricsView.text = metricsText
+                        statusView.text = statusText
+                        
+                        
+                        // no59 ITEM 4: STOPPED — the 1s live refresh no
+                        // longer re-arms. InAppLiveDisplay is the single
+                        // switch (default OFF): with it off this runnable
+                        // runs exactly once, when attach() posts it, and
+                        // the overlay then shows that one snapshot until
+                        // the user re-attaches or taps ACTIVATE. File
+                        // logging is untouched by this flag.
+                        if (InAppLiveDisplay.liveRefreshAllowed()) {
+                            handler.postDelayed(this@DashboardRefreshRunnable, 1000L)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

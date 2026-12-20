@@ -1,0 +1,41 @@
+package com.assistant
+
+data class TemporalMemoryState(
+    val historyWindow: Int = 30,
+    val sampleCount: Int = 0,
+    val exponentialMovingAverage: Float = 0f,
+    val confidenceTrend: Float = 0f,
+    val confidenceVariance: Float = 0f,
+    val historyStability: Float = 0f,
+    val confidenceSlope: Float = 0f,
+    val decayFactor: Float = 0.98f,
+    val temporalConfidence: Float = 0f,
+    val rollingMean: Float = 0f,
+    
+    // --- OMEGA UPGRADE: ZERO-ALLOCATION CIRCULAR BUFFER ---
+    val history: FloatArray = FloatArray(historyWindow),
+    val historyIndex: Int = 0,
+    
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (javaClass != other?.javaClass) return false
+
+        other as TemporalMemoryState
+
+        if (historyWindow != other.historyWindow) return false
+        if (sampleCount != other.sampleCount) return false
+        if (historyIndex != other.historyIndex) return false
+        if (!history.contentEquals(other.history)) return false
+
+        return true
+    }
+
+    override fun hashCode(): Int {
+        var result = historyWindow
+        result = 31 * result + sampleCount
+        result = 31 * result + historyIndex
+        result = 31 * result + history.contentHashCode()
+        return result
+    }
+}

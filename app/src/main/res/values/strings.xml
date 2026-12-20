@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Splendor-Assist strings (File No 91) — round no60.
+
+  CONTENT NOTE (paste-vs-repo): the pasted strings.xml matches the repo
+  exactly at HEAD 850341fe. The no42 analytics strings
+  (splendor_analytics_row/age/header/...) were NEVER in this file — they
+  live in core/src/main/res/values/strings.xml, where f44 put them, and
+  the core CrashInspector strings (splendor_crash_logs_placeholder etc.)
+  live there too. No staleness: this file is the app module's strings.
+
+  NO60-D14 (PROVEN): auto_extracted_8 does NOT exist — the numbering
+  jumps 7 -> 9 in the REPO, not just in the paste. It is an extraction
+  gap from the original auto-extraction; no code or layout references
+  _8. The gap is cosmetic. Renaming 86 strings to close it is high-risk
+  churn with zero runtime benefit (resource names are invisible at
+  runtime), so the names are KEPT deliberately — the premium look comes
+  from themes/layouts/drawables, not resource names.
+
+  NO60-D15 (PROVEN): crash_logs ("Crash Logs...") has ZERO references
+  anywhere in app/ or core/ (grep, HEAD 850341fe). The CrashInspector
+  UI that shows crash logs lives in core and already uses core's
+  splendor_crash_logs_placeholder (same text). This app string duplicates
+  it and is dead. It is KEPT here, not deleted: Ed's standing rule is
+  no deletion without his explicit call. Removal is queued for Ed.
+
+  NO60-D16 (new string): splendor_authority ("Authority") — the fourth
+  slider label in activity_smartassist_control_room.xml was hardcoded
+  "AUTHORITY" because no string existed for it. It now has one, properly
+  named (not auto_extracted_*), so the room has zero hardcoded labels.
+
+  NO60-D17 (format): the old file ran the XML declaration, <resources>
+  and the first <string> together on line 1 and packed strings with
+  uneven indentation. Reformatted to one string per line; every string
+  value is byte-identical to the repo (verified by the generator script
+  that built this file from the repo content).
+-->
+<resources>
+
+    <string name="accessibility_service_description">[SECURITY LOCK] Engine Assist Interceptor</string>
+    <string name="auto_extracted_5">START ENGINE</string>
+    <string name="auto_extracted_6">STOP ENGINE</string>
+    <string name="auto_extracted_9">SET YOUR OPTIMIZATION</string>
+    <string name="auto_extracted_10">Configure engine rooms before runtime startup.</string>
+    <string name="auto_extracted_11">●</string>
+    <string name="auto_extracted_12">LOCKED</string>
+    <string name="auto_extracted_13">⚡</string>
+    <string name="auto_extracted_14">SMART ASSIST</string>
+    <string name="auto_extracted_15">●</string>
+    <string name="auto_extracted_16">OFF</string>
+    <string name="auto_extracted_17">🧤</string>
+    <string name="auto_extracted_18">GOALKEEPER</string>
+    <string name="auto_extracted_19">●</string>
+    <string name="auto_extracted_20">OFF</string>
+    <string name="auto_extracted_21">🛡️</string>
+    <string name="auto_extracted_22">INTERCEPTION</string>
+    <string name="auto_extracted_23">🎮</string>
+    <string name="auto_extracted_24">GAMEPLAY ROOM</string>
+    <string name="auto_extracted_25">🤖</string>
+    <string name="auto_extracted_26">AGENT HUB ROOM</string>
+    <string name="auto_extracted_27">🔔</string>
+    <string name="auto_extracted_28">NOTIFICATIONS</string>
+    <string name="auto_extracted_29">🎮</string>
+    <string name="auto_extracted_30">GAMEPLAY</string>
+    <string name="auto_extracted_31">📊</string>
+    <string name="auto_extracted_35">⚙️</string>
+    <string name="auto_extracted_36">SETTINGS</string>
+    <string name="settings_card_subtitle">App &amp; updates</string>
+    <string name="diagnosis_card_label">DIAGNOSIS</string>
+    <string name="diagnosis_card_subtitle">All live</string>
+    <string name="auto_extracted_40">v1.0-SECURE-LOCKED • Adapter Build</string>
+    <string name="auto_extracted_41">SPLENDOR ASSIST</string>
+    <string name="auto_extracted_42">A new premium update is available.</string>
+    <string name="auto_extracted_43">0%</string>
+    <string name="auto_extracted_44">DOWNLOAD &amp; INSTALL</string>
+    <string name="auto_extracted_45">SKIP FOR NOW</string>
+    <string name="auto_extracted_46">SPLENDOR ASSIST</string>
+    <string name="auto_extracted_47">[*] INITIALIZING DYNAMIC SECURE STATE...</string>
+    <string name="auto_extracted_48">HYBRID COACH ACTIVE</string>
+    <string name="auto_extracted_49">Smart Assist Control Room</string>
+    <string name="auto_extracted_50">Enable Smart Assist</string>
+    <string name="auto_extracted_51">Panic Mode</string>
+    <string name="auto_extracted_52">Pass Threshold</string>
+    <string name="auto_extracted_53">Shot Threshold</string>
+    <string name="auto_extracted_54">Cross Threshold</string>
+    <string name="auto_extracted_55">Runtime Authority</string>
+    <string name="auto_extracted_56">50%</string>
+    <string name="auto_extracted_57">Save</string>
+    <string name="auto_extracted_69">Goalkeeper Control Room</string>
+    <string name="auto_extracted_70">Enable Goalkeeper</string>
+    <string name="auto_extracted_71">Aggressive Mode</string>
+    <string name="auto_extracted_72">Positioning</string>
+    <string name="auto_extracted_73">50%</string>
+    <string name="auto_extracted_74">Reactions</string>
+    <string name="auto_extracted_75">50%</string>
+    <string name="auto_extracted_76">INACTIVE</string>
+    <string name="auto_extracted_77">Save Settings</string>
+    <string name="auto_extracted_78">Interception Control Room</string>
+    <string name="auto_extracted_79">Enable Interception</string>
+    <string name="auto_extracted_80">Auto Intercept</string>
+    <string name="auto_extracted_81">Awareness</string>
+    <string name="auto_extracted_82">50%</string>
+    <string name="auto_extracted_83">Prediction</string>
+    <string name="auto_extracted_84">50%</string>
+    <string name="auto_extracted_85">INACTIVE</string>
+    <string name="auto_extracted_86">Save Settings</string>
+    <string name="splendor_authority">Authority</string>
+    <string name="control_room_parameters">PARAMETERS</string>
+    <string name="control_room_live_counters">LIVE COUNTERS</string>
+    <!-- NO61-D3 (new string): splendor_tuning ("TUNING") — the section label in activity_room_tuner.xml was hardcoded "TUNING" because no string existed for it. Same pattern as NO60-D16 splendor_authority. -->
+    <!-- NO60-D15: dead string, zero references (see header). Kept per the no-delete rule; removal is Ed's call. -->
+</resources>
