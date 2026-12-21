@@ -29,13 +29,7 @@ object VisionTrust {
     @Volatile private var lastPackageEventMs = 0L
     @Volatile private var gameOffSinceMs = 0L
 
-    val antiLatency = com.assistant.latency.EngineAntiLatency(
-        engineName = "VisionTrust",
-        maxFrameAgeMs = 150L,
-        maxComputeBudgetMs = 1f
-    )
-
-    private fun applyForegroundPolicy(candidate: Boolean, packageEvent: Boolean = false, force: Boolean = false) {
+    private fun applyForegroundPolicy(candidate: Boolean, packageEvent: Boolean = false) {
         val now = android.os.SystemClock.elapsedRealtime()
         if (packageEvent && now - lastPackageEventMs < 250L) return
         if (packageEvent) lastPackageEventMs = now
@@ -47,11 +41,7 @@ object VisionTrust {
                 foregroundIsGame = false
             }
             OverrideStore.Mode.AUTO -> {
-                // COLLECT_ZERO: a forced write is authoritative ground
-                // truth (an activity started/stopped) — it must never be
-                // dwell-dropped. Package-event path keeps a short 300ms dwell
-                // so returning to eFootball unlocks instantly instead of stalling 2s.
-                if (!force && now - lastAutoTransitionMs < 300L && candidate != foregroundIsGame) return
+                if (now - lastAutoTransitionMs < 2000L && candidate != foregroundIsGame) return
                 if (candidate != foregroundIsGame) lastAutoTransitionMs = now
                 foregroundIsGame = candidate
             }
@@ -84,23 +74,6 @@ object VisionTrust {
     fun setGameForeground(isGame: Boolean) {
         applyForegroundPolicy(isGame)
     }
-
-    // COLLECT_ZERO: the gate's push() is authoritative ground truth (an
-    // activity started/stopped), not a flapping package event — it must
-    // never be dwell-dropped (a start inside the 2 s window used to be
-    // dropped silently, leaving flag and gate diverged with no trace).
-    @JvmStatic
-    fun setGameForegroundForced(isGame: Boolean) {
-        applyForegroundPolicy(isGame, force = true)
-    }
-
-    /** raw flag value for per-cause fg attribution (does not evaluate the gate) */
-    @JvmStatic
-    fun isForegroundFlag(): Boolean = foregroundIsGame
-
-    /** last foreground package, for naming the cause in fg diagnostics */
-    @JvmStatic
-    fun lastForegroundPackage(): String = lastForegroundPkg
 
     @JvmStatic fun gameOverrideMode(): String = OverrideStore.modeLabel("GAME")
     @JvmStatic fun trustOverrideMode(): String = OverrideStore.modeLabel("TRUST")

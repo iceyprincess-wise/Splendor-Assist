@@ -44,7 +44,6 @@ data class KeeperDistributionDecision(
 )
 
 object KeeperDistributionEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "KeeperDistributionEngine")
 
     /** Ball within this of the keeper = keeper has it. */
     const val KEEPER_REACH_FRACTION_OF_HEIGHT = 0.12f

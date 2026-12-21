@@ -15,7 +15,6 @@ import com.assistant.runtime.*
  * possession. Silent when not under pressure: no hoofing without cause.
  */
 object ClearanceContributor : GameplayContributor {
-    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "Clearance", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = false, emergencyExempt = false)
     override val engineName = "Clearance"
     override val capabilities = setOf(EngineCapability.DEFENSE, EngineCapability.ATTACK)
 

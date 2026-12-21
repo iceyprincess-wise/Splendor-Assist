@@ -3,7 +3,6 @@ package com.assistant
 import kotlin.math.max
 
 object OnlineParameterAdaptationEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "OnlineParameterAdaptationEngine")
 
     // =========================================================================
     // CORE MATHEMATICAL WEIGHT CONSTANTS (Optimized for zero-allocation math)

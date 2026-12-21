@@ -4,7 +4,6 @@ import kotlin.math.*
 import kotlin.math.abs
 
 object TemporalMemoryEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "TemporalMemoryEngine")
 
     private const val DEFAULT_WINDOW = 30
     private const val DEFAULT_ALPHA = 0.20f

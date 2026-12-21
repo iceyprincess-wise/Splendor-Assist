@@ -1,7 +1,6 @@
 package com.assistant
 
 object RuntimePerformanceCoordinator {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "RuntimePerformanceCoordinator")
 
     // No68-E1-D40: masterAuthority was a plain var written from UI
     // threads (control-room sliders, ModMenu) and read on the decision
@@ -10,6 +9,10 @@ object RuntimePerformanceCoordinator {
     // state holder below.
     @Volatile
     private var masterAuthority:Int = 100
+
+    fun updateAuthority(authority:Int){
+        masterAuthority = authority.coerceIn(0,100)
+    }
 
     fun authority():Int = masterAuthority
 

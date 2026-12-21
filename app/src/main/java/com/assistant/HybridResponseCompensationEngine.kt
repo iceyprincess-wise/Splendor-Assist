@@ -94,7 +94,6 @@ import kotlin.math.hypot
 
 
 object HybridResponseCompensationEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "HybridResponseCompensationEngine")
 
     fun compensate(
         startX:Float,

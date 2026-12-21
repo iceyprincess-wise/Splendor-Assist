@@ -35,7 +35,6 @@ data class CombinationPlan(
 )
 
 object CombinationPlayEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CombinationPlayEngine")
 
     /** Runner must be this far ahead of the ball to be a run, not a layoff. */
     const val RUN_AHEAD_FRACTION_OF_WIDTH = 0.10f

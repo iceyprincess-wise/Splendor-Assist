@@ -1,7 +1,6 @@
 package com.assistant
 
 object TacticalMapGenerationEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "TacticalMapGenerationEngine")
 
     fun compute(
         scene: SceneSnapshot,

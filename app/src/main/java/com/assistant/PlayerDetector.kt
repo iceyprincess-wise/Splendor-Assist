@@ -9,20 +9,20 @@ object PlayerDetector {
     private const val MIN_ASPECT_RATIO = 0.15f
     private const val MIN_CANDIDATE_CONFIDENCE = 0.30f
 
-    // RING (retired 2026-11-25, ring-reader build): the controlled
-    // player used to be keyed here from a blob whose average colour
-    // classified OPPONENT via the saturated-blue rule AND density
-    // < 0.40 AND aspect >= 0.60. That rule is PROVEN dead on the
-    // real ring — measured on 26 ring samples from two videos
-    // (2024 BZG, 2027 RIYANZ FC), the classifier returns UNKNOWN
-    // x23 / GOALKEEPER x3 / OPPONENT x0 (blue-minus-green on the
-    // ring is -98..-27; the rule needs +50), and real rings measure
-    // aspect 0.25-0.45, below the 0.60 cutoff. The ring is now read
-    // directly from the pixels by ControlledRingReader (both states:
-    // cyan when dashing, pale white-green when not) and merged into
-    // the players in VisionCore.process — one ring sensor, never
-    // two. Nothing here keys a ring any more; the isControlled flag
-    // on a detection comes only from that merge.
+    // 6a (kits audit): blue-circle / direction-indicator ring cutoffs.
+    // A hollow blue blob is the indicator RING around the controlled
+    // player, not a blue shirt: its bbox is mostly NOT blue (the player
+    // inside it), so its density is low, and it is roughly circular. A
+    // solid blue-shirted opponent fills its bbox (density >= ~0.5).
+    // The 0.40 / 0.60 cutoffs are STRUCTURAL (ring circumference/area
+    // ~= 0.26 at capture scale vs solid >= 0.5), NOT measured — confirm
+    // on-device from ring-blob densities in the log before trusting
+    // them. INDICATOR_RING_CONFIDENCE is the fixed confidence of a
+    // ring-marked controlled-player detection (the ring centre IS the
+    // player's position).
+    private const val INDICATOR_RING_MAX_DENSITY = 0.40f
+    private const val INDICATOR_RING_MIN_ASPECT = 0.60f
+    private const val INDICATOR_RING_CONFIDENCE = 0.55f
     
     private val rawPool = Array(1000) { PlayerDetection(0f, 0f, 0f, false) }
     private val keptPool = Array(1000) { PlayerDetection(0f, 0f, 0f, false) }
@@ -41,12 +41,6 @@ object PlayerDetector {
         fun bind(c: Int) { count = c }
     }
 
-    val antiLatency = com.assistant.latency.EngineAntiLatency(
-        engineName = "PlayerDetector",
-        maxFrameAgeMs = 130L,
-        maxComputeBudgetMs = 3f
-    )
-
     fun detect(
         blobs: List<ConnectedComponentEngine.Blob>
     ): PlayerDetectionResult {
@@ -57,17 +51,10 @@ object PlayerDetector {
                 detections = emptyList()
             )
         }
-        val t0 = System.nanoTime()
 
-        val captureHeight = com.assistant.vision.CameraProfile.captureHeightOrFallback()
-        val capW = com.assistant.vision.CameraProfile.captureWidth.toFloat()
-        val capH = com.assistant.vision.CameraProfile.captureHeight.toFloat()
-        val pitch = com.assistant.vision.PitchColorModel.current()
-        val livePitchFilter = pitch.isPitchFrame && capW >= 200f && capH >= 120f
         var rawCount = 0
 
-        for (bi in 0 until blobs.size) {
-            val blob = blobs[bi]
+        for (blob in blobs) {
             if (blob.pixelCount < MIN_PIXEL_COUNT) continue
 
             val width = (blob.maxX - blob.minX + 1).coerceAtLeast(1)
@@ -83,30 +70,43 @@ object PlayerDetector {
             val centerX = (blob.minX + blob.maxX) * 0.5f
             val centerY = (blob.minY + blob.maxY) * 0.5f
 
-            if (livePitchFilter) {
-                // Exclude HUD/overlays (scoreboard, top pills, radar, action buttons, joystick)
-                if (centerY < capH * 0.11f) continue
-                if (centerY > capH * 0.78f && centerX in (capW * 0.40f)..(capW * 0.60f)) continue
-                if (centerX > capW * 0.73f && centerY > capH * 0.46f && blob.pixelCount > 80) continue
-                if (centerX < capW * 0.24f && centerY > capH * 0.56f && blob.pixelCount > 80) continue
-                // Reject huge background/banner/crowd blobs and pitch-grass patches
-                if (blob.pixelCount > (capW * capH * 0.015f).toInt().coerceAtLeast(500)) continue
-                if (pitch.isGrass(blob.averageRed.toInt(), blob.averageGreen.toInt(), blob.averageBlue.toInt())) continue
-                // Reject elongated pitch lines pretending to be white jerseys
-                if (aspectRatio < 0.24f && longSide > 22f) continue
-            }
-
             // OMEGA FIX: Dynamic Wide Camera Depth Scaling
+            val captureHeight = com.assistant.vision.CameraProfile.captureHeightOrFallback()
             val depthFactor = if (centerY < captureHeight * 0.5f) 0.25f else 1.0f
             val effectivePixelCount = blob.pixelCount / depthFactor
 
-            val jersey = JerseyColorSegmentation.classifyAdaptive(
+            val jersey = JerseyColorSegmentation.classify(
                 blob.averageRed,
                 blob.averageGreen,
-                blob.averageBlue,
-                isPitchFrame = livePitchFilter
+                blob.averageBlue
             )
 
+            // 6a (kits audit): indicator-ring keying. A blue blob that is
+            // hollow and roughly circular is the blue circle around the
+            // CONTROLLED player (Roboflow decision 2026-11-19: the blue
+            // circle is the reliable MyPlayer marker) — not an opponent.
+            // Emit it as a USER detection at the ring centre. This is
+            // what makes black-kit players visible at all: black is
+            // dropped at the FrameScanner gate (luminance ~28 < 128) and
+            // classifies UNKNOWN, so without the ring his 2nd/3rd-kit
+            // players would never appear. The existing same-team NMS
+            // below merges this with a real USER detection of the same
+            // player when the shirt is visible (yellow/light-blue).
+            if (jersey.team == JerseyColorSegmentation.Team.OPPONENT &&
+                density < INDICATOR_RING_MAX_DENSITY && aspectRatio >= INDICATOR_RING_MIN_ASPECT
+            ) {
+                if (rawCount < rawPool.size) {
+                    val pd = rawPool[rawCount]
+                    pd.x = centerX
+                    pd.y = centerY
+                    pd.confidence = INDICATOR_RING_CONFIDENCE
+                    pd.isUserTeam = true
+                    // CURSOR-ID: the ring mark rides this detection.
+                    pd.isControlled = true
+                    rawCount++
+                }
+                continue
+            }
             if (jersey.team != JerseyColorSegmentation.Team.USER && jersey.team != JerseyColorSegmentation.Team.OPPONENT) continue
             val sizeScore = (effectivePixelCount / 64f).coerceIn(0f, 1f)
             val densityScore = density.coerceIn(0f, 1f)
@@ -129,13 +129,11 @@ object PlayerDetector {
                 pd.y = centerY
                 pd.confidence = confidence
                 pd.isUserTeam = jersey.team == JerseyColorSegmentation.Team.USER
-                pd.isControlled = false
                 rawCount++
             }
         }
 
         java.util.Arrays.sort(rawPool, 0, rawCount, compareByDescending<PlayerDetection> { it.confidence })
-        antiLatency.recordWork(System.nanoTime() - t0)
 
         // NMS: suppress lower-confidence detection if it overlaps a better one
         var keptCount = 0
@@ -178,22 +176,10 @@ object PlayerDetector {
         val aggregateConfidence = if (keptCount == 0) 0f else (sumConf / keptCount).coerceIn(0f, 1f)
         resultList.bind(keptCount)
 
-        // #142 fix 7 (pooled player snapshots): the returned list used
-        // to be a fresh .map copy of keptPool (<=22 fresh PlayerDetection
-        // objects + one list per frame). The pooled AbstractList view
-        // (resultList, bound above) IS the return now. Safe because every
-        // consumer reads it synchronously inside VisionCore.process —
-        // mergeInto (mutates isControlled in place), mergePlayers (copies
-        // the list, never retains), GameStateFusion (counts),
-        // SceneTracker (copies scalars into TrackedPlayer) — and no
-        // consumer retains the result past the frame; the next detect()
-        // re-fills keptPool and re-binds the view, and NMS resets
-        // isControlled from rawPool (never marked) for every kept slot
-        // before returning.
         return PlayerDetectionResult(
             detected = keptCount > 0,
             confidence = aggregateConfidence,
-            detections = resultList
+            detections = (0 until keptCount).map { i -> keptPool[i].let { PlayerDetection(it.x, it.y, it.confidence, it.isUserTeam, it.isControlled) } }
         )
     }
 }

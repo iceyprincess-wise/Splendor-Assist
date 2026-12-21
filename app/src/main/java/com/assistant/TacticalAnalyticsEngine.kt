@@ -1,7 +1,6 @@
 package com.assistant
 
 object TacticalAnalyticsEngine{
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "TacticalAnalyticsEngine")
     private val outBuffer = FloatArray(1)
     fun analyze(tacticalMap:TacticalMapResult, compactness:DefensiveCompactnessResult, wing:WingOverloadDetectionResult, central:CentralOverloadDetectionResult, pressing:PressingRecognitionResult, counterPress:CounterPressRecognitionResult, buildUp:BuildUpRecognitionResult, possession:PossessionStyleRecognitionResult):TacticalAnalyticsResult {
         // Phase 1 NativeReadinessGuard (part-1 pattern, AuthorityArbitrationEngine.kt:25):

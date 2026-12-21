@@ -73,35 +73,4 @@ class AgilityObservationTest {
         assertEquals(40f, result.closingSpeed, 0.001f)
         assertEquals(-40f, result.oppVelocityYPerSecond, 0f)
     }
-
-    @Test fun cursorIdFallbackRecoversCarrierWhenOwnerIdFlickersNull() {
-        // Live HEAD ignores frame.cursorId when ownerId transiently drops to null
-        // during tight dribbles, silently killing Agility for that frame.
-        // When cursorId names a valid tracked teammate, observeAgility must recover
-        // the carrier instead of returning null (while ownerId=null && cursorId=null
-        // still returns null as pinned above).
-        val f = frame().copy(ownerId = null, cursorId = 1)
-        val result = observeAgility(f)
-        assertNotNull("Expected cursorId=1 fallback to recover carrier when ownerId is null", result)
-        assertEquals(1, result!!.carrierId)
-        assertEquals(50f, result.speed, 0.001f)
-        assertTrue(result.usedCursorFallback)
-    }
-
-    @Test fun headingDegreesPreservesRealVelocityHeadingWhenPassTargetPointsRearward() {
-        // Carrier runs at (30,40) -> +53.13 deg while passTarget is behind at (-10,-20) -> -126.87 deg.
-        // directionDegrees keeps desired (-126.87), while headingDegrees preserves real motion (+53.13)
-        // so C kinematics never invert carrier velocity away from an oncoming defender.
-        val turning = observeAgility(frame().copy(passTargetId = 3, passTargetX = -10f, passTargetY = -20f))!!
-        assertEquals(-126.87f, turning.directionDegrees, 0.01f)
-        assertEquals(53.13f, turning.headingDegrees, 0.01f)
-    }
-
-    @Test fun explainAgilityObservationMissNamesExactCauseNeverSilent() {
-        val f = frame()
-        assertEquals("no-possession", explainAgilityObservationMiss(f.copy(hasBall = false)))
-        assertEquals("no-owner-or-cursor", explainAgilityObservationMiss(f.copy(ownerId = null, cursorId = null)))
-        assertEquals("no-valid-opponent", explainAgilityObservationMiss(f.copy(entities = f.entities.filter { it.teammate })))
-        assertEquals("frame-untrusted", explainAgilityObservationMiss(f.copy(confidence = 0f)))
-    }
 }

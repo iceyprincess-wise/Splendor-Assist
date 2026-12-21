@@ -94,7 +94,6 @@ import kotlin.math.*
 
 
 object CriticalAttackingVectorEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CriticalAttackingVectorEngine")
     private val outScoring = FloatArray(2)
     private val outPass = FloatArray(2)
 

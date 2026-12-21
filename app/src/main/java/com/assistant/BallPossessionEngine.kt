@@ -94,7 +94,6 @@ import kotlin.math.*
 
 
 object BallPossessionEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "BallPossessionEngine")
 
     /**
      * Item 15 (Letter B): stateless since the old hold-duration outputs

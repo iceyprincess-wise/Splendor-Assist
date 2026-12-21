@@ -94,7 +94,6 @@ import kotlin.math.hypot
 
 
 object DefenderInterceptionPredictionEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "DefenderInterceptionPredictionEngine")
 
     // Physical constants tuned for professional, low-latency companion execution
     private const val BASE_ESTIMATED_BALL_SPEED = 1450.0f    // Average pass velocity in pixels/units per second

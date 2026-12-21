@@ -129,27 +129,19 @@ object AdaptiveGaugeClassifier {
         var v: Float = seedV
     }
 
-    val antiLatency = com.assistant.latency.EngineAntiLatency(
-        engineName = "AdaptiveGaugeClassifier",
-        maxFrameAgeMs = 110L,
-        maxComputeBudgetMs = 2f,
-        emergencyExempt = true
-    )
-
-    // Seed centres: calibrated to vivid HUD power-bar colours, never natural pitch grass.
+    // Seed centres: the ratio -> HSV translation documented in the header.
     private fun seedModel(): Array<GaugeClass> = arrayOf(
-        GaugeClass(ThreatType.WHITE, 0f, 0.00f, 0.92f, HUE_TOL_NARROW, hueAgnostic = true),
-        GaugeClass(ThreatType.PURPLE, 293f, 0.62f, 0.68f, HUE_TOL_NARROW),
-        GaugeClass(ThreatType.GREEN, 122f, 0.90f, 0.88f, 18f),
-        GaugeClass(ThreatType.RED, 5f, 0.80f, 0.72f, HUE_TOL_NARROW),
-        GaugeClass(ThreatType.ORANGE, 35f, 0.82f, 0.72f, HUE_TOL_NARROW),
-        GaugeClass(ThreatType.YELLOW, 58f, 0.82f, 0.76f, HUE_TOL_NARROW),
+        GaugeClass(ThreatType.WHITE, 0f, 0.00f, 0.85f, HUE_TOL_WIDE, hueAgnostic = true),
+        GaugeClass(ThreatType.PURPLE, 293f, 0.56f, 0.63f, HUE_TOL_WIDE),
+        GaugeClass(ThreatType.GREEN, 108f, 0.71f, 0.55f, HUE_TOL_WIDE),
+        GaugeClass(ThreatType.RED, 5f, 0.75f, 0.63f, HUE_TOL_NARROW),
+        GaugeClass(ThreatType.ORANGE, 35f, 0.80f, 0.59f, HUE_TOL_NARROW),
+        GaugeClass(ThreatType.YELLOW, 60f, 0.77f, 0.51f, HUE_TOL_NARROW),
     )
 
     @Volatile private var model: Array<GaugeClass> = seedModel()
     @Volatile private var loaded: Boolean = false
     @Volatile private var learnedSamples: Int = 0
-    @Volatile private var cachedRgbRules: FloatArray? = null
 
     /** Model evidence: 0.5 on the seed, 1.0 after CONFIDENCE_SAMPLES hits. */
     fun confidence(): Float =
@@ -173,43 +165,12 @@ object AdaptiveGaugeClassifier {
     }
 
     /**
-     * Verifies that a candidate gauge pixel at (x, y) belongs to an actual
-     * contiguous horizontal power-gauge bar (at least 3 matching samples across
-     * a small horizontal span), rejecting isolated grass/line/jersey pixels.
-     */
-    fun isGaugeBarCluster(
-        buffer: ByteBuffer,
-        x: Int,
-        y: Int,
-        width: Int,
-        rowStride: Int,
-        expectedType: ThreatType
-    ): Boolean {
-        if (expectedType == ThreatType.NONE) return false
-        if (width < 12) return true // synthetic tiny buffer fallback
-        val limit = buffer.capacity()
-        var hits = 1
-        val offsets = intArrayOf(-4, -2, 2, 4, 6)
-        for (dx in offsets) {
-            val sx = x + dx
-            if (sx < 0 || sx >= width) continue
-            val idx = y * rowStride + sx * 4
-            if (idx < 0 || idx + 2 >= limit) continue
-            val r = buffer.get(idx).toInt() and 0xFF
-            val g = buffer.get(idx + 1).toInt() and 0xFF
-            val b = buffer.get(idx + 2).toInt() and 0xFF
-            if (match(r, g, b).first == expectedType) {
-                hits++
-                if (hits >= 3) return true
-            }
-        }
-        return false
-    }
-
-    /**
-     * Scan one frame for a gauge pixel cluster inside the ROI owned by
-     * GaugeRegionTracker — requires a real horizontal bar cluster rather than
-     * a single stray grass/white-line pixel.
+     * Scan one frame for a gauge pixel, inside the ROI owned by
+     * GaugeRegionTracker — this classifier never hardcodes a scan region.
+     * Mirrors the keeper scan: RGBA layout, stride SCAN_STRIDE_PX (8),
+     * first match wins. On a hit the tracker's ROI narrows toward it
+     * (confirmHit); on a miss it widens back (noteMiss). Never throws;
+     * any failure returns found = false.
      */
     fun scan(buffer: ByteBuffer, width: Int, height: Int, rowStride: Int): GaugeHit {
         val noHit = GaugeHit(found = false, x = 0, y = 0, score = 0f, confidence = confidence())
@@ -229,7 +190,7 @@ object AdaptiveGaugeClassifier {
                         val g = buffer.get(index + 1).toInt() and 0xFF
                         val b = buffer.get(index + 2).toInt() and 0xFF
                         val (type, score) = match(r, g, b)
-                        if (type != ThreatType.NONE && isGaugeBarCluster(buffer, x, y, width, rowStride, type)) {
+                        if (type != ThreatType.NONE) {
                             GaugeRegionTracker.confirmHit(x, y)
                             return GaugeHit(
                                 found = true,
@@ -281,7 +242,6 @@ object AdaptiveGaugeClassifier {
             target.s = clampSvDrift(target.seedS, target.s + (s - target.s) * LEARN_ALPHA)
             target.v = clampSvDrift(target.seedV, target.v + (v - target.v) * LEARN_ALPHA)
             learnedSamples++
-            cachedRgbRules = null
             saveModel()
         } catch (_: Throwable) {
             // Fail open: the in-memory model is unchanged-or-bounded either way.
@@ -294,7 +254,6 @@ object AdaptiveGaugeClassifier {
         model = seedModel()
         learnedSamples = 0
         loaded = true
-        cachedRgbRules = null
         try {
             SplendorStorageRoot.file(MODEL_FILE).delete()
         } catch (_: Throwable) {
@@ -331,15 +290,57 @@ object AdaptiveGaugeClassifier {
      * W-Native (Phase 2): export the CURRENT (learned) model as the flat
      * RGB rule array native_shot_scan expects — 7 floats per class, in
      * the classifier's check order (WHITE, PURPLE, GREEN, RED, ORANGE,
-     * YELLOW): [rLo, rHi, gLo, gHi, bLo, bHi, score]. Cached and
-     * invalidated only when learn()/reset()/ensureLoaded() updates the model,
-     * eliminating per-frame FloatArray/ArrayList/Triple allocations on the
-     * 20 fps scan hot path.
+     * YELLOW): [rLo, rHi, gLo, gHi, bLo, bHi, score]. Six rules, 42
+     * floats, always <= SHOT_SCAN_MAX_RULES (16). The export reads the
+     * live learned centres, never the seeds, so a model that has learned
+     * from confirmed hits is what the native scan runs.
+     *
+     * HSV -> RGB TRANSLATION. Each class's Kotlin rule is a rectangular
+     * box in HSV: H in [h - hueTol, h + hueTol] (circular), S and V in
+     * [centre - 0.25, centre + 0.25] clamped to [0, 1] — exactly the
+     * normalisedDistance <= 1 test. The C rule needs the axis-aligned
+     * RGB bounding box of that HSV box's image. That box is computed
+     * EXACTLY (not by corner sampling alone): within one 60-degree hue
+     * sector, each RGB channel is multilinear in (H, S, V), so a channel
+     * attains its extremes at a vertex of the box-sector polytope, and
+     * those vertices are either box corners or sector-boundary crossings
+     * (H = 60k) with S and V at their extremes. rgbBoundsFor samples
+     * exactly that set: the hue interval's endpoints plus every 60-degree
+     * boundary inside it, each at the four (S, V) corners.
+     *
+     * CONSERVATIVENESS: the RGB bounding box is a SUPERSET of the HSV
+     * box's image — it contains RGB points whose HSV lies outside the
+     * box (the box corners are not themselves in the image). So the C
+     * rule can match a pixel the Kotlin rule rejects (false positive),
+     * but NEVER rejects a pixel the Kotlin rule accepts (no false
+     * negative). That is the safe direction, and it is why the OGE
+     * native path re-verifies a native hit with matchScore() and falls
+     * back to the full Kotlin scan on a rejected hit — while a native
+     * MISS is a true miss (no Kotlin pixel could match) and skips the
+     * Kotlin scan.
+     *
+     * SCORES: every rule's score is 1.0f. C picks the highest-score
+     * matching rule, ties to the lowest index — with all scores equal
+     * that reproduces the classifier's check order exactly (first
+     * matching class in model order wins, as in match()). A per-rule
+     * constant would be arbitrary (every class centre scores 1.0 by
+     * construction); the real per-pixel score comes from matchScore().
+     *
+     * WHITE: the WHITE rule is not an HSV box — it is s <= 0.15 and
+     * v >= 0.72, hue ignored. Its RGB image is bounded below by
+     * min >= 0.85 * 0.72 * 255 = 156.06 on every channel (s <= 0.15
+     * forces min >= 0.85 * max, v >= 0.72 forces max >= 183.6), so the
+     * WHITE rule is [156, 255] on all three channels. This is the
+     * loosest box of the six — it also contains light pastels such as
+     * (255, 191, 191), which David's verification showed the HSV rule
+     * rejects — so WHITE native hits are the most likely to fail the
+     * matchScore() re-verification and fall back to the Kotlin scan.
+     * That fallback is the correctness guarantee; the cost is one
+     * wasted C scan on such frames, never a wrong hit.
      */
     @Synchronized
     fun exportRgbRules(): FloatArray {
         ensureLoaded()
-        cachedRgbRules?.let { return it }
         val out = FloatArray(model.size * 7)
         for ((i, cls) in model.withIndex()) {
             val bounds = rgbBoundsFor(cls)
@@ -352,7 +353,6 @@ object AdaptiveGaugeClassifier {
             out[base + 5] = bounds[5]
             out[base + 6] = 1.0f
         }
-        cachedRgbRules = out
         return out
     }
 
@@ -364,8 +364,8 @@ object AdaptiveGaugeClassifier {
      */
     private fun rgbBoundsFor(cls: GaugeClass): FloatArray {
         if (cls.type == ThreatType.WHITE) {
-            // s <= 0.12, v >= 0.84 -> bright white HUD bar (every channel >= 188), excludes gray translucent buttons.
-            return floatArrayOf(188f, 255f, 188f, 255f, 188f, 255f)
+            // s <= 0.15, v >= 0.72 -> every channel >= 156.06; floor to 156.
+            return floatArrayOf(156f, 255f, 156f, 255f, 156f, 255f)
         }
         val sLo = (cls.s - SV_TOL).coerceIn(0f, 1f)
         val sHi = (cls.s + SV_TOL).coerceIn(0f, 1f)
@@ -403,10 +403,6 @@ object AdaptiveGaugeClassifier {
                 }
             }
         }
-        if (cls.type == ThreatType.GREEN) {
-            // Clamp GREEN native prefilter above pitch grass green (G <= 155).
-            gLo = max(gLo, 185f)
-        }
         return floatArrayOf(rLo, rHi, gLo, gHi, bLo, bHi)
     }
 
@@ -436,12 +432,10 @@ object AdaptiveGaugeClassifier {
     private fun match(r: Int, g: Int, b: Int): Pair<ThreatType, Float> {
         val (h, s, v) = rgbToHsv(r, g, b)
         for (cls in model) {
-            if (cls.type == ThreatType.GREEN) {
-                // Reject natural pitch grass ((75..120, 125..165, 45..90)); only vivid neon HUD gauge green passes.
-                if (g < 185 || g - r < 70 || g - b < 70 || s < 0.78f || v < 0.72f) continue
-            }
             val d = normalisedDistance(cls, h, s, v)
             if (d <= 1f) {
+                // d = 0 is a dead-centre match (score 1.0); d = 1 is the
+                // tolerance edge (score 0.5). Anything weaker is no match.
                 return cls.type to (1f - 0.5f * d)
             }
         }
@@ -456,9 +450,9 @@ object AdaptiveGaugeClassifier {
      */
     private fun normalisedDistance(cls: GaugeClass, h: Float, s: Float, v: Float): Float {
         if (cls.type == ThreatType.WHITE) {
-            // Pure bright white gauge bar: rejects gray/sage translucent HUD buttons.
-            if (s > 0.12f || v < 0.84f) return Float.MAX_VALUE
-            return max(s / 0.12f, (1f - v) / 0.16f)
+            // Seed rule r/g/b > 190 is low saturation + high value.
+            if (s > 0.15f || v < 0.72f) return Float.MAX_VALUE
+            return max(s / 0.15f, (1f - v) / 0.28f)
         }
         val hueDist = if (cls.hueAgnostic) 0f else hueDistance(h, cls.h) / cls.hueTol
         val sDist = abs(s - cls.s) / SV_TOL
@@ -551,14 +545,10 @@ object AdaptiveGaugeClassifier {
                 cls.v = clampSvDrift(cls.seedV, v)
                 anyValid = true
             }
-            if (anyValid) {
-                model = parsed
-                cachedRgbRules = null
-            }
+            if (anyValid) model = parsed
         } catch (_: Throwable) {
             // Storage unavailable / corrupt / not ready: keep the seed model.
             model = seedModel()
-            cachedRgbRules = null
         }
     }
 

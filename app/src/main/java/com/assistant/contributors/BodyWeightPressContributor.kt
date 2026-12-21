@@ -1,6 +1,5 @@
 package com.assistant.contributors
 
-import com.assistant.BeatenPresserTracker
 import com.assistant.BodyWeightPressEngine
 import com.assistant.runtime.*
 
@@ -22,7 +21,6 @@ import com.assistant.runtime.*
  * / Beast owns the frame.
  */
 object BodyWeightPressContributor : GameplayContributor {
-    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "BodyWeightPress", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = true, emergencyExempt = false)
     override val engineName = "BodyWeightPress"
     override val capabilities = setOf(EngineCapability.DEFENSE)
 
@@ -72,9 +70,5 @@ object BodyWeightPressContributor : GameplayContributor {
         wasOpen = false
         lastLeanFrames = 0
         BodyWeightPressEngine.reset()
-        // D2/D14: the lean is a sustained DEFEND hold, not a tap, so it
-        // keeps its class — but it reuses Beast's window, so a beaten
-        // presser closes the lean through the beast-closed path above.
-        BeatenPresserTracker.reset()
     }
 }

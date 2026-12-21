@@ -8,14 +8,6 @@ import com.assistant.runtime.*
 object CrossClaimContributor : GameplayContributor {
     override val engineName = "CrossClaim"
     override val capabilities = setOf(EngineCapability.KEEPER, EngineCapability.DEFENSE)
-    override val antiLatency = com.assistant.latency.EngineAntiLatency(
-        engineName = "CrossClaim",
-        maxFrameAgeMs = 115L,
-        maxComputeBudgetMs = 2f,
-        emergencyExempt = true
-    )
-
-    override fun fastGate(frame: RuntimeFrame): Boolean = frame.trusted && !frame.hasBall
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || frame.hasBall) return null

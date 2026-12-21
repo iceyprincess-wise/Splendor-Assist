@@ -20,7 +20,6 @@ import android.widget.TextView
 import androidx.core.content.edit
 import androidx.core.graphics.toColorInt
 
-import com.assistant.overlay.interceptor.DispatcherDesyncGuard
 import com.assistant.overlay.interceptor.InterceptionRuntimeRegistry
 import com.assistant.overlay.repository.GoalkeeperRepository
 import com.assistant.overlay.repository.GoalkeeperRuntimeState
@@ -30,21 +29,11 @@ import com.assistant.diagnostic.InAppLiveDisplay
 import com.assistant.diagnostic.RuntimeLogger
 
 class ModMenuController(private val context: Context) {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ModMenuController")
 
     private val fpsPreferences by lazy { context.getSharedPreferences("splendor_capture", Context.MODE_PRIVATE) }
 
     init {
-        val migrated60 = fpsPreferences.getBoolean("migrated_60fps_v393", false)
-        val saved = if (!migrated60) {
-            fpsPreferences.edit {
-                putInt("target_fps", 60)
-                putBoolean("migrated_60fps_v393", true)
-            }
-            60
-        } else {
-            fpsPreferences.getInt("target_fps", 60)
-        }
+        val saved = fpsPreferences.getInt("target_fps", 60)
         com.assistant.MemoryCaptureGateEngine.setTargetFps(saved)
         // SPLENDOR_P11_D15: restore the persisted bypass flag before the
         // switch is built (createView reads the registry value). The flag
@@ -54,19 +43,7 @@ class ModMenuController(private val context: Context) {
         // read first: its state/bridge sync exactly 4 fields and carry no
         // bypass field, so the in-file SharedPreferences pattern already
         // used here for target_fps is the fitting store.)
-        InterceptionRuntimeRegistry.keeperAutonomyEnabled = fpsPreferences.getBoolean("bypass_touch_gate", true)
-        // SPLIT (2026-12-01): INT no-touch autonomy is a separate flag
-        // with its own pref ("interception_autonomy", default true), so a
-        // user who never touches the new switch sees exactly the old
-        // behaviour (both ON) and an existing keeper preference migrates
-        // untouched under its old key.
-        InterceptionRuntimeRegistry.interceptionAutonomyEnabled = fpsPreferences.getBoolean("interception_autonomy", true)
-        try {
-            RuntimeLogger.log(
-                "MODMENU_INIT targetFps=$saved keeperAutonomy=${InterceptionRuntimeRegistry.keeperAutonomyEnabled} interceptionAutonomy=${InterceptionRuntimeRegistry.interceptionAutonomyEnabled}",
-                "OVERLAY"
-            )
-        } catch (_: Throwable) { }
+        InterceptionRuntimeRegistry.bypassTouchGate = fpsPreferences.getBoolean("bypass_touch_gate", true)
     }
 
     /* Colour tokens: accent #7C4DFF, background #070B14, muted text #9FB3D1 (same values
@@ -142,9 +119,6 @@ class ModMenuController(private val context: Context) {
             }
         } catch (_: Throwable) {}
     }
-
-    /** G5: true while the Mod Menu panel is on screen. Read by OverlayService.isModMenuOpen(). */
-    fun isMenuShown(): Boolean = isShown
 
     fun show() {
         if (isShown) return
@@ -328,8 +302,7 @@ class ModMenuController(private val context: Context) {
         statusLine.append("DEC=").append(decisions)
         statusLine.append(" ROUTED=").append(routed)
         statusLine.append(" EXEC=").append(accepted).append("/").append(rejected)
-        statusLine.append(" KPR=").append(onOff(InterceptionRuntimeRegistry.keeperAutonomyEnabled))
-        statusLine.append(" IPR=").append(onOff(InterceptionRuntimeRegistry.interceptionAutonomyEnabled))
+        statusLine.append(" BYP=").append(onOff(InterceptionRuntimeRegistry.bypassTouchGate))
         statusLine.append("\n")
         statusLine.append("BUS=").append(busAccepted).append("/").append(busConsumed)
         statusLine.append(" RESV_DROP=").append(resvDrops)
@@ -417,195 +390,15 @@ class ModMenuController(private val context: Context) {
             orientation = LinearLayout.VERTICAL
         }
 
-        // #153 (Train button, Ed 2026-11-30): on-demand slot training for
-        // the button-config tab on screen, at the TOP of the Mod Menu. The
-        // automatic "train complete" popup never appeared in v336 (the
-        // trainer never saw the config page that session), and Ed will not
-        // rely on something he cannot see — so the button is the trigger
-        // and it reports what happened on EVERY tap (Toast + log). It
-        // trains the CURRENT tab only; when the tab cannot be determined
-        // it trains nothing and says so. Manual-only: it never trains on
-        // menu open, and the automatic learning path is untouched.
-        val btnTrainTab = Button(context).apply {
-            text = "Train This Tab"
-            setTextColor(Color.WHITE)
-            setBackgroundColor(ACCENT.toColorInt())
-            textSize = 14f
-            setTypeface(null, Typeface.BOLD)
-            setPadding(24, 16, 24, 16)
-            setOnClickListener {
-                val tabBefore = ControlMappingTrainer.currentConfigTab
-                val result = ControlMappingTrainer.requestManualTrain()
-                val tabName = when (tabBefore) {
-                    ControlMappingTrainer.ConfigTab.ATTACKING -> "Attacking"
-                    ControlMappingTrainer.ConfigTab.DEFENDING -> "Defending"
-                    else -> null
-                }
-                val msg = when (result) {
-                    ControlMappingTrainer.ManualTrainRequest.OK ->
-                        "Training $tabName — watch for confirmation"
-                    ControlMappingTrainer.ManualTrainRequest.NOT_ON_CONFIG_PAGE ->
-                        "Open the button-config page first (Settings → Play Settings → button configuration)"
-                    ControlMappingTrainer.ManualTrainRequest.TAB_UNKNOWN ->
-                        "Could not tell which tab is showing — training nothing. Move the menu off the tabs and try again."
-                    ControlMappingTrainer.ManualTrainRequest.TAB_STALE ->
-                        "Tab reading is stale — wait a moment on the config page and try again."
-                    ControlMappingTrainer.ManualTrainRequest.ALREADY_TRAINED ->
-                        "Already trained — all 4 buttons learned."
-                }
-                try {
-                    android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
-                } catch (_: Throwable) {}
-                try {
-                    RuntimeLogger.log("MODMENU Train button tapped result=$result tab=$tabBefore", "TRAINER")
-                } catch (_: Throwable) {}
-            }
-        }
-        contentContainer.addView(btnTrainTab)
-
-        // #159: manual override — Ed asserts the tab when the classifier
-        // cannot (fx0x: tab stayed UNKNOWN because the SETTINGS gate never
-        // fired). Same Toast + log path as btnTrainTab above.
-        fun addOverrideButton(label: String, tab: ControlMappingTrainer.ConfigTab) {
-            val btn = Button(context).apply {
-                text = label
-                setTextColor(Color.WHITE)
-                setBackgroundColor(ACCENT.toColorInt())
-                textSize = 14f
-                setTypeface(null, Typeface.BOLD)
-                setPadding(24, 16, 24, 16)
-                setOnClickListener {
-                    val result = ControlMappingTrainer.requestManualTrainOverride(tab)
-                    val tabName = if (tab == ControlMappingTrainer.ConfigTab.ATTACKING) "Attacking" else "Defending"
-                    val msg = when (result) {
-                        ControlMappingTrainer.ManualTrainRequest.OK -> "Training $tabName (override) — watch for confirmation"
-                        ControlMappingTrainer.ManualTrainRequest.ALREADY_TRAINED -> "Already trained — all 4 buttons learned."
-                        else -> "Could not start $tabName training ($result)."
-                    }
-                    try { android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show() } catch (_: Throwable) {}
-                    try { RuntimeLogger.log("MODMENU Train override tapped tab=$tab result=$result", "TRAINER") } catch (_: Throwable) {}
-                }
-            }
-            contentContainer.addView(btn)
-        }
-        addOverrideButton("Train Attacking (override)", ControlMappingTrainer.ConfigTab.ATTACKING)
-        addOverrideButton("Train Defending (override)", ControlMappingTrainer.ConfigTab.DEFENDING)
-
-        // #161b (User-Guided PANEL, Ed's correction 2026-11-30 23:01 WAT):
-        // #161 opened UserGuidedRoomActivity with FLAG_ACTIVITY_NEW_TASK +
-        // startActivity — a separate foreground Activity. Tapping it took
-        // Ed OUT of the game app, and going back restarted the game.
-        // That is NOT what he asked for. The three buttons now live in a
-        // collapsible inner panel INSIDE this same Mod Menu overlay
-        // window: the top button toggles the panel open/closed in place,
-        // the Mod Menu stays alive, no Activity is ever launched, no
-        // Intent leaves the overlay, the game is never backgrounded.
-        // Same 3 wirings as the old room (same calls, same Toast + log
-        // confirmation per tap): Re-sync -> PhysicalTouchGeteventPoller.ensureRunning() +
-        // DispatcherDesyncGuard.reset(), Freeze ->
-        // DiagnosticsAuthority.requestCollection("manual-freeze"),
-        // Restart -> OverlayService.requestAutoHealSilent().
-        // UserGuidedRoomActivity.kt + its Manifest entry are DELETED
-        // (Phase 2 push, 2026-11-30): James proved deletion safe with an
-        // authenticated repo-wide grep — only 3 files referenced it, all
-        // handled. Nothing in this file references it.
-        val userGuidedPanel = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(PANEL_BG.toColorInt())
-            setPadding(16, 16, 16, 16)
-            visibility = View.GONE
-        }
-        // One manual-action button inside the panel. Runs [action] on
-        // tap, shows its returned message as a Toast, logs the same
-        // message — the Train-button / old-room standard: visible
-        // confirmation on every tap, never silent.
-        fun addUserGuidedButton(label: String, action: () -> String) {
-            val btn = Button(context).apply {
-                text = label
-                isAllCaps = false
-                setTextColor(Color.WHITE)
-                setBackgroundColor(ThemeTokens.BUTTON)
-                textSize = 13f
-                setTypeface(null, Typeface.BOLD)
-                setPadding(24, 16, 24, 16)
-                val lp = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT)
-                lp.setMargins(0, 0, 0, 12)
-                layoutParams = lp
-                setOnClickListener {
-                    val msg = try { action() } catch (t: Throwable) { "$label failed (${t.javaClass.simpleName})" }
-                    try { android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show() } catch (_: Throwable) {}
-                    try { RuntimeLogger.log("USER_GUIDED $msg", "USER_GUIDED") } catch (_: Throwable) {}
-                }
-            }
-            userGuidedPanel.addView(btn)
-        }
-        addUserGuidedButton("👆  Re-sync Touch") {
-            val pollerRunning = try {
-                PhysicalTouchGeteventPoller.ensureRunning()
-                PhysicalTouchGeteventPoller.isRunning()
-            } catch (_: Throwable) { false }
-            try { DispatcherDesyncGuard.reset() } catch (_: Throwable) {}
-            "Touch re-sync requested — getevent poller running=$pollerRunning, desync guard reset"
-        }
-        addUserGuidedButton("❄  Freeze Snapshot") {
-            try { DiagnosticsAuthority.requestCollection("manual-freeze") } catch (_: Throwable) {}
-            "Freeze snapshot requested — check deathwatch/systemview.txt (max once per 60s)"
-        }
-        addUserGuidedButton("↻  Restart Capture") {
-            val result = try { OverlayService.requestAutoHealSilent() } catch (t: Throwable) { "EXCEPTION:${t.javaClass.simpleName}" }
-            "Capture restart requested — auto-heal result=$result"
-        }
-        val btnUserGuidedRoom = Button(context).apply {
-            text = "User-Guided Room ▸"
-            setTextColor(Color.WHITE)
-            setBackgroundColor(ACCENT.toColorInt())
-            textSize = 14f
-            setTypeface(null, Typeface.BOLD)
-            setPadding(24, 16, 24, 16)
-            setOnClickListener {
-                val opening = userGuidedPanel.visibility != View.VISIBLE
-                userGuidedPanel.visibility = if (opening) View.VISIBLE else View.GONE
-                text = if (opening) "User-Guided Room ▾" else "User-Guided Room ▸"
-                try { RuntimeLogger.log("MODMENU User-Guided panel ${if (opening) "opened" else "closed"} (in place, no Activity)", "USER_GUIDED") } catch (_: Throwable) {}
-            }
-        }
-        contentContainer.addView(btnUserGuidedRoom)
-        contentContainer.addView(userGuidedPanel)
-
         val swSmart = Switch(context).apply {
             text = "Smart Assist Engine"
             setTextColor(Color.WHITE)
             isChecked = SmartAssistRepository.enabled()
             setOnCheckedChangeListener { _, isChecked ->
                 smartRepo.updateEnabled(isChecked)
-                OverlayService.activeButtonHubOverlay?.refreshVisibilityAndLayout(force = true)
             }
         }
         contentContainer.addView(swSmart)
-
-        val swButtonHubPads = Switch(context).apply {
-            text = "Overlay Button Hubs (Pass/Through/Shoot)"
-            setTextColor(Color.rgb(105, 240, 174))
-            isChecked = OverlayService.activeButtonHubOverlay?.actionPadsEnabled
-                ?: com.assistant.hub.ButtonHubCoordinator.overlayPadsEnabled
-            setOnCheckedChangeListener { _, isChecked ->
-                com.assistant.hub.ButtonHubCoordinator.overlayPadsEnabled = isChecked
-                OverlayService.activeButtonHubOverlay?.actionPadsEnabled = isChecked
-            }
-        }
-        contentContainer.addView(swButtonHubPads)
-
-        val swManualGkButton = Switch(context).apply {
-            text = "Manual GK Overlay Button (Zero Auto-Fire)"
-            setTextColor(Color.rgb(255, 213, 79))
-            isChecked = OverlayService.activeButtonHubOverlay?.manualGkPadEnabled ?: true
-            setOnCheckedChangeListener { _, isChecked ->
-                OverlayService.activeButtonHubOverlay?.manualGkPadEnabled = isChecked
-            }
-        }
-        contentContainer.addView(swManualGkButton)
 
         val swPanic = Switch(context).apply {
             text = "Panic Emergency Mode"
@@ -651,44 +444,23 @@ class ModMenuController(private val context: Context) {
 
         // Phase 0 #3 (PerSourceTouchPolicy): this switch is re-scoped. It used
         // to bypass the touch gate GLOBALLY (every source dispatched without
-        // touch). It now controls ONLY whether the GOALKEEPER may dispatch
-        // without touch. SMART_ASSIST (incl. the OCR pipe) and STUTTER
-        // always require touch, and the switch can no longer bypass them.
-        // The SharedPreferences key is unchanged ("bypass_touch_gate",
-        // default true) so an existing user preference is preserved.
-        // SPLIT (2026-12-01): INTERCEPTION has its own switch below
-        // ("INT dispatch without touch", pref "interception_autonomy").
-        // Before the split one switch governed both autonomous sources, so
-        // the log could not tell which source's autonomy caused a ghost
-        // touch. Turning this keeper switch OFF revokes only the keeper's
-        // no-touch right; it does not disable the keeper engine.
+        // touch). It now controls ONLY whether the autonomous sources
+        // (KEEPER/INTERCEPTION) may dispatch without touch. SMART_ASSIST
+        // (incl. the OCR pipe) and STUTTER always require touch, and the
+        // switch can no longer bypass them. The SharedPreferences key is
+        // unchanged ("bypass_touch_gate", default true) so an existing user
+        // preference is preserved.
         val swTouchGateBypass = Switch(context).apply {
-            text = "Keeper dispatch without touch"
+            text = "Keeper/INT dispatch without touch"
             setTextColor(Color.WHITE)
-            isChecked = InterceptionRuntimeRegistry.keeperAutonomyEnabled
+            isChecked = InterceptionRuntimeRegistry.bypassTouchGate
             setOnCheckedChangeListener { _, isChecked ->
-                InterceptionRuntimeRegistry.keeperAutonomyEnabled = isChecked
+                InterceptionRuntimeRegistry.bypassTouchGate = isChecked
                 fpsPreferences.edit { putBoolean("bypass_touch_gate", isChecked) }
-                RuntimeLogger.log("ModMenu keeperAutonomyEnabled toggled source=ModMenu switch value=$isChecked (now governs autonomous GOALKEEPER only; SMART_ASSIST/STUTTER always require touch; never authorises injection over a live finger)", "SMART_ASSIST")
+                RuntimeLogger.log("ModMenu bypassTouchGate toggled source=ModMenu switch value=$isChecked (now governs autonomous KEEPER/INTERCEPTION only; SMART_ASSIST/STUTTER always require touch)", "SMART_ASSIST")
             }
         }
         contentContainer.addView(swTouchGateBypass)
-
-        // SPLIT (2026-12-01): the INT half of the old shared
-        // "Keeper/INT dispatch without touch" switch. Same pattern as the
-        // keeper switch above, own flag + own pref, default true so the
-        // split is behaviour-preserving for a user who never touches it.
-        val swIntAutonomy = Switch(context).apply {
-            text = "INT dispatch without touch"
-            setTextColor(Color.WHITE)
-            isChecked = InterceptionRuntimeRegistry.interceptionAutonomyEnabled
-            setOnCheckedChangeListener { _, isChecked ->
-                InterceptionRuntimeRegistry.interceptionAutonomyEnabled = isChecked
-                fpsPreferences.edit { putBoolean("interception_autonomy", isChecked) }
-                RuntimeLogger.log("ModMenu interceptionAutonomyEnabled toggled source=ModMenu switch value=$isChecked (now governs autonomous INTERCEPTION only; SMART_ASSIST/STUTTER always require touch; never authorises injection over a live finger)", "SMART_ASSIST")
-            }
-        }
-        contentContainer.addView(swIntAutonomy)
 
         // RC1 anchor fix (2026-11-24): A/B the joystick origin live.
         // ON = measured centre (Ed's 13 screenshots); OFF = the trained
@@ -752,6 +524,32 @@ class ModMenuController(private val context: Context) {
         }
         contentContainer.addView(swArmed)
 
+        val tvAuthority = TextView(context).apply {
+            text = "Engine Authority Level: ${SmartAssistRepository.configuration().authority}"
+            setTextColor(TEXT_MUTED.toColorInt())
+            textSize = 12f
+            setPadding(0, 16, 0, 4)
+        }
+        contentContainer.addView(tvAuthority)
+
+        val seekAuthority = SeekBar(context).apply {
+            max = 100
+            progress = SmartAssistRepository.configuration().authority
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    tvAuthority.text = "Engine Authority Level: $progress"
+                    if (fromUser) {
+                        smartRepo.updateAuthority(progress)
+                        // RuntimePerformanceCoordinator.masterAuthority is what the runtime reads;
+                        // the repo write alone never reached it.
+                        RuntimePerformanceCoordinator.updateAuthority(progress)
+                    }
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            })
+        }
+        contentContainer.addView(seekAuthority)
 
         val tvPass = TextView(context).apply {
             text = "Pass Force Threshold: ${SmartAssistRepository.configuration().passThreshold}"

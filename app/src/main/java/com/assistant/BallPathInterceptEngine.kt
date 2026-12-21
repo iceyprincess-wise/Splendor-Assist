@@ -85,7 +85,6 @@ import kotlin.math.*
  * 6-frame point the predictor publishes.
  */
 object BallPathInterceptEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "BallPathInterceptEngine")
 
     // The ball's velocity ray is only meaningful when the ball is really
     // moving: below 2 px/frame the velocity is jitter, not a line. 2f is

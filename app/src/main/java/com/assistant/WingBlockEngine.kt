@@ -1,7 +1,6 @@
 package com.assistant
 
 object WingBlockEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "WingBlockEngine")
 
     // Queue item 10 (F1): the flank bands were tested on X — the
     // GOAL-TO-GOAL axis (goals sit at the X ends, AttackAxisModel) — so

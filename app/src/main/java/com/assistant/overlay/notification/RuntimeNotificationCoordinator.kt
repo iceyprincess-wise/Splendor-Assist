@@ -8,7 +8,6 @@ import androidx.core.app.NotificationCompat
 import com.assistant.overlay.R
 
 object RuntimeNotificationCoordinator{
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "RuntimeNotificationCoordinator")
 
     private const val CHANNEL="splendor_runtime"
 
@@ -55,19 +54,13 @@ object RuntimeNotificationCoordinator{
 
             append(if(antiban)"🎶 AntiBan  " else "")
             append(if(matchDetected)"🕶️ Match  " else "")
-            // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted —
-            // NetProbeEngine (the ping publisher) is gone, so no fresh
-            // sample can ever exist. -1f means no sample — never invent
-            // a number. The "Ping …ms" text never displays now.
-            val pingMs = -1f
-            if (pingMs > 0f) append("Ping ${pingMs.toInt()}ms ")
         }
 
         val n:Notification=
             NotificationCompat.Builder(context,CHANNEL)
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentTitle("Splendor Assist")
-                .setContentText(text.ifBlank{com.assistant.SplendorCaptureRecovery.statusText("Engine Active") /* SPLD-PATCH-v2:STATUS */ + com.assistant.CaptureAuthority.notificationSuffix()})
+                .setContentText(text.ifBlank{com.assistant.SplendorCaptureRecovery.statusText("Engine Active") /* SPLD-PATCH-v2:STATUS */})
                 .setOngoing(true)
                 .build()
 

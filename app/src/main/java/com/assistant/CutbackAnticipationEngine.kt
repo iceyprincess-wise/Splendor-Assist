@@ -139,7 +139,6 @@ import kotlin.math.*
  * from the DRAGGED search, where he would be a degenerate pick).
  */
 object CutbackAnticipationEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CutbackAnticipationEngine")
 
     data class CutbackCover(
         val targetX: Float,

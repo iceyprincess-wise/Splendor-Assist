@@ -94,7 +94,6 @@ package com.assistant
 
 
 object CentralOverloadDetectionEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CentralOverloadDetectionEngine")
     fun compute(scene: SceneSnapshot): CentralOverloadDetectionResult {
         val height = com.assistant.vision.CameraProfile.captureHeightOrFallback()
         // No68-G-D8: fall back like FrameAssembler and

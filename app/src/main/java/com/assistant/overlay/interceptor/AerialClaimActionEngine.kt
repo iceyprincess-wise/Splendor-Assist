@@ -1,7 +1,6 @@
 package com.assistant.overlay.interceptor
 
 object AerialClaimActionEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "AerialClaimActionEngine")
     fun vector(width: Float, height: Float): FloatArray {
         // No65-D24: parity with RushOutActionEngine (no64-D14) — clamp
         // degenerate inputs so a negative/zero size cannot produce

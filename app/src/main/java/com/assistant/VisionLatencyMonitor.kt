@@ -1,7 +1,6 @@
 package com.assistant
 
 object VisionLatencyMonitor {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "VisionLatencyMonitor")
 
     @Volatile
     private var state = VisionLatencyMonitorState()

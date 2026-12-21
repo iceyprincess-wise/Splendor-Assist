@@ -94,7 +94,6 @@ import kotlin.math.hypot
 
 
 object FastBreakDetectionEngine{
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "FastBreakDetectionEngine")
 
     fun analyze(
         scene:SceneSnapshot

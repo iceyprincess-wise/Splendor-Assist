@@ -2,7 +2,6 @@ package com.assistant.overlay.interceptor
 
 
 object BlockRightActionEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "BlockRightActionEngine")
 
     fun vector(
         width: Float,

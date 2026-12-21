@@ -10,20 +10,17 @@ enum class OwnGoalSafety {
 }
 
 object OwnGoalAvoidanceEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "OwnGoalAvoidanceEngine")
 
-    @JvmOverloads
     fun evaluate(
         direction: ShotDirection,
-        zone: ThreatZone,
-        isKeeper: Boolean = false
+        zone: ThreatZone
     ): OwnGoalSafety {
 
         return when {
 
             zone == ThreatZone.GOAL_AREA &&
             direction == ShotDirection.CENTER ->
-                if (isKeeper) OwnGoalSafety.RISKY else OwnGoalSafety.BLOCKED
+                OwnGoalSafety.BLOCKED
 
             zone == ThreatZone.GOAL_AREA ->
                 OwnGoalSafety.RISKY

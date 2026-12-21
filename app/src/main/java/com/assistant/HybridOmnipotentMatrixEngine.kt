@@ -134,9 +134,8 @@ object HybridOmnipotentMatrixEngine {
         val ballToOpp = hypot((ballX-oppPlayerX).toDouble(),(ballY-oppPlayerY).toDouble()).toFloat()
         // Queue item 11 (F1): lookAhead is a TIME horizon in seconds
         // (BALL_LEAD_HORIZON_SEC / SKILL_LEAD_HORIZON_SEC above) over the
-        // per-second ball velocity — de-stacked via AntiLatencyHub so we never double-lead.
-        val extraLeadSec = antiLatency.computeLeadSeconds()
-        val lookAhead = (if (isOpponentExecutingSkill) SKILL_LEAD_HORIZON_SEC else BALL_LEAD_HORIZON_SEC) + extraLeadSec
+        // per-second ball velocity — the 2.8f/1.2f frame counts are gone.
+        val lookAhead = if (isOpponentExecutingSkill) SKILL_LEAD_HORIZON_SEC else BALL_LEAD_HORIZON_SEC
         val loose     = screenWidth * 0.045f
 
         val targetX: Float; val targetY: Float
@@ -145,6 +144,11 @@ object HybridOmnipotentMatrixEngine {
             targetY = (ballY + ballVy*lookAhead).coerceIn(0f,screenHeight)
         } else {
             val mag = hypot(oppVx.toDouble(),oppVy.toDouble()).toFloat()
+            // No68-H-D17: the fallback direction was NOT a unit vector —
+            // (ball-my)*0.1 grows with distance (up to ~60x), so the target
+            // (opp + dir*br) rocketed to a screen edge on every tight
+            // marking frame (all live callers pass oppV=0, so this branch
+            // always ran). Normalise it like the live branch.
             val fallbackDx = ballX - myPlayerX
             val fallbackDy = ballY - myPlayerY
             val fallbackMag = hypot(fallbackDx.toDouble(), fallbackDy.toDouble()).toFloat()
@@ -156,45 +160,27 @@ object HybridOmnipotentMatrixEngine {
         }
 
         val now = System.currentTimeMillis()
+        // No64-D30 (F9): the Interception switch gates this INT emergency
+        // offer — it used to offer every 16 ms while the switch was off.
         if (offerEmergency &&
             com.assistant.overlay.interceptor.InterceptionRuntimeRegistry.enabled &&
             com.assistant.overlay.interceptor.InterceptionRuntimeRegistry.autoIntercept &&
-            !PhysicalTouchState.isDown(now) &&
-            now - lastMatrixTimestamp >= 90L) {
-            val ddx = targetX - myPlayerX
-            val ddy = targetY - myPlayerY
-            val ddist = hypot(ddx.toDouble(), ddy.toDouble()).toFloat()
-            if (ddist.isFinite() && ddist > 1f) {
-                val safeW = screenWidth.coerceAtLeast(1f)
-                val safeH = screenHeight.coerceAtLeast(1f)
-                val maxDrag = com.assistant.execution.DispatchBounds.maxDragPx
-                    ?: (minOf(safeW, safeH) * 0.11f)
-                val radius = ddist.coerceIn(0f, maxDrag)
-                val endX = (joystickX + (ddx / ddist) * radius).coerceIn(0f, safeW - 1f)
-                val endY = (joystickY + (ddy / ddist) * radius).coerceIn(0f, safeH - 1f)
-                val durMs = antiLatency.cleanseDuration(115L, isDiscreteTap = false)
-                val req = ExecutionRequest(
-                    source=ExecutionSource.INTERCEPTION, phase=9,
-                    actionClass=com.assistant.runtime.ActionClass.DEFEND,
-                    engine="HybridOmnipotentMatrixEngine",
-                    startX=joystickX, startY=joystickY,
-                    endX=endX, endY=endY, duration=durMs)
-                if (ContributionRegistry.offer(req)) {
-                    lastMatrixTimestamp = now
-                    RuntimeLogger.log("GODSPEED_INTERCEPT target=($targetX,$targetY) end=($endX,$endY) dur=${durMs}ms","DEFENSE")
-                }
+            now - lastMatrixTimestamp >= 16L) {
+            val req = ExecutionRequest(
+                source=ExecutionSource.INTERCEPTION, phase=9,
+                actionClass=com.assistant.runtime.ActionClass.DEFEND,
+                // no59 ITEM 1: carry the engine name to the dispatch log.
+                engine="HybridOmnipotentMatrixEngine",
+                startX=joystickX, startY=joystickY,
+                endX=targetX, endY=targetY, duration=40L)
+            if (ContributionRegistry.offer(req)) {
+                lastMatrixTimestamp = now
+                RuntimeLogger.log("GODSPEED_INTERCEPT target=($targetX,$targetY) dur=40ms","DEFENSE")
             }
         }
         val px = targetX.toBits().toLong(); val py = targetY.toBits().toLong()
         return (px shl 32) or (py and 0xFFFFFFFFL)
     }
-
-    val antiLatency = com.assistant.latency.EngineAntiLatency(
-        engineName = "HybridOmnipotentMatrixEngine",
-        maxFrameAgeMs = 110L,
-        maxComputeBudgetMs = 2f,
-        allowDurationStretch = true
-    )
 
     fun unpackX(packed:Long):Float = Float.fromBits((packed shr 32).toInt())
     fun unpackY(packed:Long):Float = Float.fromBits(packed.toInt())

@@ -3,7 +3,6 @@ package com.assistant
 import kotlin.math.max
 
 object OffsideRiskEstimationEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "OffsideRiskEstimationEngine")
 
     /**
      * Analyzes offside risks across passing lanes relative to the opponent's offside line.
@@ -32,16 +31,10 @@ object OffsideRiskEstimationEngine {
             val receiver = lane.receiver
 
             val rx = receiver.x
-            // Multiply seconds (0.12s) by px/second (velocityXPerSecond),
-            // falling back to 20 fps conversion only if per-second velocity is unset.
-            val rvxPerSec = if (receiver.velocityXPerSecond != 0f) {
-                receiver.velocityXPerSecond
-            } else {
-                receiver.velocityX * 20f
-            }
+            val rvx = receiver.velocityX
 
             // Project receiver position 120ms into the future based on sprint momentum
-            val projectedRx = rx + (rvxPerSec * 0.12f)
+            val projectedRx = rx + (rvx * 0.12f)
 
             val risk: Float
             val isSafe: Boolean
@@ -73,12 +66,9 @@ object OffsideRiskEstimationEngine {
                 }
             }
 
-            // LIGHTWEIGHT-2E (3): stamp the verdict onto the lane
-            // itself so contributors can gate on lane.offsideSafe
-            // without re-running the analysis.
             result.add(
                 OffsideRisk(
-                    lane = lane.copy(offsideSafe = isSafe),
+                    lane = lane,
                     risk = risk,
                     safe = isSafe
                 )

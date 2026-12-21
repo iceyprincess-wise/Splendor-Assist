@@ -1,7 +1,6 @@
 package com.assistant
 
 object OffensiveLineEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "OffensiveLineEngine")
 
     fun compute(
         scene: SceneSnapshot

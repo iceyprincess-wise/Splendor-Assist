@@ -23,13 +23,6 @@ object GoalkeeperExecutionEngine {
     // action=? as well. The Omnipotent offer site sets
     // engine = engineNameFor(finalAction), so dispatch lines now read
     // engine=<ActionEngineName>. Pure (no Android, no I/O) — pinned.
-    val antiLatency = com.assistant.latency.EngineAntiLatency(
-        engineName = "GoalkeeperExecutionEngine",
-        maxFrameAgeMs = 110L,
-        maxComputeBudgetMs = 1f,
-        emergencyExempt = true
-    )
-
     fun engineNameFor(action: GoalkeeperAction): String {
         return when (action) {
             GoalkeeperAction.DIVE_LEFT -> "DiveLeftActionEngine"
@@ -128,9 +121,25 @@ object GoalkeeperExecutionEngine {
                 ReboundSaveActionEngine.vector(width, height)
         }
 
-        // Re-anchor every active GK gesture onto the dynamic joystick center AND
-        // project its unit direction onto the measured compact joystick deflection
-        // radius (22..36 px), preventing unscaled portrait bezel swipes.
+        // No64-D25 (F5): joystick-driven actions start on the trained
+        // joystick centre, not on the fixed (0.50w, 0.72h) point — the old
+        // start touched no control. Only the zero-length HOLD/TRACK/RECOVER
+        // vectors keep their (no-op) starts now — item 12 (C6) re-anchored
+        // JUMP_TOP_*, RUSH_OUT, CLAIM/PUNCH/AERIAL and REBOUND_SAVE too.
+        // ControlMappingTrainer.joystickCenterX/Y() are the probed
+        // constants (0.182, 0.648); a zero/unset centre falls back to the
+        // engine's own start (the vector is left untouched).
+        //
+        // Item 12 (C6): that exclusion was the same defect in the other
+        // half — JUMP_TOP_* (the top-corner save, the stunning-shot
+        // family), RUSH_OUT, CLAIM/PUNCH/AERIAL and REBOUND_SAVE all
+        // start at the same off-control (0.50w, 0.72–0.82h) point, so
+        // their swipes could be dispatched yet touch no control. They
+        // are re-anchored here too. Ends are unchanged everywhere (the
+        // direction/height each action encodes). RushOutActionEngine's
+        // bias/adaptive start scaling is superseded by the anchor — it
+        // scaled a start that touched no control, so nothing live is
+        // lost; the rush END (0.20h) is untouched.
         return when (action) {
             GoalkeeperAction.DIVE_LEFT,
             GoalkeeperAction.DIVE_RIGHT,
@@ -153,26 +162,9 @@ object GoalkeeperExecutionEngine {
             GoalkeeperAction.REBOUND_SAVE -> {
                 val joyX = com.assistant.ControlMappingTrainer.joystickCenterX()
                 val joyY = com.assistant.ControlMappingTrainer.joystickCenterY()
-                if (joyX > 0f && joyY > 0f && width > 0f && height > 0f) {
-                    val oldStartX = vector[0]
-                    val oldStartY = vector[1]
-                    val newStartX = (width * joyX).coerceIn(0f, width - 1f)
-                    val newStartY = (height * joyY).coerceIn(0f, height - 1f)
-                    val dx = vector[2] - oldStartX
-                    val dy = vector[3] - oldStartY
-                    val rawLen = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
-                    val maxRadius = (com.assistant.execution.DispatchBounds.maxDragPx
-                        ?: (minOf(width, height) * 0.095f)).coerceIn(22f, 36f)
-                    vector[0] = newStartX
-                    vector[1] = newStartY
-                    if (rawLen.isFinite() && rawLen > 0.001f) {
-                        val radius = rawLen.coerceIn(20f, maxOf(20f, maxRadius))
-                        vector[2] = (newStartX + (dx / rawLen) * radius).coerceIn(0f, width - 1f)
-                        vector[3] = (newStartY + (dy / rawLen) * radius).coerceIn(0f, height - 1f)
-                    } else {
-                        vector[2] = newStartX
-                        vector[3] = newStartY
-                    }
+                if (joyX > 0f && joyY > 0f) {
+                    vector[0] = width * joyX
+                    vector[1] = height * joyY
                 }
                 vector
             }

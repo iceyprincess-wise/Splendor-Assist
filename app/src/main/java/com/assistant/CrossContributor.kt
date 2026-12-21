@@ -94,7 +94,6 @@ import kotlin.math.*
 
 
 object CrossContributor : GameplayContributor {
-    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "Cross", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = false, emergencyExempt = false)
     override val engineName = "Cross"
     override val capabilities = setOf(EngineCapability.ATTACK, EngineCapability.PASSING)
 

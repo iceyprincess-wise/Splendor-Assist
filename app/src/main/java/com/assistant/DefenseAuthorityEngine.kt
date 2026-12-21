@@ -94,7 +94,6 @@ import kotlin.math.pow
 
 
 object DefenseAuthorityEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "DefenseAuthorityEngine")
 
     private val evaluationCount = AtomicLong(0L)
 

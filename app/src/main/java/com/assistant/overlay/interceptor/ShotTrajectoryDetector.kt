@@ -41,7 +41,6 @@ import com.assistant.runtime.RuntimeFrame
  * (Phase 4), not to this detector.
  */
 object ShotTrajectoryDetector {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ShotTrajectoryDetector")
 
     /** Which source produced this hypothesis — the fusion engine keys on it. */
     enum class ShotSource { TRAJECTORY }
@@ -127,8 +126,7 @@ object ShotTrajectoryDetector {
         prediction: BallTrajectoryPredictor.Prediction,
         mouth: GoalMouthGeometry.GoalMouth,
         captureWidth: Float,
-        captureHeight: Float,
-        attackDirection: Int = 0
+        captureHeight: Float
     ): ShotHypothesis {
         // Fail-open gates: every one must pass before any aim test.
         if (!prediction.valid) return ShotHypothesis(isShot = false, speed = prediction.speed)
@@ -137,27 +135,14 @@ object ShotTrajectoryDetector {
             return ShotHypothesis(isShot = false, speed = prediction.speed)
         }
         if (!prediction.predictedX.isFinite() || !prediction.predictedY.isFinite() ||
-            !prediction.velocityX.isFinite() || !prediction.velocityY.isFinite() ||
-            !prediction.speed.isFinite()
+            !prediction.velocityY.isFinite() || !prediction.speed.isFinite()
         ) {
             return ShotHypothesis(isShot = false, speed = prediction.speed)
         }
-        // Direction gate: landscape goals sit at the left/right X ends;
-        // portrait goals sit at the bottom Y edge.
-        val isLandscape = captureWidth > captureHeight
-        if (isLandscape) {
-            val goalOnLeft = when {
-                mouth.goalRightX > mouth.goalLeftX ->
-                    ((mouth.goalLeftX + mouth.goalRightX) * 0.5f) < captureWidth * 0.5f
-                attackDirection > 0 -> true
-                attackDirection < 0 -> false
-                else -> prediction.currentX < captureWidth * 0.5f
-            }
-            val towardGoal = if (goalOnLeft) prediction.velocityX < 0f else prediction.velocityX > 0f
-            if (!towardGoal) return ShotHypothesis(isShot = false, speed = prediction.speed)
-        } else {
-            if (prediction.velocityY <= 0f) return ShotHypothesis(isShot = false, speed = prediction.speed)
-        }
+        // Direction gate: our goal sits at the BOTTOM of the portrait
+        // frame, so a ball heading for it moves DOWN (vy > 0). A ball
+        // moving up the frame is moving away from our goal.
+        if (prediction.velocityY <= 0f) return ShotHypothesis(isShot = false, speed = prediction.speed)
         // Speed floor gate: below this the motion is detection
         // jitter, not a ball in flight (see MIN_SHOT_SPEED_PX_PER_FRAME).
         if (prediction.speed < MIN_SHOT_SPEED_PX_PER_FRAME) {
@@ -165,6 +150,14 @@ object ShotTrajectoryDetector {
         }
 
         val insideMouth = mouth.isInsideMouth(prediction.predictedX, prediction.predictedY)
+        // goalDetected=true only for a FRAME mouth, so isGoalBound
+        // uses the detected posts there; for CALIBRATION it falls
+        // back to its 0.32w–0.68w span (see disagreement rule above).
+        // goalLineY is the mouth's line: box bottom (FRAME) or frame
+        // bottom (CALIBRATION). NOTE: this is more precise than the
+        // live promote call at OmnipotentGoalkeeperEngine.kt:613-618,
+        // which passes the frame bottom as the line even when a goal
+        // box is detected.
         val goalBound = GoalBoundBallEngine.isGoalBound(
             prediction.predictedX,
             prediction.predictedY,
@@ -175,10 +168,7 @@ object ShotTrajectoryDetector {
             mouth.source == GoalMouthGeometry.GoalMouthSource.FRAME,
             mouth.goalLineY,
             captureWidth,
-            captureHeight,
-            velocityX = prediction.velocityX,
-            goalTopY = mouth.goalTopY,
-            attackDirection = attackDirection
+            captureHeight
         )
 
         val isShot = when (mouth.source) {

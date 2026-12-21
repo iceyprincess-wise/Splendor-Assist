@@ -1,7 +1,6 @@
 package com.assistant
 
 object OpponentBehaviourLearningEngine{
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "OpponentBehaviourLearningEngine")
 
     fun analyze(
         tactical:TacticalIntelligenceResult,

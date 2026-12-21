@@ -1,7 +1,6 @@
 package com.assistant
 
 object OpenSpaceDetectionEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "OpenSpaceDetectionEngine")
 
     fun analyze(
         occupancy:SpaceOccupancyResult,

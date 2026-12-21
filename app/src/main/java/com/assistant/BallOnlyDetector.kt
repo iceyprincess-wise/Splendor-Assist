@@ -42,7 +42,6 @@ enum class BallOnlyMode {
 }
 
 object BallOnlyDetector {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "BallOnlyDetector")
 
     /**
      * Zone-conditional mode from the ball's X third. Width <= 0 or a

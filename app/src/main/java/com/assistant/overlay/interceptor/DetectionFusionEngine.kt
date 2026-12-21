@@ -86,7 +86,6 @@ package com.assistant.overlay.interceptor
  * invented here.
  */
 object DetectionFusionEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "DetectionFusionEngine")
 
     /** Which source produced (part of) the fused hypothesis. */
     enum class ShotSource { TRAJECTORY, GAUGE, INTENT }

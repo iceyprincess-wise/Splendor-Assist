@@ -5,12 +5,11 @@ package com.assistant
 import java.nio.ByteBuffer
 
 object FrameNormalizer {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "FrameNormalizer")
 
     data class FrameMetadata(
         // Letter F (item 19): deltaNanos deleted — PROVEN zero readers
         // tree-wide; timestampNanos stays (read live by VisionCore
-        // :144/:219/:236).
+        // :144/:219/:236 and TrainedDetectionEngine:319).
         val timestampNanos: Long,
     )
 

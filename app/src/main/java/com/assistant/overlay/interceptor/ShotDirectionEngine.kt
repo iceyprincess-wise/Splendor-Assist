@@ -9,7 +9,6 @@ enum class ShotDirection {
 }
 
 object ShotDirectionEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ShotDirectionEngine")
 
     /**
      * Q68-86 (batch 5b — D15: LONG_BALL = trajectory): LONG_BALL was the

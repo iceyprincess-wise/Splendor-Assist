@@ -13,7 +13,6 @@ enum class AnticipationResult {
 }
 
 object ShotAnticipationEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ShotAnticipationEngine")
 
     // No64-D7: the bonus threshold, named. predictionBonus is the
     // prediction slider (0-100, default 100) alone since No68-F-D15

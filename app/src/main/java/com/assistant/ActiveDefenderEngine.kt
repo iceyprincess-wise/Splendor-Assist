@@ -94,7 +94,6 @@ import kotlin.math.sqrt
 
 
 object ActiveDefenderEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ActiveDefenderEngine")
 
     // --- AMPLIFIED INPUT EFFECTIVENESS CONSTANTS ---
     // 6a: BASE_TICK_RATE_MS removed — declared but never read (no tick

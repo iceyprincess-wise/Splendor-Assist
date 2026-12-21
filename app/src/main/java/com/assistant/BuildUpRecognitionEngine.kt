@@ -94,7 +94,6 @@ import kotlin.math.*
 
 
 object BuildUpRecognitionEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "BuildUpRecognitionEngine")
     fun analyze(formation: FormationResult, teamShape: TeamShapeResult, graph: PassingLaneGraph): BuildUpRecognitionResult {
         val laneQuality = ObservedTactics.laneQuality(graph)
         if (!formation.found || !teamShape.found || laneQuality <= 0f) return BuildUpRecognitionResult()

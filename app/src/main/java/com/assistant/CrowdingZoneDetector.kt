@@ -95,7 +95,6 @@ import kotlin.math.*
 
 
 object CrowdingZoneDetector {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CrowdingZoneDetector")
 
     private const val DENSITY_THRESHOLD = 0.75f
     private const val CONFIDENCE_THRESHOLD = 0.45f
@@ -104,12 +103,18 @@ object CrowdingZoneDetector {
 
     private val detections = AtomicLong(0L)
 
-    // LIGHTWEIGHT-2D: the cross-process registry mirror is gone with
-    // PerformanceTelemetryRegistry (LagVerdictEngine, its only reader,
-    // was deleted in 2A). The in-process bus publish below is the live
-    // channel now.
+    // No68-C-D6: last zone value mirrored cross-process. The registry write
+    // is change-only (a file write per frame would be I/O on the decision
+    // path); LagVerdictEngine polls the registry from :survival, where the
+    // in-process bus copy of this zone is always false.
+    @Volatile private var lastRegistryZone: Boolean? = null
+
     private fun publishZone(zone: Boolean, level: Float) {
         AdapterSignalBus.publishCrowdingZone(zone, level)
+        if (lastRegistryZone != zone) {
+            lastRegistryZone = zone
+            try { com.assistant.diagnostic.registry.PerformanceTelemetryRegistry.publishCrowdingZone(zone) } catch (_: Throwable) {}
+        }
     }
 
     @Volatile var inCrowdedZone: Boolean = false; private set

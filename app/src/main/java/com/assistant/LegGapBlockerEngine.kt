@@ -66,7 +66,6 @@ data class LegGapWindow(
 )
 
 object LegGapBlockerEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "LegGapBlockerEngine")
 
     /** Half a defender's body width at capture scale (measured 10-15 px). */
     const val BODY_HALF_WIDTH_PX = 12f

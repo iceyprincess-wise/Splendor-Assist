@@ -1,7 +1,6 @@
 package com.assistant.overlay.interceptor
 
 object CrossPunchActionEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CrossPunchActionEngine")
 
     fun vector(
         width: Float,

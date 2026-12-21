@@ -94,7 +94,6 @@ import kotlin.math.*
 
 
 object DefensiveLineEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "DefensiveLineEngine")
 
     /** compute() — OPPONENT back line (unchanged). */
     fun compute(scene: SceneSnapshot): DefensiveLineResult {

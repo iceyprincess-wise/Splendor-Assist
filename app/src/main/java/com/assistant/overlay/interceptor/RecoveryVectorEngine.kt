@@ -47,12 +47,6 @@ object RecoveryVectorEngine {
         return x.coerceIn(0f, width) to (height * GOAL_LINE_Y_FRACTION).coerceIn(0f, height)
     }
 
-    val antiLatency = com.assistant.latency.EngineAntiLatency(
-        engineName = "RecoveryVectorEngine",
-        maxFrameAgeMs = 120L,
-        maxComputeBudgetMs = 1f
-    )
-
     fun vectorForTarget(
         target: RecoveryTarget,
         goalLeftX: Float,
@@ -63,19 +57,11 @@ object RecoveryVectorEngine {
         joystickY: Float
     ): FloatArray {
         val (targetX, targetY) = targetFor(target, goalLeftX, goalRightX, width, height)
-        val sx = joystickX.coerceIn(0f, width)
-        val sy = joystickY.coerceIn(0f, height)
-        val dx = targetX - sx
-        val dy = targetY - sy
-        val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
-        val maxRadius = (com.assistant.execution.DispatchBounds.maxDragPx
-            ?: (minOf(width, height) * 0.08f)).coerceIn(18f, 32f)
-        val (ex, ey) = if (dist.isFinite() && dist > 0.001f) {
-            val r = dist.coerceAtMost(maxRadius)
-            (sx + (dx / dist) * r).coerceIn(0f, width) to (sy + (dy / dist) * r).coerceIn(0f, height)
-        } else {
-            sx to sy
-        }
-        return floatArrayOf(sx, sy, ex, ey)
+        return floatArrayOf(
+            joystickX.coerceIn(0f, width),
+            joystickY.coerceIn(0f, height),
+            targetX,
+            targetY
+        )
     }
 }

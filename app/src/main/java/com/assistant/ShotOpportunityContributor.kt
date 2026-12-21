@@ -9,16 +9,14 @@ import com.assistant.runtime.RuntimeFrame
 import kotlin.math.*
 
 object ShotOpportunityContributor : GameplayContributor {
-    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ShotOpportunity", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = false, emergencyExempt = false)
     override val engineName = "ShotOpportunity"
     override val capabilities = setOf(EngineCapability.ATTACK)
-    override fun fastGate(frame: RuntimeFrame): Boolean =
-        frame.trusted && frame.hasBall && frame.goalDetected
-
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || !frame.hasBall) return null
         if (!frame.goalDetected) return null
-        if (frame.attackDirection != 0 && (frame.goalCenterX - frame.ballX) * frame.attackDirection <= 0f) return null
+        // No68-F-D8: the D31 else-branch is dead — !goalDetected returns
+        // null above, so the fallback distance could never run, and the
+        // `if (frame.goalDetected)` re-test was always true. Direct hypot.
         val goalDistance = hypot(frame.goalCenterX - frame.ballX, frame.goalCenterY - frame.ballY)
         val r = ShotOpportunityAnalysisEngine.analyze(goalDistance, frame.defenderDensity)
         if (r.openSideScore <= 0f) return null

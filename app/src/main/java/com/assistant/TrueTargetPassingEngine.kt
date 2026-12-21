@@ -1,6 +1,5 @@
 package com.assistant
 
-import com.assistant.runtime.PassMode
 import kotlin.math.*
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -8,12 +7,6 @@ import kotlin.math.hypot
 import kotlin.math.sin
 
 object TrueTargetPassingEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "TrueTargetPassingEngine")
-    // D1 rebase fix: pass ball speed for the defender race veto.
-    // 750 px/s — the same speed the lead math assumes (dist/750).
-    // NOT OpponentPassLaneEngine.ESTIMATED_BALL_SPEED_PX_PER_SEC
-    // (1450 px/s, driven/clearance speeds for opponent lanes).
-    private const val PASS_BALL_SPEED_PX_PER_SEC = 750f
     // Queue item 6 (F1): the lead is now rate-independent. The receiver
     // velocity is px per SECOND (TrackedPlayer.velocityXPerSecond/Y,
     // filled by SceneTracker via PlayerMotionProducer) and the lead is
@@ -29,8 +22,7 @@ object TrueTargetPassingEngine {
     fun optimize(
         startX: Float, startY: Float,
         endX: Float,   endY: Float,
-        retention: Float,
-        mode: PassMode = PassMode.DIRECT_TO_TARGET
+        retention: Float
     ): PassingAssistResult {
         val r = retention.coerceIn(0f, 1f)
         val dx = endX - startX
@@ -38,8 +30,7 @@ object TrueTargetPassingEngine {
         return PassingAssistResult(
             correctedX       = (startX + dx * r).coerceIn(0f, com.assistant.vision.CameraProfile.captureWidthOrFallback()),
             correctedY       = (startY + dy * r).coerceIn(0f, com.assistant.vision.CameraProfile.captureHeightOrFallback()),
-            interceptionRisk = (1f - r).coerceIn(0f, 1f),
-            mode             = mode
+            interceptionRisk = (1f - r).coerceIn(0f, 1f)
         )
     }
 
@@ -80,8 +71,7 @@ object TrueTargetPassingEngine {
         receiverVxPerSecond: Float, receiverVyPerSecond: Float,
         defenderDensity: Float,
         nearestDefenderX: Float? = null,
-        nearestDefenderY: Float? = null,
-        mode: PassMode = PassMode.DIRECT_TO_TARGET
+        nearestDefenderY: Float? = null
     ): PassingAssistResult {
         val dist = hypot((receiverX - ballX).toDouble(), (receiverY - ballY).toDouble()).toFloat()
         val travelS = (dist / 750f + 0.14f).coerceIn(0f, 0.55f)
@@ -111,62 +101,8 @@ object TrueTargetPassingEngine {
         return PassingAssistResult(
             correctedX = predX.coerceIn(0f, com.assistant.vision.CameraProfile.captureWidthOrFallback()),
             correctedY = predY.coerceIn(0f, com.assistant.vision.CameraProfile.captureHeightOrFallback()),
-            interceptionRisk = risk,
-            mode = mode
+            interceptionRisk = risk
         )
-    }
-
-    /**
-     * Hybrid PassMode (slice B): pure race check, reusing the
-     * OpponentPassLaneEngine pattern — project the defender onto the
-     * ball -> target segment, compare ball time (750 px/s — the pass
-     * ball speed the lead math assumes, TrueTargetPassingEngine:81 —
-     * NOT OpponentPassLaneEngine's 1450 px/s, which models driven /
-     * clearance ball speeds for opponent lanes; using 1450 here halved
-     * ballTime and under-vetoed ~2x, D1 rebase fix) against
-     * defender time to the closest point (420 px/s + 0.12 s reaction).
-     * The defender wins the race when defenderTime + 0.08 s buffer is
-     * still under the ball time. A winning defender means the corrected
-     * point is contested: TruePassContributor vetoes the lane instead
-     * of dodging 25 px into the defender.
-     */
-    fun defenderWinsRace(
-        ballX: Float, ballY: Float,
-        targetX: Float, targetY: Float,
-        defenderX: Float, defenderY: Float,
-        defenderVxPerSecond: Float = 0f,
-        defenderVyPerSecond: Float = 0f
-    ): Boolean {
-        val laneDx = targetX - ballX
-        val laneDy = targetY - ballY
-        val laneDistance = hypot(laneDx.toDouble(), laneDy.toDouble()).toFloat()
-        if (laneDistance <= 0f) return false
-        val pdX = defenderX - ballX
-        val pdY = defenderY - ballY
-        val projectionFactor = ((pdX * laneDx + pdY * laneDy) / (laneDistance * laneDistance)).coerceIn(0f, 1f)
-        val closestX = ballX + projectionFactor * laneDx
-        val closestY = ballY + projectionFactor * laneDy
-        val ballTravelDistance = projectionFactor * laneDistance
-        val distToIntercept = hypot((closestX - defenderX).toDouble(), (closestY - defenderY).toDouble()).toFloat()
-        val capW = com.assistant.vision.CameraProfile.captureWidthOrFallback()
-        val scale = (if (capW.isFinite() && capW > 0f) capW / 1600f else 1f).coerceIn(0.35f, 1.5f)
-        val ballSpeed = PASS_BALL_SPEED_PX_PER_SEC * scale
-        val defSpeed = OpponentPassLaneEngine.DEFENDER_MAX_SPEED_PX_PER_SEC * scale
-        val movingFloor = OpponentPassLaneEngine.MOVING_SPEED_PX_PER_SEC * scale
-
-        var alignmentBonus = 0f
-        if (distToIntercept > 0f) {
-            val defVelMag = hypot(defenderVxPerSecond.toDouble(), defenderVyPerSecond.toDouble()).toFloat()
-            if (defVelMag > movingFloor) {
-                val alignment = ((defenderVxPerSecond * (closestX - defenderX)) +
-                    (defenderVyPerSecond * (closestY - defenderY))) / (defVelMag * distToIntercept)
-                alignmentBonus = (alignment * 0.15f).coerceIn(-0.1f, 0.2f)
-            }
-        }
-        val ballTime = ballTravelDistance / ballSpeed
-        val defenderTime = (distToIntercept / defSpeed) +
-            OpponentPassLaneEngine.DEFENDER_REACTION_LATENCY_SEC - alignmentBonus
-        return defenderTime + OpponentPassLaneEngine.SAFE_PASS_BUFFER_SEC < ballTime
     }
 
     fun currentPassingGraph()                        = Phase3WorldStateStore.current().passingGraph

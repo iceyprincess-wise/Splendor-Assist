@@ -1,7 +1,6 @@
 package com.assistant.overlay.interceptor
 
 object DiveRightActionEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "DiveRightActionEngine")
 
     fun vector(
         width: Float,

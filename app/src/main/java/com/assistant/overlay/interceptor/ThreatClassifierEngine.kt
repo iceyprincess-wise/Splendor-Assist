@@ -20,7 +20,6 @@ enum class ThreatType(
  * Preserves the original public API contract to guarantee compilation success.
  */
 object ThreatClassifierEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ThreatClassifierEngine")
 
     /**
      * Preserves public method signature while migrating internal evaluation

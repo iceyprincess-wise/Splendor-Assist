@@ -1,7 +1,6 @@
 package com.assistant
 
 object ShotOpportunityAnalysisEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ShotOpportunityAnalysisEngine")
     fun analyze(distance:Float, pressure:Float):ShotOpportunityResult {
         // No68-F-D6: a NaN input used to flow through NativePorts.shot
         // into a NaN confidence/openSideScore. Answer "no opportunity"

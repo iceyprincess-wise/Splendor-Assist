@@ -1,5 +1,7 @@
 package com.assistant
 
+import com.assistant.diagnostic.registry.PerformanceTelemetryRegistry
+
 data class RuntimeObservation(
     val timestampMs: Long,
     val health: RuntimeHealthMonitor.HealthState,
@@ -22,9 +24,12 @@ data class RuntimeObservation(
             val routed =
                 (decision["routed"] as? Number)?.toLong() ?: 0L
 
-            // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted —
-            // no load-shed signal exists anymore; UNKNOWN is the honest value.
-            val loadShed = "UNKNOWN"
+            val loadShed =
+                try {
+                    PerformanceTelemetryRegistry.currentLoadShed()
+                } catch (_: Throwable) {
+                    "UNKNOWN"
+                }
 
             return RuntimeObservation(
                 timestampMs = System.currentTimeMillis(),

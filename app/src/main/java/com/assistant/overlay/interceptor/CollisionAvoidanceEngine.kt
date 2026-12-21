@@ -7,7 +7,6 @@ enum class CollisionRisk {
 }
 
 object CollisionAvoidanceEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CollisionAvoidanceEngine")
 
     fun evaluate(
         decision: ThreatDecision

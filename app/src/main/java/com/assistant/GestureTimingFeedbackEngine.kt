@@ -1,5 +1,7 @@
 package com.assistant
 
+import android.os.Process
+
 import com.assistant.diagnostic.AdapterSignalBus
 import com.assistant.diagnostic.RuntimeLogger
 import java.util.Locale
@@ -68,6 +70,16 @@ object GestureTimingFeedbackEngine {
         lastDispatchMs = elapsed
         measuredCount++
 
+        // CONDITIONLESS ACTIVE MITIGATION:
+        // If a single gesture takes longer than 1 frame at 15fps (66ms),
+        // immediately boost the current thread priority to prevent starvation
+        // of subsequent gestures in the fast-paced eFootball environment.
+        if (elapsed > 66L) {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            } catch (_: Throwable) {}
+        }
+
         val cls = when {
             avgDispatchMs < 33f  -> "GESTURE_FAST"
             avgDispatchMs < 66f  -> "GESTURE_OK"
@@ -75,6 +87,16 @@ object GestureTimingFeedbackEngine {
             else                 -> "LAGGING"
         }
 
+        // G2: the token published at/over 2 frames (120ms) is the bare
+        // "LAGGING" string. The old prefixed tokens had ZERO readers
+        // anywhere, and the old emergency override shadowed the lagging
+        // branch entirely, so no consumer ever fired. "LAGGING" is the
+        // exact token the live decision consumers match:
+        // SpeedCompensationContributor shortens gestures 0.7x while it holds
+        // and LagVerdictEngine counts it as starved input. Below 120ms the
+        // FAST/OK/SLOW token is published as before (control-room display +
+        // crash dump read the raw string), which also clears "LAGGING" on
+        // recovery — last-writer-wins is this bus's known semantics.
         AdapterSignalBus.publishInput(cls, avgDispatchMs.toLong())
 
         if (measuredCount % LOG_EVERY_N == 0L) {
@@ -86,53 +108,46 @@ object GestureTimingFeedbackEngine {
         }
     }
 
-    val antiLatency = com.assistant.latency.EngineAntiLatency(
-        engineName = "GestureTimingFeedbackEngine",
-        maxFrameAgeMs = 150L,
-        maxComputeBudgetMs = 2f
-    )
-
-    @Volatile private var lastExpiryLogMs = 0L
-
-    @Synchronized
-    fun cancelSubmission(actionId: String) {
-        pendingSubmitMs.remove(actionId)
-    }
-
+    /**
+     * Called periodically to detect gestures that were submitted but
+     * never dispatched (bus staleness / queue expiry). Wired once per bus
+     * poll (9ms) in SmartAssistAccessibilityEngine's busRunnable, just
+     * before CentralExecutionBus.consume().
+     */
     @Synchronized
     fun checkExpiry() {
-        if (pendingSubmitMs.isEmpty()) return
         val now = System.currentTimeMillis()
-        var expiredNow = 0
-        var maxLate = 0L
-        val it = pendingSubmitMs.entries.iterator()
-        while (it.hasNext()) {
-            val entry = it.next()
-            val lateMs = now - entry.value
-            if (lateMs > TIMEOUT_MS) {
-                it.remove()
-                expiredCount++
-                expiredNow++
-                if (lateMs > maxLate) maxLate = lateMs
-            }
-        }
-        if (expiredNow > 0) {
-            AdapterSignalBus.publishInput("BUS_STALE_PURGE", maxLate)
-            if (now - lastExpiryLogMs >= 5_000L) {
-                lastExpiryLogMs = now
-                RuntimeLogger.log(
-                    "GestureDispatch EXPIRED batch=$expiredNow after ${TIMEOUT_MS}ms — bus queue pressure " +
-                        "(total expired=$expiredCount).",
-                    "INPUT"
-                )
-            }
+        val expired = pendingSubmitMs.entries
+            .filter { now - it.value > TIMEOUT_MS }
+            .map { it.key }
+        for (actionId in expired) {
+            val submitMs = pendingSubmitMs.remove(actionId) ?: continue
+            expiredCount++
+            // publishInput latency abuse (batch 5): the old code passed
+            // expiredCount (a count) as latencyMs. The real latency is
+            // the age of the expired submission at expiry.
+            val lateMs = now - submitMs
+
+            // HARDWORKING ELIMINATOR: Force boost main thread when queue is stale
+            try {
+                Process.setThreadPriority(Process.myTid(), Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            } catch (_: Throwable) {}
+
+            // Signal the CentralExecutionBus to drop stale events
+            AdapterSignalBus.publishInput("BUS_STALE_PURGE", lateMs)
+
+            RuntimeLogger.log(
+                "GestureDispatch EXPIRED after ${TIMEOUT_MS}ms — bus queue pressure " +
+                    "(total expired=$expiredCount). PURGE & BOOST triggered.",
+                "INPUT"
+            )
         }
     }
 
     @Synchronized
     fun reset() {
         avgDispatchMs = 0f; expiredCount = 0L; measuredCount = 0L
-        lastDispatchMs = 0L; lastExpiryLogMs = 0L; pendingSubmitMs.clear()
+        lastDispatchMs = 0L; pendingSubmitMs.clear()
     }
 }
 

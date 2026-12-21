@@ -10,15 +10,6 @@ import kotlin.math.*
 object WingBlockContributor : GameplayContributor {
     override val engineName = "WingBlock"
     override val capabilities = setOf(EngineCapability.DEFENSE)
-    override val antiLatency = com.assistant.latency.EngineAntiLatency(
-        engineName = "WingBlock",
-        maxFrameAgeMs = 120L,
-        maxComputeBudgetMs = 2f,
-        allowDurationStretch = true
-    )
-
-    override fun fastGate(frame: RuntimeFrame): Boolean =
-        frame.trusted && !frame.hasBall && frame.opponentCount > 0
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || frame.hasBall) return null

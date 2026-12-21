@@ -65,7 +65,6 @@ import com.assistant.runtime.*
 
 
 import kotlin.math.*
-import com.assistant.diagnostic.RuntimeLogger
 
 
 
@@ -96,21 +95,15 @@ import com.assistant.diagnostic.RuntimeLogger
 
 object BallDetector {
 
-    val antiLatency = com.assistant.latency.EngineAntiLatency(
-        engineName = "BallDetector",
-        maxFrameAgeMs = 120L,
-        maxComputeBudgetMs = 1f
-    )
-
     private const val MIN_CANDIDATE_CONFIDENCE = 0.12f
     private const val COAST_FRAMES = 4  // PHASE4: 15fps — 6 frames=400ms coast too long; 4=266ms
 
-    @Volatile private var lastBallX = 0f
-    @Volatile private var lastBallY = 0f
-    @Volatile private var lastConfidence = 0f
+    private var lastBallX = 0f
+    private var lastBallY = 0f
+    private var lastConfidence = 0f
 
-    @Volatile private var initialized = false
-    @Volatile private var lostFrames = 0
+    private var initialized = false
+    private var lostFrames = 0
 
     /**
      * Resets the smoothed ball state and the coast counter so unit tests
@@ -148,12 +141,6 @@ object BallDetector {
             !candidate.centerY.isFinite() || !candidate.radius.isFinite() || candidate.radius <= 0f || candidate.score < MIN_CANDIDATE_CONFIDENCE) {
             lostFrames++
             if (lostFrames > COAST_FRAMES) {
-                // LOGGAPS: lock lost — log once, on the transition
-                // (initialized is still true here; later lost frames
-                // have it false already).
-                if (initialized) {
-                    try { RuntimeLogger.log("BALL_LOST lockLost lostFrames=$lostFrames lastX=$lastBallX lastY=$lastBallY lastConf=$lastConfidence", "BALL") } catch (_: Throwable) {}
-                }
                 initialized = false
                 lastBallX = 0f
                 lastBallY = 0f
@@ -164,11 +151,6 @@ object BallDetector {
                 )
             }
             if (initialized) {
-                // LOGGAPS: coast start — first lost frame of this episode
-                // (lostFrames == 1; a later lost frame is already coasting).
-                if (lostFrames == 1) {
-                    try { RuntimeLogger.log("BALL_COAST start lostFrames=1 lastX=$lastBallX lastY=$lastBallY lastConf=$lastConfidence", "BALL") } catch (_: Throwable) {}
-                }
                 val coastFraction = 1f - (lostFrames.toFloat() / COAST_FRAMES)
                 val coastConfidence = (lastConfidence * coastFraction).coerceIn(0f, 1f)
                 return BallDetectionResult(

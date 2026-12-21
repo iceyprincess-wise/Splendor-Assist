@@ -62,7 +62,6 @@ data class DecoyDecision(
 )
 
 object DecoyRunEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "DecoyRunEngine")
 
     /** Space behind the offside line (line → attack-end edge) that counts
      *  as a HIGH line — a pocket worth running into. Same 0.10f class as

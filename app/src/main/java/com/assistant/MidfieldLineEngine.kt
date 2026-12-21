@@ -36,7 +36,6 @@ import com.assistant.runtime.*
  * (group 37).
  */
 object MidfieldLineEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "MidfieldLineEngine")
 
     /**
      * The band players themselves, for callers that need the same set

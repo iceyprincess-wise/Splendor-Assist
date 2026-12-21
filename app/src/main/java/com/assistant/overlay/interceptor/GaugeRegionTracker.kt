@@ -49,7 +49,6 @@ package com.assistant.overlay.interceptor
  * matches. The fail-open initial region makes persistence unnecessary.
  */
 object GaugeRegionTracker {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "GaugeRegionTracker")
 
     /** Region of interest in capture pixels. Matches the scan's own units. */
     data class GaugeRoi(

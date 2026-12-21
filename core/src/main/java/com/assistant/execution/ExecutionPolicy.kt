@@ -16,19 +16,34 @@ data class AimMotion(val originX: Float, val originY: Float, val targetX: Float,
     // "no measurement yet" — the age term alone, as before.
     val forwardLatencyNanos: Long = 0L) {
     fun endpoint(startX: Float, startY: Float, nowNanos: Long): Pair<Float, Float>? {
-        if (!originX.isFinite() || !originY.isFinite() ||
-            !targetX.isFinite() || !targetY.isFinite() ||
-            !relativeVx.isFinite() || !relativeVy.isFinite() ||
-            !radius.isFinite() || !width.isFinite() || !height.isFinite() ||
+        // B24-01: the start point is copied into the compensated request
+        // verbatim, so a non-finite start must reject here - the bus
+        // requestIsValid check never sees it (the compensation path
+        // bypasses submit-time validation). B24-04: the width/height guard
+        // is <= 0, matching PredictiveState - a sub-pixel frame (0 < size
+        // < 1) passes both and clamps to 0f below instead of returning null.
+        if (listOf(originX, originY, targetX, targetY, relativeVx, relativeVy, radius, width, height).any { !it.isFinite() } ||
             !startX.isFinite() || !startY.isFinite() ||
             radius <= 0f || width <= 0f || height <= 0f) return null
-        val ageNanos = (nowNanos - predictedAtNanos).coerceIn(0L, 85_000_000L)
-        val latencyNanos = forwardLatencyNanos.coerceIn(0L, 110_000_000L)
+        // LatencyBudgetLead: the lead is prediction age PLUS the measured
+        // forward latency (dispatch → on-screen effect). The age term
+        // covers capture → consume; the latency term covers consume →
+        // effect, which the age term cannot see (endpoint runs at consume
+        // time, the effect lands later). The latency is a window mean, so
+        // a single spike cannot yank the lead; it is clamped to 150 ms
+        // (3 frames at 20 fps) and the total lead to 250 ms, so a slow
+        // pipeline cannot throw the target off-screen (the endpoint is
+        // additionally clamped to screen bounds below).
+        val ageNanos = (nowNanos - predictedAtNanos).coerceIn(0L, 100_000_000L)
+        val latencyNanos = forwardLatencyNanos.coerceIn(0L, 150_000_000L)
         val dt = (ageNanos + latencyNanos) / 1e9f
         val dx = targetX - originX + relativeVx * dt
         val dy = targetY - originY + relativeVy * dt
         val length = hypot(dx, dy)
         if (!length.isFinite() || length <= 0f) return null
+        // B24-04: a sub-pixel frame (0 < size < 1) has no interior pixel,
+        // so the upper bound clamps to 0f instead of throwing on an empty
+        // coerce range - the same rule PredictiveState uses (PS-D2).
         return (startX + dx / length * radius).coerceIn(0f, (width - 1f).coerceAtLeast(0f)) to
             (startY + dy / length * radius).coerceIn(0f, (height - 1f).coerceAtLeast(0f))
     }
@@ -36,7 +51,6 @@ data class AimMotion(val originX: Float, val originY: Float, val targetX: Float,
 
 /** Separate from tactical emergency panic. No settings override bypasses a blocked UI. */
 object UiExecutionGate {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "UiExecutionGate")
     @Volatile private var blockedUntilNanos = 0L
     @Volatile var reason: String = "none"; private set
     fun blocked() = System.nanoTime() < blockedUntilNanos

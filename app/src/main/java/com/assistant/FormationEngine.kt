@@ -94,7 +94,6 @@ import kotlin.math.abs
 
 
 object FormationEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "FormationEngine")
 
 fun estimate(
     scene: SceneSnapshot

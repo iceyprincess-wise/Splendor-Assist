@@ -1,7 +1,6 @@
 package com.assistant.overlay.interceptor
 
 object CrossInterceptionEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CrossInterceptionEngine")
 
     fun shouldIntercept(
         decision: ThreatDecision

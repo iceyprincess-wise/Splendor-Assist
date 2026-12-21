@@ -9,7 +9,6 @@ enum class ThreatZone {
 }
 
 object ThreatZoneEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ThreatZoneEngine")
 
     /**
      * L12 (batch 1) — Model-X zone from BALL position (the proven model:

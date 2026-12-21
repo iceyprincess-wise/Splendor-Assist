@@ -1,7 +1,6 @@
 package com.assistant
 
 object TacticalIntelligenceEngine{
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "TacticalIntelligenceEngine")
 
     private fun clamp(v:Float)=v.coerceIn(0f,1f)
 

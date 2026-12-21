@@ -3,7 +3,6 @@ package com.assistant
 import kotlin.math.sqrt
 
 object PassingLaneGraphEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "PassingLaneGraphEngine")
 
     fun build(
         scene: SceneSnapshot,
@@ -12,24 +11,20 @@ object PassingLaneGraphEngine {
 
         val lanes = ArrayList<PassingLane>()
 
-        // GC fix 4: no intermediate teammates list. The predicate is
-        // checked inline in the pair loops below (<=22 tracks, so the
-        // extra per-pair checks are trivial) and counted here to keep
-        // the <2 early return.
-        // No68-A-D7: a track with a non-finite coordinate poisons
-        // the whole graph — distance goes NaN, score goes NaN,
-        // and the NaN lane sorts first and wins the "best lane"
-        // max in PreferredPassingLaneLearningEngine (its loop
-        // deliberately matches maxOrNull's NaN-wins ordering).
-        // FrameAssembler and ObservedTactics.players already
-        // filter the same way; the graph must not trust coords
-        // they would reject.
-        var teammateCount = 0
-        for (p in scene.trackedPlayers) {
-            if (p.isUserTeam && p.x.isFinite() && p.y.isFinite()) teammateCount++
-        }
+        val teammates =
+            scene.trackedPlayers.filter {
+                // No68-A-D7: a track with a non-finite coordinate poisons
+                // the whole graph — distance goes NaN, score goes NaN,
+                // and the NaN lane sorts first and wins the "best lane"
+                // max in PreferredPassingLaneLearningEngine (its loop
+                // deliberately matches maxOrNull's NaN-wins ordering).
+                // FrameAssembler and ObservedTactics.players already
+                // filter the same way; the graph must not trust coords
+                // they would reject.
+                it.isUserTeam && it.x.isFinite() && it.y.isFinite()
+            }
 
-        if (teammateCount < 2) {
+        if (teammates.size < 2) {
             return PassingLaneGraph(emptyList())
         }
 
@@ -39,11 +34,9 @@ object PassingLaneGraphEngine {
         val height = com.assistant.vision.CameraProfile.captureHeight.toFloat()
         if (width <= 0f || height <= 0f || ObservedTactics.pressure(pressure) == null) return PassingLaneGraph()
 
-        scene.trackedPlayers.forEach { passer ->
-            if (!passer.isUserTeam || !passer.x.isFinite() || !passer.y.isFinite()) return@forEach
+        teammates.forEach { passer ->
 
-            scene.trackedPlayers.forEach receiverLoop@ { receiver ->
-                if (!receiver.isUserTeam || !receiver.x.isFinite() || !receiver.y.isFinite()) return@receiverLoop
+            teammates.forEach receiverLoop@ { receiver ->
 
                 if (passer.id == receiver.id) return@receiverLoop
 
@@ -90,9 +83,10 @@ object PassingLaneGraphEngine {
             }
         }
 
-        // GC fix 4: sort in place. sortedByDescending() built a second
-        // list for a result nobody observes unsorted (lanes is local).
-        lanes.sortByDescending { it.score }
-        return PassingLaneGraph(lanes)
+        return PassingLaneGraph(
+            lanes.sortedByDescending {
+                it.score
+            }
+        )
     }
 }

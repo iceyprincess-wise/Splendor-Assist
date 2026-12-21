@@ -41,12 +41,6 @@ import com.assistant.runtime.RuntimeFrame
  */
 object ThroughPassSanitizerGateway {
 
-    val antiLatency = com.assistant.latency.EngineAntiLatency(
-        engineName = "ThroughPassSanitizerGateway",
-        maxFrameAgeMs = 115L,
-        maxComputeBudgetMs = 2f
-    )
-
     /** A press candidate older than this is not Ed's current press. */
     const val CANDIDATE_FRESH_MS = 250L
 
@@ -57,7 +51,6 @@ object ThroughPassSanitizerGateway {
     @Volatile private var lastSanitizedCandidateMs = 0L
     @Volatile private var lastSanitizeMs = 0L
     @Volatile private var lastUnboundLogMs = 0L
-    @Volatile var lastSanitizedFrameId = -1L; private set
 
     /** Bound once by ActiveGestureController (it owns the input engine). */
     fun bind(engine: LatencyDefeatingInputEngine) {
@@ -70,7 +63,6 @@ object ThroughPassSanitizerGateway {
         lastSanitizedCandidateMs = 0L
         lastSanitizeMs = 0L
         lastUnboundLogMs = 0L
-        lastSanitizedFrameId = -1L
     }
 
     fun isBound(): Boolean = inputEngine != null
@@ -83,8 +75,6 @@ object ThroughPassSanitizerGateway {
     fun maybeSanitize(frame: RuntimeFrame, nowMs: Long = System.currentTimeMillis()): Boolean {
         if (!frame.trusted) return false
         if (!frame.throughPressed || !frame.throughLaneViable || !frame.hasBall) return false
-        if (PhysicalTouchState.isDown(nowMs)) return false
-        if (antiLatency.shouldSkipForLatency(frame.capturedAtNanos)) return false
         val candidateMs = ControlMappingTrainer.lastThroughPressMs()
         if (candidateMs <= 0L || candidateMs == lastSanitizedCandidateMs) return false
         if (nowMs - candidateMs > CANDIDATE_FRESH_MS) return false
@@ -127,17 +117,12 @@ object ThroughPassSanitizerGateway {
                 receiverX = frame.throughReceiverX,
                 receiverY = frame.throughReceiverY,
                 nearestDefenderX = defender.x,
-                nearestDefenderY = defender.y,
-                leadX = frame.throughLeadX,
-                leadY = frame.throughLeadY,
-                carrierX = frame.ballX,
-                carrierY = frame.ballY
+                nearestDefenderY = defender.y
             )
         } catch (_: Throwable) { false }
         if (ok) {
             lastSanitizedCandidateMs = candidateMs
             lastSanitizeMs = nowMs
-            lastSanitizedFrameId = frame.frameId
             try {
                 com.assistant.diagnostic.RuntimeLogger.log(
                     "THROUGH_SANITIZED receiver=(${frame.throughReceiverX},${frame.throughReceiverY}) defender=(${defender.x},${defender.y}) lead=(${frame.throughLeadX},${frame.throughLeadY}) (user through press, sanitized)",

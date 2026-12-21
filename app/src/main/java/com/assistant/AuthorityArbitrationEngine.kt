@@ -2,7 +2,6 @@ package com.assistant
 import com.assistant.diagnostic.RuntimeLogger
 
 object AuthorityArbitrationEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "AuthorityArbitrationEngine")
     @Volatile
     private var proofLogged: Boolean = false
 

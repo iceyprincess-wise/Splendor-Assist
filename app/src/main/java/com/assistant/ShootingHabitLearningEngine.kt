@@ -1,7 +1,6 @@
 package com.assistant
 
 object ShootingHabitLearningEngine{
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ShootingHabitLearningEngine")
 
     fun analyze(
         shooting:ShootingLaneAnalysis,

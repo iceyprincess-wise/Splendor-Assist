@@ -8,7 +8,6 @@ import com.assistant.diagnostic.RuntimeLogger
 
 @android.annotation.SuppressLint("StaticFieldLeak")
 object ComplianceMonitor {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ComplianceMonitor")
 
     private val handler =
         Handler(Looper.getMainLooper())

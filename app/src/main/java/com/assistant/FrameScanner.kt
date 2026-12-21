@@ -94,7 +94,6 @@ import kotlin.math.roundToInt
 
 
 object FrameScanner {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "FrameScanner")
 
     // Reusable buffer to prevent per-frame ~1.6MB ByteArray allocations (Phase 2)
     private var reusableByteArray: ByteArray? = null

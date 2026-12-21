@@ -1,7 +1,6 @@
 package com.assistant
 
 object RuntimeConfidenceCalibrationEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "RuntimeConfidenceCalibrationEngine")
     private val outBuffer = FloatArray(1)
     fun analyze(tactical:TacticalIntelligenceResult, formation:FormationAdaptationResult, passing:PreferredPassingLaneLearningResult, shooting:ShootingHabitLearningResult, temporal:TemporalMemoryState):RuntimeConfidenceCalibrationResult {
         // Phase 1 NativeReadinessGuard (part-1 pattern, AuthorityArbitrationEngine.kt:25):

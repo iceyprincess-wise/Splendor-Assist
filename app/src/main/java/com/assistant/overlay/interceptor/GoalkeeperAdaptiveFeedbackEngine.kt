@@ -1,7 +1,6 @@
 package com.assistant.overlay.interceptor
 
 object GoalkeeperAdaptiveFeedbackEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "GoalkeeperAdaptiveFeedbackEngine")
 
     fun interceptionBonus(): Int {
 

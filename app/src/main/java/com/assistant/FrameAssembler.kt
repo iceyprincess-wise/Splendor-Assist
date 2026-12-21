@@ -111,12 +111,6 @@ internal const val ADHESION_COEFFICIENT = 1.25f       // Magnetic retention pull
 
 object FrameAssembler {
 
-    val antiLatency = com.assistant.latency.EngineAntiLatency(
-        engineName = "FrameAssembler",
-        maxFrameAgeMs = 140L,
-        maxComputeBudgetMs = 4f
-    )
-
     private val predictor = com.assistant.runtime.PredictiveState()
     private var predictionLayout: Pair<Float, Float>? = null
     private val frameCounter = AtomicLong(0L)
@@ -149,21 +143,21 @@ object FrameAssembler {
         val passTargetX = passingTarget?.targetX ?: 0f
         val passTargetY = passingTarget?.targetY ?: 0f
 
-        // LIGHTWEIGHT-2E3: bridge deleted — ball state comes from the live
-        // scene + predictor. Freshness reads the scene timestamp
-        // (SceneTracker.update() rebuilds the snapshot per frame, so a dead
-        // vision thread leaves a stale stamp); velocity is the predictor's
-        // raw per-frame delta, the same px/frame convention the bridge used.
-        val ballPred = try { com.assistant.BallTrajectoryPredictor.current() } catch (_: Throwable) { null }
-        val ballAgeMs = if (scene != null) System.currentTimeMillis() - scene.timestamp else Long.MAX_VALUE
-        val ballFresh = scene != null && ballAgeMs in 0L..MAX_TELEMETRY_AGE_MS
-        val ballX = if (ballFresh) scene.trackedBallX else 0f
-        val ballY = if (ballFresh) scene.trackedBallY else 0f
-        val ballVx = if (ballFresh) (ballPred?.velocityX ?: 0f) else 0f
-        val ballVy = if (ballFresh) (ballPred?.velocityY ?: 0f) else 0f
+        val telemetry = TelemetryRepository.current().takeIf { snapshot ->
+            // B2 / Q68-54: ball freshness reads the SPLIT ball
+            // timestamp — the shared stamp used to be refreshed by
+            // keeper writes, so a stale ball read as fresh.
+            val ballAgeMs = System.currentTimeMillis() -
+                (snapshot.ballTimestampMs.takeIf { ts -> ts > 0L } ?: snapshot.timestamp)
+            ballAgeMs in 0L..MAX_TELEMETRY_AGE_MS
+        }
+        val ballX = telemetry?.ballX ?: 0f
+        val ballY = telemetry?.ballY ?: 0f
+        val ballVx = telemetry?.ballVelocityX ?: 0f
+        val ballVy = telemetry?.ballVelocityY ?: 0f
         val ballTrustNow = VisionTrust.ballTrust()
-        val ballSeen = ballFresh && scene.confidence > 0f &&
-            scene.trackedBallVisible && ballTrustNow > 0f && ballX.isFinite() && ballY.isFinite()
+        val ballSeen = telemetry != null && telemetry.confidence > 0f &&
+            scene?.trackedBallVisible == true && ballTrustNow > 0f && ballX.isFinite() && ballY.isFinite()
 
         /*
          * ROOT-CAUSE FIX (round 2): possession, not visibility.
@@ -332,30 +326,6 @@ object FrameAssembler {
             else -> cursorTop.id
         }
 
-        // LIGHTWEIGHT-2E6: carrier heading from MEASURED velocity.
-        // The 2E5 stamp read the ring-marked carrier's headingRadians,
-        // but that field is never written for field players (the only
-        // writer is the keeper's, SceneTracker:117-121), so the stamp
-        // was always 0f and the TruePassContributor facing term could
-        // never fire (verifier-2e5, PROVEN). atan2 of the carrier's
-        // per-second velocity — the same approach as 2E4's predictTarget
-        // commit (OurInterceptionContributor:80-93); static carrier
-        // (speed <= 1 px/s) → 0f = unset (RuntimeFrame convention).
-        // Known edge: a carrier moving due east has heading exactly
-        // 0f, indistinguishable from unset under the 0f convention —
-        // the facing term then stays 1f for that frame.
-        val carrier = players.firstOrNull { it.id == cursorId }
-        val carrierSpeedPs = if (carrier != null) kotlin.math.hypot(
-            carrier.velocityXPerSecond.toDouble(),
-            carrier.velocityYPerSecond.toDouble()
-        ).toFloat() else 0f
-        val carrierHeading: Float = if (carrier != null && carrierSpeedPs > 1f) {
-            kotlin.math.atan2(
-                carrier.velocityYPerSecond.toDouble(),
-                carrier.velocityXPerSecond.toDouble()
-            ).toFloat()
-        } else 0f
-
         val observedFrame = RuntimeFrame(
             frameId = scene?.frameNumber ?: id,
             timestampMs = System.currentTimeMillis(),
@@ -386,12 +356,6 @@ object FrameAssembler {
             goalkeeperVisible = scene?.goalkeeperVisible ?: false,
             goalkeeperX = scene?.goalkeeperX ?: 0f,
             goalkeeperY = scene?.goalkeeperY ?: 0f,
-            // LIGHTWEIGHT-2E6: carrier heading at release — computed
-            // from the ring-marked carrier's measured velocity just
-            // above (2E5 read headingRadians, which field players
-            // never get; see the 2E6 note). 0f = unset (RuntimeFrame
-            // convention).
-            carrierHeadingAtRelease = carrierHeading,
             opticalVariance = opticalVariance.coerceIn(0f, 1f),
             entities = players.map { com.assistant.runtime.RuntimeEntity(it.id, it.x, it.y,
                 it.velocityX, it.velocityY, it.confidence, it.isUserTeam,
@@ -406,9 +370,6 @@ object FrameAssembler {
             opponentPressFrequency = learning.opponentPressFrequency,
             opponentBehaviourConfidence = learning.opponentBehaviourConfidence,
             offsideRisk = learning.offsideRisk,
-            // LIGHTWEIGHT-2E2 (2d): the measured line, set by VisionCore
-            // every frame (0f = unset, gate passes).
-            offsideLineX = VisionCore.offsideLineX,
             counterattackDetected = learning.counterattackDetected,
             temporalConfidence = learning.temporalConfidence,
             // D8: the cross type + its own target (see above).
@@ -459,11 +420,6 @@ object FrameAssembler {
             userIntentMask = UserIntentVision.heldSlotMask(),
             // CURSOR-ID: the ring identity computed above.
             cursorId = cursorId,
-            // RING STATE -> DASH PROXY (#45): the ring reader's colour
-            // state from the world store (VisionCore) — CYAN = dashing
-            // / in possession, PALE = not. A dash/possession proxy,
-            // never "Dash pressed" as fact.
-            isDashing = world.isDashing,
             // KNOB DIRECTION: the live deflection from UserIntentVision
             // (null = no direction known; same freshness as the mask).
             userIntentDirection = UserIntentVision.currentDirection(),
@@ -486,10 +442,6 @@ object FrameAssembler {
         // passes it, with an acquire-time fallback). The 100 ms cap is a
         // tactical bound: do not re-tune either number silently.
         val leadMs = ((now - capturedAtNanos).coerceAtLeast(0) / 1e6f + PREDICTION_LEAD_MS).coerceAtMost(100f)
-        // PULSE-1: end-to-end saturation leg (measurement only — the cap
-        // and PREDICTION_LEAD_MS above are unchanged).
-        try { com.assistant.RuntimePulseEngine.recordAssemble(capturedAtNanos, now, leadMs) } catch (_: Throwable) { }
-        try { com.assistant.latency.AntiLatencyHub.recordFrameLeadApplied(leadMs) } catch (_: Throwable) { }
         // Queue item 22 (leadMs loophole fix, Ed's decision 2026-11-21):
         // leadMs above stays the 100 ms-capped FRAME lead — it feeds
         // recordAssemble (so the PIPELINE_LATENCY sat rate keeps meaning
@@ -505,6 +457,7 @@ object FrameAssembler {
         // Queue item 7 (F5): end-to-end latency measurement — record the
         // age at assemble time + whether the 100 ms cap bound the lead.
         // Measurement only; the cap and PREDICTION_LEAD_MS are unchanged.
+        PipelineLatencyMonitor.recordAssemble(capturedAtNanos, now, leadMs)
         val width = observedFrame.captureWidth; val height = observedFrame.captureHeight
         // PS-D3 (batch 5): the layout check + predictor reset + layout
         // assign used to be three unsynchronised steps on shared singleton
@@ -544,14 +497,10 @@ object FrameAssembler {
         // projected entities. The secondary marker is PUBLISHED ONLY —
         // no second-player control exists to drive it.
         val matchState = try { MatchStateEngine.current() } catch (_: Throwable) { MatchState() }
-        val marking = if (!frame.hasBall) {
-            try { MarkingEngine.assign(frame) } catch (_: Throwable) { emptyList() }
-        } else emptyList()
-        val overload = if (!frame.hasBall) {
-            try { OverloadMarkingEngine.plan(frame) } catch (_: Throwable) {
-                OverloadPlan(null, null, null, 0f, 0f)
-            }
-        } else OverloadPlan(null, null, null, 0f, 0f)
+        val marking = try { MarkingEngine.assign(frame) } catch (_: Throwable) { emptyList() }
+        val overload = try { OverloadMarkingEngine.plan(frame) } catch (_: Throwable) {
+            OverloadPlan(null, null, null, 0f, 0f)
+        }
         val markingWithOverload = if (overload.opponentId != null && overload.secondaryDefenderId != null) {
             val already = marking.any {
                 it.opponentId == overload.opponentId && it.defenderId == overload.secondaryDefenderId
@@ -563,59 +512,6 @@ object FrameAssembler {
                 targetY = overload.targetY
             )
         } else marking
-        // DEFECT 22 — DROPPED on rebase (R2): live already writes
-        // longBall/threatPriority above (keeperDecision at the top of
-        // assemble(), same source: GoalkeeperDecisionRegistry +
-        // LongBallCounterEngine.detected). Keeping this block would
-        // duplicate the locals in this scope (compile error). The
-        // enriched copy below still sets longBall/threatPriority —
-        // now from live's locals.
-        // DEFECT 5 — dragged-out identity (producer computes, assembler
-        // publishes). Projected entities: the frame's own positions.
-        // Keeper excluded: the keeper is never the dragged-out defender.
-        val dragOut = try {
-            DefensiveStanceProducer.identifyDraggedOut(
-                defenders = frame.entities.filter { it.teammate && !it.isGoalkeeper },
-                lineX = world.defensiveStance.lineX,
-                lineFound = world.defensiveStance.found,
-                homeX = world.defenderHome.x,
-                homeY = world.defenderHome.y,
-                homeFound = world.defenderHome.found,
-                homeDefenderId = frame.defenderId,
-                captureWidth = frame.captureWidth
-            )
-        } catch (_: Throwable) { DefensiveStanceProducer.DraggedOutResult() }
-        // Midfield analogue of the drag-out pair, against the measured
-        // midfield line (fallback: the stance midfield). 30% bound
-        // (D14 midfield). -1/0f when no midfield line or no band man.
-        val midfieldDragOut = try {
-            val midLineX = when {
-                world.midfieldLine.found -> world.midfieldLine.averageX
-                world.defensiveStance.found -> world.defensiveStance.midfieldX
-                else -> Float.NaN
-            }
-            if (!midLineX.isFinite()) DefensiveStanceProducer.DraggedOutResult()
-            else {
-                val band = frame.entities.filter { it.teammate && !it.isGoalkeeper &&
-                    if (world.midfieldLine.found) it.x in world.midfieldLine.minX..world.midfieldLine.maxX
-                    else kotlin.math.abs(it.x - midLineX) <= world.defensiveStance.midfieldSpread }
-                DefensiveStanceProducer.identifyDraggedOut(
-                    defenders = band,
-                    lineX = midLineX,
-                    lineFound = true,
-                    homeX = 0f, homeY = 0f, homeFound = false, homeDefenderId = null,
-                    captureWidth = frame.captureWidth,
-                    dragOutFraction = DefensiveStanceProducer.MAX_MIDFIELD_SPREAD_FRACTION
-                )
-            }
-        } catch (_: Throwable) { DefensiveStanceProducer.DraggedOutResult() }
-        // Unmarked opponents: opponent entities with no marking
-        // assignment this frame (marking plan computed just above).
-        val markedOpponentIds = markingWithOverload.map { it.opponentId }.toSet()
-        val unmarkedOpponentIds = frame.entities
-            .filter { !it.teammate && it.id !in markedOpponentIds }
-            .map { it.id }
-        val latencySnap = try { com.assistant.latency.AntiLatencyHub.current() } catch (_: Throwable) { com.assistant.latency.LatencySnapshot() }
         val enriched = frame.copy(
             matchMinute = matchState.minute,
             matchScoreFor = matchState.scoreFor,
@@ -630,21 +526,7 @@ object FrameAssembler {
             // live frame names which side the overload favours.
             centralControl = world.centralOverloadDetectionResult.centralControl,
             leftWingAdvantage = world.wingOverloadDetectionResult.leftWingAdvantage,
-            rightWingAdvantage = world.wingOverloadDetectionResult.rightWingAdvantage,
-            // DEFECT 22: the long-ball signal + keeper threat priority.
-            longBall = longBall,
-            threatPriority = threatPriority,
-            // DEFECT 5: the dragged-out defender's id + goalside gap Y.
-            draggedOutDefenderId = dragOut.defenderId,
-            dragOutGapY = dragOut.gapY,
-            // Midfield drag-out pair + the unmarked-opponent list.
-            // defenseMode stays the HOLD default: no producer sets it
-            // in this slice (mode contributors own it). switchCandidateId
-            // stays -1: BLOCKED, no arrow signal exists (see frame).
-            midfieldDragOutDefenderId = midfieldDragOut.defenderId,
-            midfieldDragOutGapX = midfieldDragOut.gapX,
-            unmarkedOpponentIds = unmarkedOpponentIds,
-            latency = latencySnap
+            rightWingAdvantage = world.wingOverloadDetectionResult.rightWingAdvantage
         )
         lastFrame = enriched
         // CURSOR-ID (Phase 5): the first consumer hook is observation
@@ -668,10 +550,6 @@ object FrameAssembler {
     }
 
     fun current(): RuntimeFrame? = lastFrame
-
-    internal fun seedFrameForTest(frame: RuntimeFrame) {
-        lastFrame = frame
-    }
 
     fun reset() {
         // PS-D3 (batch 5): same monitor as the layout check in assemble()
@@ -739,18 +617,8 @@ object FrameAssembler {
             "centralControl" to f.centralControl,
             "leftWingAdvantage" to f.leftWingAdvantage,
             "rightWingAdvantage" to f.rightWingAdvantage,
-            // Defence contract: dragged-out identity (D5), frame mode,
-            // switch candidate (BLOCKED, -1 until the arrow reader
-            // exists). longBall/threatPriority are published above
-            // (live writer, RecoveryTurnPush section) — not repeated.
-            "draggedOutDefenderId" to f.draggedOutDefenderId,
-            "dragOutGapY" to f.dragOutGapY,
-            "defenseMode" to f.defenseMode.name,
-            "midfieldDragOutDefenderId" to f.midfieldDragOutDefenderId,
-            "unmarkedOpponents" to f.unmarkedOpponentIds.size,
-            "switchCandidateId" to f.switchCandidateId,
-            // CURSOR-ID (Phase 5, step 1, live): the ring identity on
-            // the frame (-1 = no ring this frame) + whether the named
+            // CURSOR-ID (Phase 5, step 1): the ring identity on the
+            // frame (-1 = no ring this frame) + whether the named
             // defender is the cursor player.
             "cursorId" to (f.cursorId ?: -1),
             "cursorIsDefender" to (f.cursorId != null && f.cursorId == f.defenderId)

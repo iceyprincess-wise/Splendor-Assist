@@ -27,7 +27,6 @@ import kotlin.math.*
  * function of nanoTime's low nibble, D16 non-atomic instance state.
  */
 object MagneticDashAnchor {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "MagneticDashAnchor")
 
     private const val PURE_DRIFT_BETA = 0.85f
     private const val PURE_TURN_THRESHOLD = 6.0f

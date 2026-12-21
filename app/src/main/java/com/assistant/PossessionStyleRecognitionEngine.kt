@@ -1,7 +1,6 @@
 package com.assistant
 
 object PossessionStyleRecognitionEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "PossessionStyleRecognitionEngine")
     private var heldSinceNanos: Long? = null
 
     /**

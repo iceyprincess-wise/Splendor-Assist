@@ -27,7 +27,6 @@ package com.assistant
 
 
 
-import com.assistant.diagnostic.CrashBundleAssembler
 import com.assistant.diagnostic.RuntimeLogger
 
 
@@ -95,7 +94,6 @@ import kotlin.math.*
 
 
 object InAppAgentCore {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "InAppAgentCore")
 
     private const val INITIAL_DELAY_MS = 500L
     private const val CYCLE_DELAY_MS = 2_000L
@@ -321,20 +319,13 @@ object InAppAgentCore {
 
             val cycle = cycles.incrementAndGet()
 
-            // AGENT PROMOTION (piece 1): first production reader of the
-            // Pulse snapshot — diagnostics only. The agent NEVER writes
-            // engine parameters (no performance tuning, rule stands).
-            val pulse = try { RuntimePulseEngine.snapshot() } catch (_: Throwable) { null }
-
             RuntimeLogger.log(
                 "Agent cycle=$cycle " +
                     "action=${decision.action.javaClass.simpleName} " +
                     "priority=${decision.priority} " +
                     "verified=${verification.verified} " +
                     "reason=${decision.reason} " +
-                    "degraded=${before.health.degradedReasons} " +
-                    "pulseCongestion=${pulse?.congestionFactor ?: "n/a"} " +
-                    "pulseShed=${pulse?.shedNonGameplay ?: "n/a"}",
+                    "degraded=${before.health.degradedReasons}",
                 "AGENT"
             )
 
@@ -373,9 +364,11 @@ object InAppAgentCore {
                     lastReigniteMs = nowMs
                     val ctx = RuntimeSelfHealEngine.appContext()
                     if (ctx != null) {
+                        try { com.assistant.BoosterIgnition.reset() } catch (_: Throwable) {}
+                        try { com.assistant.BoosterIgnition.ensureIgnited(ctx) } catch (_: Throwable) {}
                         try { RuntimeCoordinator.refreshBoosterReadyFromRegistry() } catch (_: Throwable) {}
                         RuntimeLogger.log(
-                            "AGENT ACTION ReigniteFleet: G3 re-verified (booster fleet removed)",
+                            "AGENT ACTION ReigniteFleet: booster reset + re-ignited + G3 re-verified",
                             "AGENT"
                         )
                     } else {
@@ -395,86 +388,7 @@ object InAppAgentCore {
                     )
                 }
             }
-
-            // AGENT PROMOTION (piece 1): executor actions.
-            is AgentAction.RepairContributor -> repairContributor(action)
-            is AgentAction.AuditExecution -> auditExecution(action)
-            // AGENT PROMOTION (piece 2): crash-bundle investigation.
-            is AgentAction.InvestigateLastDeath -> investigateLastDeath(action)
         }
-    }
-
-    // AGENT PROMOTION (piece 1): one field-log line per repair performed.
-    private fun logAgentAction(detail: String) {
-        try { RuntimeLogger.log("AGENT ACTION $detail", "AGENT") } catch (_: Throwable) {}
-    }
-
-    private fun repairContributor(action: AgentAction.RepairContributor) {
-        val beforeCycles = try { GameplayEngineRegistry.collectCycleCount() } catch (_: Throwable) { -1L }
-        val outcome = if (action.level == 1) {
-            // Cheapest repair first: only this contributor's own reset().
-            val ok = try { GameplayEngineRegistry.reset(action.name) } catch (_: Throwable) { false }
-            if (ok) "per-name reset() applied" else "per-name reset() failed (name not registered)"
-        } else {
-            // Escalation: full wipe + async re-register. The re-registration
-            // itself is the repair; contribution recovery is judged on
-            // later cycles (see ActionVerifier + policy self-cleaning).
-            try {
-                AppContributorRegistration.reset()
-                AppContributorRegistration.ensureRegistered()
-                "full reset()+ensureRegistered() issued (async re-registration)"
-            } catch (t: Throwable) {
-                "full re-register failed: ${t.javaClass.simpleName}: ${t.message}"
-            }
-        }
-        val afterCycles = try { GameplayEngineRegistry.collectCycleCount() } catch (_: Throwable) { -1L }
-        logAgentAction("RepairContributor name=${action.name} level=${action.level} outcome=$outcome collectCycles=$beforeCycles->$afterCycles")
-        try {
-            RuntimeSelfHealEngine.recordAgentHeal(
-                category = "AGENT_REPAIR",
-                detected = "Contributor ${action.name} dead (failures=${action.failuresBefore}, contributed=${action.contributedBefore} over $beforeCycles collect cycles).",
-                fix = "Level ${action.level}: $outcome. collectCycles $beforeCycles -> $afterCycles. Contribution recovery judged over later cycles.",
-                severity = "WARNING"
-            )
-        } catch (_: Throwable) {}
-    }
-
-    private fun auditExecution(action: AgentAction.AuditExecution) {
-        try {
-            RuntimeSelfHealEngine.recordAgentHeal(
-                category = "EXEC_AUDIT",
-                detected = action.finding,
-                fix = "Counters disagree (decisions +${action.decisionsDelta}, routed +${action.routedDelta}, accepted +${action.acceptedDelta}). No automatic fix — the named exit counter / GEA leg is the permanent-fix lead.",
-                severity = "WARNING"
-            )
-        } catch (_: Throwable) {}
-        try {
-            RuntimeLogger.log("AGENT ACTION AuditExecution: ${action.finding}", "AGENT")
-        } catch (_: Throwable) {}
-    }
-
-    // AGENT PROMOTION (piece 2): one bundled AGENT_CRASH_INVESTIGATION
-    // HealEvent per previous death, via the existing recordAgentHeal()
-    // path (async HealLogIO executor — no new thread, no popup). The
-    // bundle text (already assembled at decision time) carries the
-    // CODE_FIX_NEEDED block for Muse's permanent fix. Severity is
-    // CRITICAL: a process death is the highest-severity agent event.
-    // This records the investigation — it does NOT claim prevention
-    // of a crash that already killed the process.
-    private fun investigateLastDeath(action: AgentAction.InvestigateLastDeath) {
-        try {
-            RuntimeSelfHealEngine.recordAgentHeal(
-                category = CrashBundleAssembler.BUNDLE_CATEGORY,
-                detected = action.bundle.summary,
-                fix = action.bundle.text,
-                severity = "CRITICAL"
-            )
-        } catch (_: Throwable) {}
-        logAgentAction(
-            "InvestigateLastDeath signature=${action.bundle.signature} " +
-                "recurrence=${action.bundle.recurrenceCount} " +
-                "detectedMs=${action.bundle.detectedMs}"
-        )
     }
 }
 

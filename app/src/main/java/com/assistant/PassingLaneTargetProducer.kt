@@ -24,7 +24,6 @@ package com.assistant
  * pass target while failing as a crossing lane on the same numbers.
  */
 object PassingLaneTargetProducer {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "PassingLaneTargetProducer")
 
     /** A pass target must be at least this confident (same bar as crossing). */
     const val MIN_CONFIDENCE = 0.40f

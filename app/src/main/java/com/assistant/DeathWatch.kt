@@ -1,6 +1,5 @@
 package com.assistant
 
-import com.assistant.diagnostic.CrashBundleAssembler
 import com.assistant.storage.SplendorStorageRoot
 
 import android.app.ActivityManager
@@ -38,11 +37,11 @@ object DeathWatch {
     // SPLENDOR_P11_D8: cap for the single shared report file (see reportFile()).
     private const val REPORT_MAX_BYTES = 256L * 1024L
     
-    // Marker write stays 30s to keep disk I/O tiny; lightweight RAM probe runs every 10s
-    // so Android 14/15/16 HyperOS 4 LMK pressure is detected and shed BEFORE the kill.
-    private const val HEARTBEAT_MS = 30000L
-    private const val MEM_PROBE_MS = 10000L
-    private const val PROBES_PER_MARKER = 3
+    // UPGRADE: 5000L -> 15000L. On the Helio G81-Ultra (4GB RAM), 5s heartbeats 
+    // cause excessive Binder IPC to ActivityManager and Disk I/O. 15s is plenty 
+    // accurate to detect LMK/ANR/SIGSEGV while drastically reducing CPU wakeups 
+    // and GC pressure during eFootball 2027 15fps/30fps gameplay.
+    private const val HEARTBEAT_MS = 15000L
 
     @Volatile private var installed = false
     @Volatile private var appContext: Context? = null
@@ -65,28 +64,6 @@ object DeathWatch {
 
     @JvmStatic
     fun lastHeartbeatFailure(): Throwable? = lastHeartbeatFailure
-
-    // AGENT PROMOTION (piece 2): read-back for the in-app agent's
-    // InvestigateLastDeath action.
-    @JvmStatic
-    fun readLastDeath(): CrashBundleAssembler.LastDeath? {
-        return try {
-            val file = SplendorStorageRoot.file(REPORT_NAME)
-            if (!file.exists()) return null
-            CrashBundleAssembler.parseLastDeath(file.readText())
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    @JvmStatic
-    fun javaCrashMarkerExists(): Boolean {
-        return try {
-            javaCrashMarkerFile()?.exists() == true
-        } catch (_: Throwable) {
-            false
-        }
-    }
 
     @JvmStatic
     fun install(ctx: Context) {
@@ -117,36 +94,38 @@ object DeathWatch {
         marker = m
         beat(c, "START")
 
-        // orderly VM exit flushes logs and removes the marker; SIGKILL cannot
+        // orderly VM exit removes the marker; SIGKILL cannot
         try {
             Runtime.getRuntime().addShutdownHook(Thread {
-                try { com.assistant.diagnostic.RuntimeLogger.flushAll(150L) } catch (_: Throwable) {}
                 try { m.delete() } catch (t: Throwable) { android.util.Log.e("DeathWatch", "marker delete on shutdown failed", t) }
             })
         } catch (t: Throwable) { android.util.Log.e("DeathWatch", "shutdown hook install failed", t) }
 
         val t = Thread {
-            var probeTick = 0
             while (true) {
                 try {
-                    Thread.sleep(MEM_PROBE_MS)
-                    probeTick++
-                    if (probeTick >= PROBES_PER_MARKER) {
-                        probeTick = 0
-                        beat(c, "ALIVE")
-                    } else {
-                        memory(c)
-                    }
+                    Thread.sleep(HEARTBEAT_MS)
+                    beat(c, "ALIVE")
                 } catch (t: Throwable) {
+                    // SPLENDOR_P11_D2: never exit silently. Log the failure
+                    // and keep beating; a lone watcher death must not go
+                    // unnoticed while the process lives. (No in-repo code
+                    // interrupts this thread, and beat() already swallows its
+                    // own failures, so this is a safety net, not an expected
+                    // event — but the old silent return@Thread made even a
+                    // real exit invisible.)
                     android.util.Log.e("DeathWatch", "deathwatch heartbeat loop failed, continuing", t)
                 }
             }
         }
         t.isDaemon = true
-        t.priority = Thread.MIN_PRIORITY
         t.name = "deathwatch"
         watcherThread = t
         try { t.start() } catch (t: Throwable) { android.util.Log.e("DeathWatch", "watcher thread failed to start, DeathWatch NOT armed", t); return }
+        // SPLENDOR_P11_D3: installed only after the watcher thread actually
+        // started. The old early assignment meant a start failure left
+        // installed=true forever, so a later install() returned immediately
+        // and DeathWatch was never armed for the process lifetime.
         installed = true
 
         log("DeathWatch armed proc=" + procName + " pid=" + pidStr +
@@ -159,15 +138,25 @@ object DeathWatch {
         val m = marker ?: return
         try {
             val memStr = memory(c)
+            // UPGRADE: Use cached prefix and US_ASCII to skip UTF-8 encoding overhead.
             val text = "$state|$beatPrefix${System.currentTimeMillis()}|$memStr"
+            
+            // SPLENDOR_P12_B9_ATOMIC: truncating the marker in place left a
+            // 0-byte/partial marker if the process died mid-write. Write to
+            // a temp file, fsync, then atomically rename; a failed rename
+            // leaves the previous beat intact.
             val tmp = File(m.parentFile, m.name + ".tmp")
             FileOutputStream(tmp, false).use { fos ->
                 fos.write(text.toByteArray(Charsets.US_ASCII))
-                if (state == "START") {
-                    fos.fd.sync()
-                }
+                fos.fd.sync()
             }
             tmp.renameTo(m)
+            // Item 17 (Letter D, D2-F03): lastHeartbeatFailure() had
+            // zero readers — the stored failure is now consumed here:
+            // the first good beat after a failure logs the recovery
+            // (and clears it), so a storage outage and its recovery
+            // are both visible in the log instead of the failure
+            // sitting unread in a field.
             val prevFailure = lastHeartbeatFailure()
             if (prevFailure != null) {
                 lastHeartbeatFailure = null
@@ -175,6 +164,10 @@ object DeathWatch {
                     prevFailure.javaClass.simpleName + ": " + prevFailure.message)
             }
         } catch (t: Throwable) {
+            // SPLENDOR_P11_D1: a failed beat used to vanish silently, so a
+            // storage outage looked exactly like a process death. Keep the
+            // last failure for diagnostics and log it to logcat (not
+            // RuntimeLogger, which needs the same storage) at most once a minute.
             lastHeartbeatFailure = t
             val now = System.currentTimeMillis()
             if (now - lastHeartbeatFailureLogMs > 60_000L) {
@@ -184,56 +177,12 @@ object DeathWatch {
         }
     }
 
-    /** Reads kernel MemAvailable from /proc/meminfo (in bytes), or -1L if unreadable. */
-    private fun readProcMemAvailableBytes(): Long = try {
-        var found = -1L
-        File("/proc/meminfo").bufferedReader().use { reader ->
-            var lines = 0
-            while (lines < 12) {
-                val line = reader.readLine() ?: break
-                lines++
-                if (line.startsWith("MemAvailable:")) {
-                    val kb = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull()
-                    if (kb != null && kb > 0L) found = kb * 1024L
-                    break
-                }
-            }
-        }
-        found
-    } catch (_: Throwable) { -1L }
-
-    /** returns "availMB|lowMemory|thresholdMB" and drives real RAM sensing + proactive LMK shedding */
+    /** returns "availMB|lowMemory|thresholdMB" */
     private fun memory(c: Context): String = try {
         val am = c.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val info = ActivityManager.MemoryInfo()
         am.getMemoryInfo(info)
-        val procAvail = readProcMemAvailableBytes()
-        val effectiveAvail = if (procAvail > 0L) minOf(info.availMem, procAvail) else info.availMem
-        if (procName == c.packageName) {
-            val tier = try {
-                RuntimePulseEngine.onMemoryReading(effectiveAvail, info.threshold, info.lowMemory)
-            } catch (_: Throwable) { RuntimePulseEngine.MEMORY_NORMAL }
-            try {
-                MemoryCaptureGateEngine.refreshMemoryRecovery(effectiveAvail, info.threshold, info.lowMemory)
-            } catch (_: Throwable) { }
-            if (tier >= RuntimePulseEngine.MEMORY_PRESSURE) {
-                try {
-                    val report = if (tier >= RuntimePulseEngine.MEMORY_CRITICAL) {
-                        NonEssentialCacheEvictor.evict()
-                    } else {
-                        NonEssentialCacheEvictor.evictIfDue()
-                    }
-                    if (report != null && report.freedBytes > 0L) {
-                        log(NonEssentialCacheEvictor.logLine(report))
-                    }
-                } catch (_: Throwable) { }
-                try { OverlayService.shedMemoryLoad(tier) } catch (_: Throwable) { }
-                if (tier >= RuntimePulseEngine.MEMORY_CRITICAL) {
-                    try { com.assistant.diagnostic.RuntimeLogger.flushAll(150L) } catch (_: Throwable) { }
-                }
-            }
-        }
-        val avail = (effectiveAvail / 1048576L).toString()
+        val avail = (info.availMem / 1048576L).toString()
         val thresh = (info.threshold / 1048576L).toString()
         "$avail|${info.lowMemory}|$thresh"
     } catch (_: Throwable) { "?|?|?" }
@@ -332,32 +281,10 @@ object DeathWatch {
         sb.appendLine("VERDICT       : " + verdict)
         sb.appendLine("Report source : " + CrashForensics.currentLocation())
         sb.appendLine("Marker state  : last beat " + at(0) + " (heartbeat every " + (HEARTBEAT_MS / 1000L) + "s; marker present means no clean exit)")
-        // LOGGING-STOP (d): the drop counters are the only record of writes
-        // the logging system silently discarded — a wedged logger shows up
-        // here as a climbing count even when the field log itself stops
-        // mid-match. Best-effort: never let a counter read fail the report.
-        val loggingDrops = try {
-            "field droppedWrites=" + com.assistant.diagnostic.RuntimeLogger.droppedWriteCount() +
-                " heal dropped=" + com.assistant.RuntimeSelfHealEngine.healLogDroppedCount()
-        } catch (_: Throwable) {
-            "field droppedWrites=? heal dropped=?"
-        }
-        sb.appendLine("Logging drops : " + loggingDrops)
         if (nativeCrashDetails.isNotBlank()) {
             sb.appendLine()
             sb.appendLine("--- NATIVE CRASH DETAILED FORENSICS ---")
             sb.appendLine(nativeCrashDetails)
-        }
-        // Phase 2 (DiagnosticsAuthority): SYSTEM VIEW from the last
-        // collection before the death, persisted to the deathwatch dir.
-        // Additive only — the verdict and all existing lines are unchanged.
-        val persistedSystemView = DiagnosticsAuthority.readPersistedSystemView()
-        sb.appendLine()
-        sb.appendLine("--- SYSTEM VIEW (last collected before death) ---")
-        if (persistedSystemView != null) {
-            sb.appendLine(persistedSystemView)
-        } else {
-            sb.appendLine("not collected — no systemview.txt (Shizuku not bound, or no staleness trigger fired before the death)")
         }
         sb.appendLine("==================================")
 
@@ -496,67 +423,69 @@ object DeathWatch {
         val ctx = appContext ?: return Triple("NO_CONTEXT", "", null)
         return try {
             val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-            // SPLENDOR_P13_PB_QUERY: lookup + freshness guard live in
-            // queryExitInfo so the synchronous path and the background
-            // retry can never drift apart.
-            val info = queryExitInfo(am, ctx.packageName, deadPid, deadProc, beganMs, lastBeatMs, detectedMs)
+            val exitInfos = am.getHistoricalProcessExitReasons(ctx.packageName, deadPid, 5)
+            // SPLENDOR_P9_DW_FALLBACK: no bare firstOrNull() fallback --
+            // attaching the most recent exit record when neither pid nor
+            // process matches misattributes another session's death.
+            val rawInfo = exitInfos.firstOrNull { deadPid != 0 && it.pid == deadPid }
+                ?: exitInfos.firstOrNull { deadProc.isNotBlank() && it.processName == deadProc }
+            // SPLENDOR_P12_B12_FRESH: the record must belong to this session,
+            // not an earlier session reusing the pid/process name. A guarded-out
+            // record falls back to the existing NO_OS_RECORD_FOUND path.
+            val earliest = if (beganMs > 0L) beganMs else lastBeatMs
+            val info = rawInfo?.takeIf { it.timestamp >= earliest && it.timestamp <= detectedMs }
 
             if (info != null) {
                 var traceNote = ""
                 var nativeDetails = ""
                 // SPLENDOR_P10_DW_FRESH_FLAG
                 var freshTombstoneWritten = false
-                // CRASH-FIX (2026-12-10): set when the dropbox fallback
-                // below recovers a tombstone after traceInputStream was
-                // null/empty, so the STALE rewrite below does not
-                // overwrite the recovered DROPBOX text.
-                var dropboxRecovered = false
                 if (info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE) {
-                    // SPLENDOR_P13_PB_LOUD: a null/empty traceInputStream
-                    // used to be skipped silently (?.use with no else) --
-                    // the 2026-12-06 20:51 SIGSEGV left no .pb and no note
-                    // anywhere. A miss is now LOUD (death report + field
-                    // log + logcat) and recovery is scheduled on a daemon
-                    // thread: install() runs on the main thread
-                    // (App.onCreate), so a sleep or a binder call here
-                    // would stall startup.
-                    val acquired = acquireNativeTrace(
-                        info = info,
-                        pkgName = ctx.packageName,
-                        deadProc = deadProc, deadPid = deadPid,
-                        beganMs = beganMs, lastBeatMs = lastBeatMs,
-                        detectedMs = detectedMs,
-                        availMb = availMb, threshMb = threshMb, lowMem = lowMem
-                    )
-                    traceNote = acquired.first
-                    nativeDetails = acquired.second
-                    freshTombstoneWritten = acquired.third
-                    if (!freshTombstoneWritten) {
-                        scheduleTombstoneRecovery(
-                            deadPid = deadPid, deadProc = deadProc,
-                            beganMs = beganMs, lastBeatMs = lastBeatMs,
-                            detectedMs = detectedMs,
-                            availMb = availMb, threshMb = threshMb, lowMem = lowMem,
-                            status = info.status, importance = info.importance
-                        )
-                        // CRASH-FIX (2026-12-10): acquireNativeTrace
-                        // returned null/empty, so the tombstone is gone
-                        // from this record and background recovery (retry
-                        // + /data/tombstones) is already scheduled above.
-                        // The independent third source is the system
-                        // dropbox, which retains the tombstone text.
-                        // Bounded on purpose: this runs on the recovery
-                        // boot's main thread (install from App.onCreate),
-                        // so there is no sleep/retry loop — a null stream
-                        // minutes after the crash is terminal for that
-                        // record, and the call runs only when the Shizuku
-                        // shell is ALREADY bound (no bind-on-demand
-                        // blocking the boot) with a 3 s command timeout.
-                        val dropboxNote = tryDropboxTombstoneFallback(ctx, if (deadPid != 0) deadPid else info.pid, detectedMs)
-                        if (dropboxNote != null) {
-                            traceNote = dropboxNote
-                            dropboxRecovered = true
+                    try {
+                        info.traceInputStream?.use { inputStream ->
+                            val traceBytes = inputStream.readBytes()
+                            val parsedForensics = parseTombstoneBytes(
+                                traceBytes = traceBytes,
+                                pkgName = ctx.packageName,
+                                procName = if (deadProc != "?") deadProc else info.processName,
+                                pid = if (deadPid != 0) deadPid else info.pid,
+                                beganMs = beganMs,
+                                lastBeatMs = lastBeatMs,
+                                // SPLENDOR_P10_DW_FRESH_PARSE
+                                detectedMs = detectedMs,
+                                availMb = availMb,
+                                threshMb = threshMb,
+                                lowMem = lowMem,
+                                status = info.status,
+                                importance = info.importance
+                            )
+
+                            nativeDetails = parsedForensics.embeddedSummary
+
+                            // Crash copies: canonical /sdcard/Splendor-Assist only (SplendorStorageRoot)
+                            
+                            // 3. Save to external forensic storage
+                            var extPath = ""
+                            try {
+                                if (SplendorStorageRoot.isReady()) {
+                                    val rawFileExt = SplendorStorageRoot.file("Splendor_Native_Crash.pb")
+                                    rawFileExt.writeBytes(traceBytes)
+                                    
+                                    val txtFileExt = SplendorStorageRoot.file("Splendor_Native_Crash_Readable.txt")
+                                    txtFileExt.writeText(parsedForensics.fullReport)
+                                    extPath = rawFileExt.absolutePath
+                                    // SPLENDOR_P10_DW_FRESH_WRITTEN
+                                    freshTombstoneWritten = true
+                                }
+                            } catch (t: Throwable) { android.util.Log.e("DeathWatch", "native crash forensic copy failed", t) }
+                            
+                            // SPLENDOR_P10_DW_FRESH_NOTE
+                            traceNote = " [Tombstone saved to ${if(extPath.isNotEmpty()) extPath else SplendorStorageRoot.ROOT_PATH}; " + parsedForensics.freshnessLine + "]"
                         }
+                    } catch (t: Throwable) {
+                        com.assistant.diagnostic.RuntimeLogger.log(
+                            "DeathWatch: native crash persistence failed: " + t.message,
+                            "DEATHWATCH")
                     }
                 }
 
@@ -581,9 +510,9 @@ object DeathWatch {
                 // (never deleted -- the old forensics are preserved below
                 // the banner) and the freshness line is mirrored here so
                 // the Crash_Reports.txt death entry carries it too.
-                if (!freshTombstoneWritten && !dropboxRecovered) {
+                if (!freshTombstoneWritten) {
                     val staleNote = markStaleReadable(detectedMs, reasonStr)
-                    if (staleNote.isNotEmpty()) traceNote += staleNote
+                    if (staleNote.isNotEmpty()) traceNote = staleNote
                 }
                 val osReport = "OS_REPORTED: $reasonStr [status=${info.status} importance=${info.importance}]$traceNote"
                 Triple(osReport, nativeDetails, info) /* SPLENDOR_P9_DW_TRIPLE_OK */
@@ -596,314 +525,6 @@ object DeathWatch {
         }
     }
 
-    // CRASH-FIX (2026-12-10): dropbox fallback for a native crash whose
-    // ApplicationExitInfo.traceInputStream is null/empty (pid 13886, Dec 10).
-    // Bounded on purpose: reportDeath runs on the recovery boot's main
-    // thread (DeathWatch.install from App.onCreate), so there is no
-    // sleep/retry loop here — a null stream minutes after the crash is
-    // terminal for that record. The call runs only when the Shizuku
-    // shell is ALREADY bound (no bind-on-demand blocking the boot) and
-    // carries a 3 s command timeout. Only output mentioning our package
-    // is kept; it is written to the canonical Readable with a DROPBOX
-    // banner (not the .pb — dropbox text is not protobuf) and the
-    // returned note goes into the death entry. Null = nothing recovered.
-    private fun tryDropboxTombstoneFallback(ctx: Context, deadPid: Int, detectedMs: Long): String? {
-        return try {
-            if (!com.assistant.ShizukuShellExecutor.isShellServiceBound()) return null
-            val result = com.assistant.ShizukuShellExecutor.runShellLine(
-                "dumpsys dropbox --print data_app_native_crash", timeoutMs = 3000L)
-            if (!result.ok) return null
-            val out = result.stdout
-            if (out.isBlank()) return null
-            if (!out.contains(ctx.packageName) && !out.contains(deadPid.toString())) return null
-            if (!SplendorStorageRoot.isReady()) return null
-            val df = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
-            val txtFile = SplendorStorageRoot.file("Splendor_Native_Crash_Readable.txt")
-            txtFile.writeText("DROPBOX -- recovered from dumpsys dropbox data_app_native_crash " +
-                "for pid=" + deadPid + " (traceInputStream was null; detected " + df.format(java.util.Date(detectedMs)) + "). " +
-                "This is dropbox text, not a tombstone protobuf — treat the backtrace below as the crash evidence.\n" + out)
-            " [Tombstone: recovered from dumpsys dropbox data_app_native_crash (traceInputStream was null); see Splendor_Native_Crash_Readable.txt]"
-        } catch (_: Throwable) { null }
-    }
-
-    // SPLENDOR_P13_PB_RETRY_DELAY: debuggerd writes the tombstone
-    // asynchronously; the exit record can arrive before the file lands.
-    // 3 s is enough for the write to complete and short enough that the
-    // background recovery finishes well inside the next session's start.
-    private const val TOMBSTONE_RETRY_DELAY_MS = 3000L
-
-    // SPLENDOR_P13_PB_TMP: staging name for a shell-copied tombstone.
-    // /data/local/tmp is world-writable; the app reads the copy back
-    // directly (no binder size limit, no base64 mangling).
-    private const val TOMBSTONE_TMP_NAME = "splendor_tombstone"
-
-    // SPLENDOR_P13_PB_LOUD: a missing tombstone must never be silent
-    // again. Field log + logcat, every time.
-    private fun loudTombstone(msg: String) {
-        try { com.assistant.diagnostic.RuntimeLogger.log("DeathWatch TOMBSTONE: " + msg, "DEATHWATCH") } catch (_: Throwable) {}
-        try { android.util.Log.e("DeathWatch", "TOMBSTONE: " + msg) } catch (_: Throwable) {}
-    }
-
-    // SPLENDOR_P13_PB_QUERY: the exit-record lookup + freshness guard,
-    // shared by the synchronous path and the background retry so the two
-    // can never drift apart. Returns null when no record belongs to
-    // this session.
-    private fun queryExitInfo(
-        am: ActivityManager, pkgName: String,
-        deadPid: Int, deadProc: String,
-        beganMs: Long, lastBeatMs: Long, detectedMs: Long
-    ): ApplicationExitInfo? {
-        return try {
-            val exitInfos = am.getHistoricalProcessExitReasons(pkgName, deadPid, 5)
-            // SPLENDOR_P9_DW_FALLBACK: no bare firstOrNull() fallback --
-            // attaching the most recent exit record when neither pid nor
-            // process matches misattributes another session's death.
-            val rawInfo = exitInfos.firstOrNull { deadPid != 0 && it.pid == deadPid }
-                ?: exitInfos.firstOrNull { deadProc.isNotBlank() && it.processName == deadProc }
-            // SPLENDOR_P12_B12_FRESH: the record must belong to this session,
-            // not an earlier session reusing the pid/process name. A guarded-out
-            // record falls back to the existing NO_OS_RECORD_FOUND path.
-            val earliest = if (beganMs > 0L) beganMs else lastBeatMs
-            rawInfo?.takeIf { it.timestamp >= earliest && it.timestamp <= detectedMs }
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    // SPLENDOR_P13_PB_PERSIST: the one place trace bytes become files.
-    // Parse + write Splendor_Native_Crash.pb + Readable under the
-    // canonical storage root. Returns (traceNote, nativeDetails,
-    // written). The note claims a save ONLY when the files were
-    // actually written -- the old code claimed "saved to ROOT_PATH"
-    // even when storage was not ready. Never throws.
-    private fun persistNativeTrace(
-        traceBytes: ByteArray, source: String,
-        pkgName: String, procName: String, pid: Int,
-        beganMs: Long, lastBeatMs: Long, detectedMs: Long,
-        availMb: String, threshMb: String, lowMem: String,
-        status: Int, importance: Int
-    ): Triple<String, String, Boolean> {
-        return try {
-            val parsedForensics = parseTombstoneBytes(
-                traceBytes = traceBytes,
-                pkgName = pkgName,
-                procName = procName,
-                pid = pid,
-                beganMs = beganMs,
-                lastBeatMs = lastBeatMs,
-                detectedMs = detectedMs,
-                availMb = availMb,
-                threshMb = threshMb,
-                lowMem = lowMem,
-                status = status,
-                importance = importance
-            )
-            var extPath = ""
-            var written = false
-            try {
-                if (SplendorStorageRoot.isReady()) {
-                    val rawFileExt = SplendorStorageRoot.file("Splendor_Native_Crash.pb")
-                    rawFileExt.writeBytes(traceBytes)
-                    val txtFileExt = SplendorStorageRoot.file("Splendor_Native_Crash_Readable.txt")
-                    txtFileExt.writeText(parsedForensics.fullReport)
-                    extPath = rawFileExt.absolutePath
-                    written = true
-                }
-            } catch (t: Throwable) { android.util.Log.e("DeathWatch", "native crash forensic copy failed", t) }
-            if (!written) {
-                loudTombstone("bytes captured from " + source + " (" + traceBytes.size + " bytes) but storage not ready -- .pb NOT written")
-                return Triple("", parsedForensics.embeddedSummary, false)
-            }
-            // SPLENDOR_P10_DW_FRESH_NOTE
-            val traceNote = " [Tombstone saved to " + extPath + " (" + source + "); " + parsedForensics.freshnessLine + "]"
-            Triple(traceNote, parsedForensics.embeddedSummary, true)
-        } catch (t: Throwable) {
-            com.assistant.diagnostic.RuntimeLogger.log(
-                "DeathWatch: native crash persistence failed: " + t.message,
-                "DEATHWATCH")
-            Triple("", "", false)
-        }
-    }
-
-    // SPLENDOR_P13_PB_ACQUIRE: read the tombstone bytes for a
-    // REASON_CRASH_NATIVE record from the OS stream. Runs on the main
-    // thread: no sleep, no binder. A null/empty stream is LOUD.
-    // Returns (traceNote, nativeDetails, written).
-    private fun acquireNativeTrace(
-        info: ApplicationExitInfo,
-        pkgName: String,
-        deadProc: String, deadPid: Int,
-        beganMs: Long, lastBeatMs: Long, detectedMs: Long,
-        availMb: String, threshMb: String, lowMem: String
-    ): Triple<String, String, Boolean> {
-        val stream: java.io.InputStream? = try { info.traceInputStream } catch (t: Throwable) {
-            loudTombstone("traceInputStream threw for pid=" + info.pid + ": " + t.javaClass.simpleName + ": " + t.message)
-            null
-        }
-        if (stream == null) {
-            loudTombstone("traceInputStream NULL for REASON_CRASH_NATIVE pid=" + info.pid + " proc=" + info.processName + " -- background recovery scheduled")
-            return Triple(
-                " [Tombstone MISSING: traceInputStream null for pid=" + info.pid + "; background recovery (retry + /data/tombstones fallback) scheduled]",
-                "", false)
-        }
-        val traceBytes: ByteArray? = try {
-            stream.use { it.readBytes() }
-        } catch (t: Throwable) {
-            loudTombstone("traceInputStream read FAILED for pid=" + info.pid + ": " + t.javaClass.simpleName + ": " + t.message)
-            null
-        }
-        if (traceBytes == null) {
-            return Triple(
-                " [Tombstone MISSING: traceInputStream read failed for pid=" + info.pid + "; background recovery (retry + /data/tombstones fallback) scheduled]",
-                "", false)
-        }
-        if (traceBytes.isEmpty()) {
-            loudTombstone("traceInputStream EMPTY (0 bytes) for REASON_CRASH_NATIVE pid=" + info.pid + " -- background recovery scheduled")
-            return Triple(
-                " [Tombstone MISSING: traceInputStream empty (0 bytes) for pid=" + info.pid + "; background recovery (retry + /data/tombstones fallback) scheduled]",
-                "", false)
-        }
-        return persistNativeTrace(
-            traceBytes = traceBytes, source = "traceInputStream",
-            pkgName = pkgName,
-            procName = if (deadProc != "?") deadProc else info.processName,
-            pid = if (deadPid != 0) deadPid else info.pid,
-            beganMs = beganMs, lastBeatMs = lastBeatMs,
-            detectedMs = detectedMs,
-            availMb = availMb, threshMb = threshMb, lowMem = lowMem,
-            status = info.status, importance = info.importance
-        )
-    }
-
-    // SPLENDOR_P13_PB_RECOVERY: retry + shell fallback on a daemon
-    // thread. install() runs on the main thread (App.onCreate), so the
-    // 3 s retry delay and the binder calls cannot run inline. A
-    // recovered tombstone is persisted the same way as the stream path
-    // and the outcome is appended to the crash report; a failed
-    // recovery is logged loudly so the miss stays visible.
-    private fun scheduleTombstoneRecovery(
-        deadPid: Int, deadProc: String,
-        beganMs: Long, lastBeatMs: Long, detectedMs: Long,
-        availMb: String, threshMb: String, lowMem: String,
-        status: Int, importance: Int
-    ) {
-        try {
-            val t = Thread {
-                try {
-                    val ctx = appContext
-                    var recovered: ByteArray? = null
-                    var source = ""
-                    // (a) Retry once: debuggerd may still have been
-                    // writing the tombstone when the record was first read.
-                    try {
-                        Thread.sleep(TOMBSTONE_RETRY_DELAY_MS)
-                    } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                    }
-                    if (ctx != null) {
-                        try {
-                            val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-                            val retryInfo = queryExitInfo(am, ctx.packageName, deadPid, deadProc, beganMs, lastBeatMs, detectedMs)
-                            if (retryInfo != null && retryInfo.reason == ApplicationExitInfo.REASON_CRASH_NATIVE) {
-                                val bytes = try { retryInfo.traceInputStream?.use { it.readBytes() } } catch (_: Throwable) { null }
-                                if (bytes != null && bytes.isNotEmpty()) {
-                                    recovered = bytes
-                                    source = "retry-traceInputStream"
-                                }
-                            }
-                        } catch (t: Throwable) {
-                            loudTombstone("retry read failed for pid=" + deadPid + ": " + t.javaClass.simpleName)
-                        }
-                    }
-                    // (b) Shell fallback: newest tombstone in the death
-                    // window, copied via /data/local/tmp (no binder
-                    // size limit, no base64 mangling).
-                    if (recovered == null) {
-                        val shellBytes = readTombstoneViaShell(deadPid, beganMs, lastBeatMs, detectedMs)
-                        if (shellBytes != null) {
-                            recovered = shellBytes.first
-                            source = shellBytes.second
-                        }
-                    }
-                    if (recovered != null) {
-                        val persisted = persistNativeTrace(
-                            traceBytes = recovered, source = source,
-                            pkgName = ctx?.packageName ?: "?",
-                            procName = deadProc, pid = deadPid,
-                            beganMs = beganMs, lastBeatMs = lastBeatMs,
-                            detectedMs = detectedMs,
-                            availMb = availMb, threshMb = threshMb, lowMem = lowMem,
-                            status = status, importance = importance
-                        )
-                        val outcome = if (persisted.third) "RECOVERED via " + source + " (" + recovered.size + " bytes) -- Splendor_Native_Crash.pb written"
-                        else "RECOVERED via " + source + " (" + recovered.size + " bytes) but NOT persisted (storage not ready)"
-                        loudTombstone(outcome + " for pid=" + deadPid)
-                        appendRecoveryNote(detectedMs, outcome)
-                    } else {
-                        loudTombstone("recovery FAILED for pid=" + deadPid + ": retry stream still null/empty and /data/tombstones fallback found nothing in the death window")
-                        appendRecoveryNote(detectedMs, "recovery FAILED: no tombstone from retry or /data/tombstones fallback")
-                    }
-                } catch (t: Throwable) {
-                    try { android.util.Log.e("DeathWatch", "tombstone recovery thread failed", t) } catch (_: Throwable) {}
-                }
-            }
-            t.isDaemon = true
-            t.name = "deathwatch-tombstone-recovery"
-            t.start()
-        } catch (_: Throwable) {}
-    }
-
-    // SPLENDOR_P13_PB_SHELL: newest tombstone in the death window,
-    // read via the Shizuku shell (uid 2000 can read /data/tombstones).
-    // One stat call lists every tombstone with its mtime; the copy
-    // goes through /data/local/tmp so no binary crosses the binder.
-    // Returns (bytes, source-label) or null. Fail-open: any failure
-    // is a null, logged loudly by the caller.
-    private fun readTombstoneViaShell(
-        deadPid: Int,
-        beganMs: Long, lastBeatMs: Long, detectedMs: Long
-    ): Pair<ByteArray, String>? {
-        return try {
-            val list = ShizukuShellExecutor.runShellLine("stat -c '%Y %n' /data/tombstones/tombstone_* 2>/dev/null", 5000L)
-            if (!list.ok || list.stdout.isBlank()) return null
-            val earliest = if (beganMs > 0L) beganMs else lastBeatMs
-            var bestPath: String? = null
-            var bestMtimeMs = 0L
-            for (line in list.stdout.lines()) {
-                val parts = line.trim().split(" ")
-                if (parts.size < 2) continue
-                val mtimeSec = parts[0].toLongOrNull() ?: continue
-                val path = parts[1]
-                val mtimeMs = mtimeSec * 1000L
-                if (mtimeMs < earliest - 5000L || mtimeMs > detectedMs + 5000L) continue
-                if (mtimeMs > bestMtimeMs) { bestMtimeMs = mtimeMs; bestPath = path }
-            }
-            val path = bestPath ?: return null
-            val tmpPath = "/data/local/tmp/" + TOMBSTONE_TMP_NAME + "_" + deadPid + ".pb"
-            val cp = ShizukuShellExecutor.runShellLine("cp " + path + " " + tmpPath + " && chmod 644 " + tmpPath, 5000L)
-            if (!cp.ok) return null
-            val tmpFile = File(tmpPath)
-            if (!tmpFile.exists()) return null
-            val bytes = try { tmpFile.readBytes() } catch (_: Throwable) { null }
-            try { tmpFile.delete() } catch (_: Throwable) {}
-            if (bytes == null || bytes.isEmpty()) return null
-            Pair(bytes, "shell:/data/tombstones (" + path.substringAfterLast("/") + ")")
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    // SPLENDOR_P13_PB_APPEND: the recovery runs after the death report
-    // was written; its outcome is appended to the same files so the
-    // next log zip carries it.
-    private fun appendRecoveryNote(detectedMs: Long, outcome: String) {
-        try {
-            val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(System.currentTimeMillis()))
-            val line = "\n[TOMBSTONE RECOVERY " + ts + "] " + outcome + "\n"
-            try { reportFile()?.appendText(line) } catch (_: Throwable) {}
-            try { monthlyReportFile(detectedMs)?.appendText(line) } catch (_: Throwable) {}
-        } catch (_: Throwable) {}
-    }
     private data class ParsedTombstone(
         val fullReport: String,
         val embeddedSummary: String,

@@ -6,7 +6,6 @@ import android.os.PerformanceHintManager
 import android.os.Process
 
 object PerformanceHintEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "PerformanceHintEngine")
     @Volatile private var captureActive = false
     private var session: PerformanceHintManager.Session? = null
     private var sessionThreadId = -1
@@ -59,20 +58,20 @@ object PerformanceHintEngine {
         sessionTargetIntervalNanos = -1L
     }
 
-    @Volatile private var lastReportMs = 0L
-
     fun reportActualWorkload(context: Context, actualDurationNanos: Long, targetFps: Int) {
         if (!captureActive || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
-        // Report at most every 500ms against the active 15..60fps capture vision budget.
-        val now = System.currentTimeMillis()
-        if (now - lastReportMs < 500L) return
-        lastReportMs = now
+        // No68-E-D46: the old coerceIn(30, 60) silently re-mapped any
+        // slower target (e.g. a 15fps brake target) to 30fps, telling
+        // ADPF the thread must finish every 33ms when it really has
+        // 66ms — over-boosting the CPU for work that is not late. The
+        // interval now follows the real target down to 15fps.
+        // (No behaviour change today: setTargetFps only admits 30/45/60.)
         val targetIntervalNanos = 1_000_000_000L / targetFps.coerceIn(15, 60)
         synchronized(lock) {
             if (!captureActive) return
             val tid = Process.myTid()
             if (session == null || sessionThreadId != tid || sessionTargetIntervalNanos != targetIntervalNanos) {
-                if (now - lastSessionFailureMs < 15_000L) return
+                if (System.currentTimeMillis() - lastSessionFailureMs < 5_000L) return
                 try { session?.close() } catch (_: Throwable) {}
                 val manager = context.getSystemService(PerformanceHintManager::class.java)
                     ?: run {
@@ -84,20 +83,15 @@ object PerformanceHintEngine {
                         return
                     }
                 session = try { manager.createHintSession(intArrayOf(tid), targetIntervalNanos) } catch (_: Throwable) {
-                    lastSessionFailureMs = now
+                    lastSessionFailureMs = System.currentTimeMillis()
                     failedAttempts++
                     null
                 }
                 sessionThreadId = if (session == null) -1 else tid
                 sessionTargetIntervalNanos = if (session == null) -1L else targetIntervalNanos
             }
-            try {
-                // Cap reported duration at targetIntervalNanos so a transient spike never
-                // asks PowerHAL to starve eFootball's big-core thermal budget.
-                val boundedDuration = actualDurationNanos.coerceIn(1L, targetIntervalNanos)
-                session?.reportActualWorkDuration(boundedDuration)
-            } catch (_: Throwable) {
-                lastSessionFailureMs = now
+            try { session?.reportActualWorkDuration(actualDurationNanos.coerceAtLeast(1L)) } catch (_: Throwable) {
+                lastSessionFailureMs = System.currentTimeMillis()
                 failedAttempts++
                 try { session?.close() } catch (_: Throwable) {}
                 session = null

@@ -3,6 +3,7 @@ package com.assistant
 
 import com.assistant.diagnostic.AdapterSignalBus
 import com.assistant.diagnostic.RuntimeLogger
+import com.assistant.diagnostic.registry.PerformanceTelemetryRegistry
 import com.assistant.runtime.GameplayEngineRegistry
 import com.assistant.storage.SplendorStorageRoot
 import java.io.File
@@ -14,7 +15,6 @@ import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 
 object RuntimeSelfHealEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "RuntimeSelfHealEngine")
 
     data class HealEvent(
         val timestamp: String,
@@ -75,7 +75,7 @@ object RuntimeSelfHealEngine {
             try { Thread.sleep(3_000L) } catch (_: Throwable) { return@Thread }
             agentStatus = "MONITORING"
             RuntimeLogger.log("AI Self-Heal Agent: MONITORING ACTIVE (5s cycle, immediate start)", "AGENT")
-            healLogExecutor.execute { try { writeToFile(null, header = true) } catch (_: Throwable) {} }  // write session header to HealLog
+            writeToFile(null, header = true)  // write session header to HealLog
             while (running) {
                 try { runChecks() }
                 catch (e: Throwable) {
@@ -129,11 +129,6 @@ object RuntimeSelfHealEngine {
         // SPLENDOR_F34_FG_ENFORCE: re-enabled so capture active keeps foregroundIsGame true.
         enforceForegroundGate()
         checkCaptureThread()         // critical — can restart
-        // CAPTUREFIX-4: timer-driven stuck-vision unwedge. The listener
-        // heal only arms when a frame arrives; when capture is dead no
-        // frame arrives, so the agent's 5 s cycle is the timer that
-        // frees a wedged vision coroutine. No-op when nothing is stuck.
-        try { com.assistant.OverlayService.requestVisionUnwedgeIfStuck() } catch (_: Throwable) {}
         checkBusSignals(warmed)
         checkLoadShed()
         checkDispatchRate()
@@ -174,16 +169,6 @@ object RuntimeSelfHealEngine {
         // EFFECTIVE mask every cycle and re-asserts it when wrong, and
         // logs the event-flow ages so starvation is provable.
         try { AccessibilityEventFlowWatchdog.check() } catch (_: Throwable) { }
-        // FOLLOW-UP (2026-11-29): AOV periodic dump. The v328 match
-        // proved the arrival counters exist only in the boot snapshot
-        // (all 0, never re-emitted), so a session's DEFEND arrivals
-        // were unknowable. Same diagnostics() line as boot, on the
-        // existing 5 s cycle, throttled by the existing 5-min dedup.
-        if (shouldLog("AOV_DUMP", "")) {
-            try {
-                RuntimeLogger.log("Visual correlation (not causal proof): ${ActionOutcomeVerifier.diagnostics()}", "FEEDBACK")
-            } catch (_: Throwable) { }
-        }
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -208,40 +193,15 @@ object RuntimeSelfHealEngine {
             // suppressor is ForegroundGate.ownUiVisible(), read
             // directly by VisionTrust.isGameForeground()). The gate owns
             // the decision while any of our activities is visible.
-            if (com.assistant.vision.ForegroundGate.ownUiVisible()) {
-                // COLLECT_ZERO: a stuck gate must be visible, not silent.
-                if (shouldLog("FG_FORCE_SKIP_OWN_UI", "ownUiVisible")) {
-                    com.assistant.diagnostic.RuntimeLogger.log("FG_FORCE_SKIP ownUiVisible", "SELF_HEAL")
-                }
-                return
-            }
-            val frame = FrameAssembler.current()
-            if (frame == null) {
-                // COLLECT_ZERO: log the silent early return (throttled).
-                if (shouldLog("FG_FORCE_SKIP_NO_FRAME", "no-frame")) {
-                    com.assistant.diagnostic.RuntimeLogger.log("FG_FORCE_SKIP no-frame", "SELF_HEAL")
-                }
-                return
-            }
+            if (com.assistant.vision.ForegroundGate.ownUiVisible()) return
+            val frame = FrameAssembler.current() ?: return
             val frameAgeMs = System.currentTimeMillis() - frame.timestampMs
-            if (frameAgeMs > 3000L) {
-                // COLLECT_ZERO: log the silent early return (throttled).
-                if (shouldLog("FG_FORCE_SKIP_STALE_FRAME", "stale-frame ageMs=$frameAgeMs")) {
-                    com.assistant.diagnostic.RuntimeLogger.log("FG_FORCE_SKIP stale-frame ageMs=$frameAgeMs", "SELF_HEAL")
-                }
-                return
-            }  // capture stale — don't force
+            if (frameAgeMs > 3000L) return  // capture stale — don't force
 
             // SPLENDOR_P12_T4_FG: forcing foreground=true with a known
             // non-game app in front made fg=true for non-game packages.
             // Empty package (eFootball child surfaces) still forces.
-            if (VisionTrust.isKnownNonGameForeground()) {
-                // COLLECT_ZERO: log the silent early return (throttled).
-                if (shouldLog("FG_FORCE_SKIP_NON_GAME", "known-non-game")) {
-                    com.assistant.diagnostic.RuntimeLogger.log("FG_FORCE_SKIP known-non-game pkg=${VisionTrust.lastForegroundPackage()}", "SELF_HEAL")
-                }
-                return
-            }
+            if (VisionTrust.isKnownNonGameForeground()) return
 
             val fg = VisionTrust.isGameForeground()
             if (!fg) {
@@ -272,17 +232,12 @@ object RuntimeSelfHealEngine {
 
     // ─────────────────────────────────────────────────────────────────────
     // CAPTURE THREAD MONITOR — most critical check
-    // Suspected cause of "decisions=22412 frozen" (UNVERIFIED hypothesis): HyperOS may revoke media projection
+    // Root cause of "decisions=22412 frozen": HyperOS revokes media projection
     // Agent has FULL AUTHORITY to restart via OverlayService.restartCapture()
     // ─────────────────────────────────────────────────────────────────────
     @Volatile private var lastKnownFrameId: Long = -1L
     @Volatile private var captureRestartAttempts = 0
     @Volatile private var lastRestartAttemptMs = 0L
-    // CAPTUREFIX-1: throttle for the silent service restart (see
-    // requestOverlayServiceRestart()). The service object can die under
-    // the agent while the process lives; re-starting it is silent (no UI)
-    // and lets the next cycle retry the restart against a live instance.
-    @Volatile private var lastServiceRestartMs = 0L
     // F37-D5: idle/auto-heal branches spend no attempt, so they throttle on
     // their own clock (lastIdleHealMs) instead of the attempt budget.
     @Volatile private var lastIdleHealMs = 0L
@@ -291,31 +246,6 @@ object RuntimeSelfHealEngine {
     // session. This one never resets except on process start.
     @Volatile private var captureRestartSessionTotal = 0
 
-    // CAPTUREFIX-1: silently re-start OverlayService when its object is
-    // gone (instance == null) while the agent is alive. No UI: a plain
-    // startForegroundService with no extras — the service re-enters via
-    // its sticky-restart branch and silent token reuse. Best-effort:
-    // background-start restrictions may refuse it (returns false,
-    // logged); the deferred-reauth path remains the fallback. Throttled
-    // to once per 30 s so a dead service cannot spin restarts. The
-    // context comes from init(), which OverlayService.onCreate calls.
-    private fun requestOverlayServiceRestart(): Boolean {
-        val now = System.currentTimeMillis()
-        if (now - lastServiceRestartMs < 30_000L) return false
-        lastServiceRestartMs = now
-        val ctx = appContext() ?: return false
-        return try {
-            val intent = android.content.Intent(ctx, com.assistant.OverlayService::class.java)
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) ctx.startForegroundService(intent) else ctx.startService(intent)
-            RuntimeLogger.log("AGENT: OverlayService restart requested (instance was null)", "AGENT")
-            true
-        } catch (t: Throwable) {
-            RuntimeLogger.log("AGENT: OverlayService restart request failed: ${t.javaClass.simpleName}", "AGENT")
-            false
-        }
-    }
-
-    @Synchronized
     private fun checkCaptureThread() {
         try {
             val f = FrameAssembler.current()
@@ -335,26 +265,13 @@ object RuntimeSelfHealEngine {
                         captureRestartSessionTotal++
                         lastRestartAttemptMs = now
                         totalHeals++
-                        // CAPTUREFIX-1: direct reason call, not reflection.
-                        // The reflection wrapper logged only e.message —
-                        // null for InvocationTargetException — and the
-                        // Boolean hid WHICH false path fired.
-                        val restartReason = try {
-                            com.assistant.OverlayService.restartCaptureWithReason()
+                        val restarted = try {
+                            val cls = Class.forName("com.assistant.OverlayService")
+                            val method = cls.getDeclaredMethod("restartCaptureIfAlive")
+                            (method.invoke(null) as? Boolean) ?: false
                         } catch (e: Throwable) {
-                            "EXCEPTION:${e.javaClass.simpleName}"
-                        }
-                        val restarted = restartReason == "OK"
-                        if (restartReason == "INSTANCE_NULL") {
-                            // Service object gone under the agent: do NOT
-                            // burn the attempt budget on a call that cannot
-                            // succeed — refund the attempt and restart the
-                            // service silently instead.
-                            if (captureRestartAttempts > 0) captureRestartAttempts--
-                            requestOverlayServiceRestart()
-                        }
-                        if (!restarted) {
-                            RuntimeLogger.log("AGENT: restartCapture reason=$restartReason (capture state " + com.assistant.OverlayService.captureState() + ")", "AGENT")
+                            RuntimeLogger.log("AGENT: restartCaptureIfAlive failed: ${e.message}", "AGENT")
+                            false
                         }
                         record(HealEvent(
                             timestamp = fmt.format(Date()),
@@ -362,18 +279,17 @@ object RuntimeSelfHealEngine {
                             detected = "No frame ever assembled (capture=" + com.assistant.vision.CameraProfile.diagnostics() + "). " +
                                 "Attempt #$captureRestartAttempts of 3 (session #$captureRestartSessionTotal).",
                             fix = if (restarted) "RESTART SENT to OverlayService.restartCapture(); awaiting frame resumption for verification." else
-                                "CAPTURE RESTART FAILED — reason=$restartReason, capture state " + com.assistant.OverlayService.captureState() + ".",
+                                "CAPTURE RESTART FAILED — capture state " + com.assistant.OverlayService.captureState() + ".",
                             severity = if (restarted) "INFO" else "CRITICAL"
                         ))
                     } else {
                         // SPLENDOR_P11_D4: heal first, log second. The
                         // auto-heal request used to sit inside the shouldLog()
                         // block, so recovery was throttled by the 5-min log
-                        // dedup. requestAutoHealSilent() is safe to call every
-                        // cycle: OverlayService.autoHealCaptureSilent() has its
-                        // own 15s anti-spam cooldown — and it never launches
-                        // the reauth activity mid-match (CAPTUREFIX-2).
-                        try { com.assistant.OverlayService.requestAutoHealSilent() } catch (_: Throwable) {}
+                        // dedup. requestAutoHeal() is safe to call every
+                        // cycle: OverlayService.autoHealCapture() has its own
+                        // 15s anti-spam cooldown.
+                        try { com.assistant.OverlayService.requestAutoHeal() } catch (_: Throwable) {}
                         // F37-D5: EXHAUSTED used to fire whenever the 30s
                         // throttle blocked a retry — with 0 attempts spent —
                         // and hardcoded "3 attempts failed". Gate it on the
@@ -387,7 +303,7 @@ object RuntimeSelfHealEngine {
                                 timestamp = fmt.format(Date()),
                                 category = "CAPTURE_RESTART_EXHAUSTED",
                                 detected = "No frame ever assembled; $captureRestartAttempts capture restart attempts failed (capture=" + com.assistant.vision.CameraProfile.diagnostics() + ").",
-                                fix = "Auto-heal requested (silent token reuse; reauth deferred to the next non-match break if the token is dead).",
+                                fix = "Auto-heal requested (token reuse if the session is alive, else system consent dialog).",
                                 severity = "CRITICAL"
                             ))
                             // SPLENDOR_P6_RESTART_EXHAUSTED_END
@@ -402,10 +318,8 @@ object RuntimeSelfHealEngine {
                     // started (or died before the first frame): log it, record
                     // it, and attempt auto-heal instead of returning silently.
                     // Throttled to one attempt per 30s; autoHealCapture has its
-                    // own 15s cooldown. restartCaptureWithReason is NOT used
-                    // here: it returns REVOKED / NO_PROJECTION when the
-                    // session is gone — the silent auto-heal is the route
-                    // instead.
+                    // own 15s cooldown. restartCaptureIfAlive is NOT used here:
+                    // it returns false when mediaProjection is null / revoked.
                     // F37-D5: this branch spends no attempt, so it must not
                     // consume the attempt-budget throttle (lastRestartAttemptMs)
                     // — doing so poisoned canRetry and fired a false EXHAUSTED.
@@ -446,16 +360,14 @@ object RuntimeSelfHealEngine {
                     if (now - lastIdleHealMs > 30_000L || lastIdleHealMs == 0L) {
                         lastIdleHealMs = now
                         totalHeals++
-                        // CAPTUREFIX-2: silent auto-heal only — a dead token
-                        // defers reauth; no activity, no prompt mid-match.
-                        try { com.assistant.OverlayService.requestAutoHealSilent() } catch (_: Throwable) {}
+                        try { com.assistant.OverlayService.requestAutoHeal() } catch (_: Throwable) {}
                         val neverStartedCategory = "CAPTURE_" + state.name
                         if (shouldLog(neverStartedCategory, "never_started state=$state")) {
                             record(HealEvent(
                                 timestamp = fmt.format(Date()),
                                 category = neverStartedCategory,
                                 detected = "No frame ever assembled and capture is $state (never started, or died before the first frame). agentAge=${(now - agentStartedMs) / 1000L}s. capture=" + com.assistant.vision.CameraProfile.diagnostics() + ".",
-                                fix = "Auto-heal requested (silent token reuse; reauth deferred to the next non-match break if the token is dead). If the service was restarted without a token, recovery waits for the next non-match break.",
+                                fix = "Auto-heal requested (token reuse if the session is alive, else system consent dialog). If the service was restarted without a token, tap the capture recovery prompt.",
                                 severity = "CRITICAL"
                             ))
                         }
@@ -478,22 +390,14 @@ object RuntimeSelfHealEngine {
             }
 
             val staleMs = now - f.timestampMs
-            // CAPTUREAUTHORITY: per-backend staleness — 5 s on
-            // MediaProjection, 15 s on screencap (~1 fps).
-            val thresholdMs = com.assistant.CaptureAuthority.staleThresholdMs()
-            if (staleMs < thresholdMs) return  // not stale yet
-            // Static screens / DEDUP_SKIP / ForegroundGate stamp SplendorCaptureRecovery
-            // without advancing FrameAssembler.frameId — ImageReader IS alive.
-            if (com.assistant.SplendorCaptureRecovery.lastFrameAgeMs() < thresholdMs) return
+            if (staleMs < 5000L) return  // not stale yet
 
             // Capture IS stale
 
             // ROOT-CAUSE FIX (HealLog 2026-08-25): when the projection is revoked,
-            // the restart path can NEVER succeed (first branch returns
-            // REVOKED). Do not burn the 3-attempt budget on a no-op;
-            // route to silent auto-heal instead — token reuse, and if the
-            // token is dead, reauth defers to the next non-match moment
-            // (CAPTUREFIX-2: no user-visible recovery prompt mid-match).
+            // restartCaptureIfAlive() can NEVER succeed (first branch returns false).
+            // Do not burn the 3-attempt budget on a no-op; escalate to the
+            // user-visible recovery prompt (tap = BAL exemption = fresh token).
             val state = com.assistant.OverlayService.captureState()
             if (state == com.assistant.OverlayService.CaptureState.REVOKED) {
                 if (now - lastIdleHealMs > 30_000L || lastIdleHealMs == 0L) {
@@ -501,18 +405,17 @@ object RuntimeSelfHealEngine {
                     // SPLENDOR_V42_AUTOHEAL_FIX_BEGIN
                     // v2 (2026-10-02): automatic recovery — no manual tap.
                     // 1) token reuse (zero interaction) if the projection session
-                    //    is still alive; 2) otherwise defer reauth to the next
-                    //    non-match moment (CAPTUREFIX-2: no consent dialog
-                    //    mid-match — the old auto-launch is out).
-                    // CAPTUREFIX-2: silent auto-heal only.
-                    try { com.assistant.OverlayService.requestAutoHealSilent() } catch (_: Throwable) {}
+                    //    is still alive; 2) otherwise auto-launch the system
+                    //    consent dialog (one tap — Android 14 requires one
+                    //    consent per capture session; no app can bypass it).
+                    try { com.assistant.OverlayService.requestAutoHeal() } catch (_: Throwable) {}
                     // SPLENDOR_V42_AUTOHEAL_FIX_END
                     if (shouldLog("CAPTURE_REVOKED", "revoked")) {
                         record(HealEvent(
                             timestamp = fmt.format(Date()),
                             category = "CAPTURE_REVOKED",
-                            detected = "MediaProjection revoked; auto-heal triggered (silent token reuse; reauth deferred if the token is dead).",
-                            fix = "Auto-heal (silent): token reuse if session alive, else reauth deferred to the next non-match break.",
+                            detected = "MediaProjection revoked; auto-heal triggered (token reuse or system consent).",
+                            fix = "Auto-heal: token reuse if session alive, else system consent dialog (single tap).",
                             severity = "CRITICAL"
                         ))
                     }
@@ -525,15 +428,14 @@ object RuntimeSelfHealEngine {
                     // Was log-only ("AI Agent handling autonomously") while
                     // doing nothing: same silent no-op class as the f==null
                     // IDLE branch. Attempt auto-heal like the REVOKED branch.
-                    // CAPTUREFIX-2: silent auto-heal only.
-                    try { com.assistant.OverlayService.requestAutoHealSilent() } catch (_: Throwable) {}
+                    try { com.assistant.OverlayService.requestAutoHeal() } catch (_: Throwable) {}
                     // SPLENDOR_P6_STALE_FAILED_AUTOHEAL_END
                     if (shouldLog("CAPTURE_FAILED", "failed")) {
                         record(HealEvent(
                             timestamp = fmt.format(Date()),
                             category = "CAPTURE_FAILED",
                             detected = "MediaProjection setup failed; capture stale with no fresh frame.",
-                            fix = "Auto-heal requested (silent token reuse; reauth deferred to the next non-match break if the token is dead).",
+                            fix = "Auto-heal requested (token reuse if the session is alive, else system consent dialog).",
                             severity = "CRITICAL"
                         ))
                     }
@@ -546,15 +448,14 @@ object RuntimeSelfHealEngine {
                     // Was log-only ("AI Agent handling autonomously") while
                     // doing nothing: same silent no-op class as the f==null
                     // IDLE branch. Attempt auto-heal like the REVOKED branch.
-                    // CAPTUREFIX-2: silent auto-heal only.
-                    try { com.assistant.OverlayService.requestAutoHealSilent() } catch (_: Throwable) {}
+                    try { com.assistant.OverlayService.requestAutoHeal() } catch (_: Throwable) {}
                     // SPLENDOR_P6_STALE_IDLE_AUTOHEAL_END
                     if (shouldLog("CAPTURE_IDLE", "idle")) {
                         record(HealEvent(
                             timestamp = fmt.format(Date()),
                             category = "CAPTURE_IDLE",
                             detected = "MediaProjection idle; capture stale with no fresh frame.",
-                            fix = "Auto-heal requested (silent token reuse; reauth deferred to the next non-match break if the token is dead).",
+                            fix = "Auto-heal requested (token reuse if the session is alive, else system consent dialog).",
                             severity = "WARNING"
                         ))
                     }
@@ -573,49 +474,45 @@ object RuntimeSelfHealEngine {
                 totalHeals++
 
                 // Attempt restart via OverlayService instance
-                // CAPTUREFIX-1: direct reason call (see the f==null branch
-                // above). This path is valid only while the existing
-                // MediaProjection session is still alive. Callback.onStop()
-                // now marks the projection revoked and starts silent
-                // recovery instead.
-                val restartReason = try {
-                    com.assistant.OverlayService.restartCaptureWithReason()
+                val restarted = try {
+                    // This path is valid only while the existing MediaProjection
+                    // session is still alive. Callback.onStop() now marks the
+                    // projection revoked and starts fresh authorization instead.
+                    val cls = Class.forName("com.assistant.OverlayService")
+                    val method = cls.getDeclaredMethod("restartCaptureIfAlive")
+                    (method.invoke(null) as? Boolean) ?: false
                 } catch (e: Throwable) {
-                    "EXCEPTION:${e.javaClass.simpleName}"
-                }
-                val restarted = restartReason == "OK"
-                if (restartReason == "INSTANCE_NULL") {
-                    if (captureRestartAttempts > 0) captureRestartAttempts--
-                    requestOverlayServiceRestart()
-                }
-                if (!restarted) {
                     RuntimeLogger.log(
-                        "AGENT: restartCapture reason=$restartReason (capture state " + com.assistant.OverlayService.captureState() + ")",
+                        "AGENT: restartCaptureIfAlive failed: ${e.message}",
                         "AGENT"
                     )
+                    false
                 }
 
                 record(HealEvent(
                     timestamp = fmt.format(Date()),
                     category = "CAPTURE_RESTART",
                     detected = "ImageReader capture thread STALE for ${staleMs / 1000}s. " +
-                        "Suspected cause (UNVERIFIED hypothesis — no kill count is tracked): HyperOS may have silently killed media projection. " +
+                        "Root cause: HyperOS silent kill of media projection (unverified hypothesis — no kill count is tracked). " +
                         "decisions counter frozen at frameId=${f.frameId}. " +
                         "Attempt #$captureRestartAttempts of 3 (session #$captureRestartSessionTotal).",
                     fix = if (restarted) "RESTART SENT to OverlayService.restartCapture(); awaiting frame resumption for verification." else
-                        "CAPTURE RESTART FAILED — reason=$restartReason, capture state " + com.assistant.OverlayService.captureState() + ". " +
-                        "Silent recovery continues (token reuse; reauth only at a non-match break).",
+                        "CAPTURE RESTART FAILED because the current projection may be " +
+                        "invalid or revoked. OverlayService remains the recovery owner. " +
+                        "If MediaProjection.onStop() fired, fresh user authorization " +
+                        "is required; the old projection token cannot be reused.",
                     severity = if (restarted) "INFO" else "CRITICAL"
                 ))
 
-                if (!restarted && restartReason != "INSTANCE_NULL") {
+                if (!restarted) {
                     printCodeFix("CAPTURE_THREAD_DEATH",
-                        "Capture stale; restart reason=$restartReason.\n" +
+                        "HyperOS kills media projection after long sessions.\n" +
                         "The ImageReader stops delivering frames silently.\n" +
                         "PERMANENT FIX OPTIONS:\n" +
-                        "1. Silent token reuse from the process-level token store (no user tap); reauth only at a non-match break.\n" +
+                        "1. In OverlayService.MediaProjection.Callback.onStop():\n" +
+                        "   Instead of stopSelf(), call restartCapture() then re-request projection.\n" +
                         "2. Add KeepAlive periodic dummy capture every 60s to prevent OS timeout.\n" +
-                        "3. Register FOREGROUND_SERVICE_TYPE=mediaProjection in manifest (already present — manifest :114).\n" +
+                        "3. Register FOREGROUND_SERVICE_TYPE=mediaProjection in manifest.\n" +
                         "APPLY: Check app/src/main/AndroidManifest.xml for foregroundServiceType."
                     )
                 }
@@ -625,7 +522,7 @@ object RuntimeSelfHealEngine {
                     category = "CAPTURE_STALE",
                     detected = "Capture stale ${staleMs / 1000}s. Restart attempts: $captureRestartAttempts/3.",
                     fix = if (captureRestartAttempts >= 3)
-                        "Max restart attempts reached. Reauth is deferred to the next non-match break (no popup mid-match); no automatic force-stop exists."
+                        "Max restart attempts reached. If still frozen, re-grant MediaProjection via the capture recovery prompt; no automatic force-stop exists."
                         else "Next restart attempt in ${(30_000L - (System.currentTimeMillis() - lastRestartAttemptMs)) / 1000}s.",
                     severity = "CRITICAL"
                 ))
@@ -652,11 +549,10 @@ object RuntimeSelfHealEngine {
     private fun checkBusSignals(warmed: Boolean) {
         if (!warmed) return
         try {
-            // LIGHTWEIGHT-2D: MainProcessBusMirror deleted with
-            // PerformanceTelemetryRegistry — no :survival signal can
-            // reach this process's bus copy anymore, so the bus stays
-            // UNKNOWN and the allUnknown report below will fire.
-            // Report-only (SPLENDOR_P11_D3): no heal is counted.
+            // N3 (f58): mirror the :survival-published signals into this
+            // process's bus copy before judging it — without this the
+            // check below could never clear (see MainProcessBusMirror).
+            MainProcessBusMirror.mirrorIfDue()
             val bus = AdapterSignalBus
             val allUnknown = bus.netWindow == "UNKNOWN" && bus.lagVerdict == "UNKNOWN" &&
                     bus.stutterState == "UNKNOWN" && bus.memoryTier == "UNKNOWN"
@@ -695,46 +591,15 @@ object RuntimeSelfHealEngine {
 
     private fun checkLoadShed() {
         try {
-            // #160 (manual boost): the trim the purge never delivered.
-            // The old HEAVY>20 s purge killed OTHER processes — an empty
-            // set on this phone, so it freed 0 MB three times in v300
-            // (and #115 removed the call). The pressure is the overlay's
-            // OWN PSS, so the trim frees the overlay's own retained
-            // caches via NonEssentialCacheEvictor (pooled OCR snapshots
-            // + queued routine log lines — no gameplay reader touches
-            // either; the evictor's own allow-list proves it). One trim
-            // per tap, applied on this heal cycle (<= ~5 s after the
-            // tap — the safe window, never on the UI thread); the
-            // evictor's own 60 s floor throttles repeat taps. The freed
-            // total is small by design and the log line says the number.
-            // LIGHTWEIGHT-2D: ManualBoost rewired — the trim ran only on
-            // a user boost tap, and the boost is inert now. Never trim.
-            if (false) {
-                val report = try { NonEssentialCacheEvictor.evictIfDue() } catch (_: Throwable) { null }
-                if (report != null) {
-                    try { RuntimeLogger.log("MANUAL_BOOST trim applied at next heal cycle: ${NonEssentialCacheEvictor.logLine(report)}", "MANUAL_BOOST") } catch (_: Throwable) {}
-                    try { System.gc() } catch (_: Throwable) {}
-                } else {
-                    try { RuntimeLogger.log("MANUAL_BOOST trim skipped: evictor 60 s floor (a trim ran <60 s ago)", "MANUAL_BOOST") } catch (_: Throwable) {}
-                }
-            }
-            // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted — no
-            // shed signal exists anymore. "NONE" is the registry's own
-            // no-file default; HEAVY can never fire now, so the block
-            // below never runs (it only ever logged the event).
-            val shed = "NONE"
+            val shed = PerformanceTelemetryRegistry.currentLoadShed()
             if (shed == "HEAVY") {
                 if (heavySinceMs == 0L) heavySinceMs = System.currentTimeMillis()
                 val heavyMs = System.currentTimeMillis() - heavySinceMs
                 if (heavyMs > 20_000L && shouldLog("LOAD_SHED_HEAVY", "heavy=${heavyMs/1000}s")) {
-                    // #115: the HEAVY>20 s purge is REMOVED. It fired 3x in
-                    // v300 and freed 0 MB every time (821->821, 502->502,
-                    // 522->522, killed 0) — there is nothing eligible for
-                    // it to kill in-app, so the call is deleted, not
-                    // retuned. The HEAVY event is still recorded below,
-                    // with honest text. AggressiveMemoryHoarding stays in
-                    // the repo (zero callers again) — deleting the object
-                    // is a separate piece, not this one.
+                    // SPLENDOR_P12_T4_PURGE: AggressiveMemoryHoarding.executePurge
+                    // existed with zero callers while HEAVY only logged. Run
+                    // it (its own 60s cooldown is the spam guard).
+                    try { appContext()?.let { com.assistant.AggressiveMemoryHoarding.executePurge(it) } } catch (_: Throwable) {}
                     val lag = AdapterSignalBus.lagVerdict
                     val stutter = AdapterSignalBus.stutterState
                     val cause = when {
@@ -746,8 +611,7 @@ object RuntimeSelfHealEngine {
                         timestamp = fmt.format(Date()),
                         category = "LOAD_SHED_HEAVY",
                         detected = "LoadShedGovernor HEAVY for ${heavyMs / 1000}s. $cause. " +
-                            "No gameplay engine is throttled by the shed — it sheds capture rate only " +
-                            "(capped 33 ms in-game); the HEAVY>20 s purge was removed after freeing 0 MB in v300.",
+                            "ALL gameplay engines severely throttled.",
                         fix = "Cannot force-release. Admin fixes:\n" +
                             "  lag.shed.arm_polls: raise 4 → 8 (slower to arm)\n" +
                             "  stutter.forensics.seizure_ms: raise 150 → 250ms\n" +
@@ -856,7 +720,7 @@ object RuntimeSelfHealEngine {
                             "(VISION_BUSY_SKIP) and dropping every frame before onFrame. " +
                             "See the capture check result for which. Decision exits: ${decisionExitCounters()}",
                         fix = "AGENT will attempt capture restart. If max attempts reached: " +
-                            "reauth is deferred to the next non-match break (no popup mid-match); no automatic force-stop exists.",
+                            "re-grant MediaProjection via the capture recovery prompt; no automatic force-stop exists.",
                         severity = "CRITICAL"
                     ))
                     RuntimeLogger.log("AGENT CRITICAL LOOP_FROZEN at $decisions — triggering capture check. Decision exits: ${decisionExitCounters()}", "AGENT")
@@ -1070,40 +934,6 @@ object RuntimeSelfHealEngine {
     // ─────────────────────────────────────────────────────────────────────
     // File + memory logging
     // ─────────────────────────────────────────────────────────────────────
-    // LOGGING-STOP (a): the HealLog write used to run synchronously on the
-    // calling (agent) thread — a stalled disk write stalled the agent.
-    // Heal events now post to a single-thread executor, same pattern as
-    // the field log (256-deep queue, drop-counting rejection handler).
-    private val healLogDropped = java.util.concurrent.atomic.AtomicLong()
-    fun healLogDroppedCount(): Long = healLogDropped.get()
-
-    private val healLogExecutor = java.util.concurrent.ThreadPoolExecutor(
-        1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
-        java.util.concurrent.ArrayBlockingQueue<Runnable>(256),
-        java.util.concurrent.ThreadFactory { r -> Thread(r, "HealLogIO").apply { isDaemon = true } },
-        java.util.concurrent.RejectedExecutionHandler { _, _ ->
-            val total = healLogDropped.incrementAndGet()
-            try { android.util.Log.w("RuntimeSelfHealEngine", "heal log write dropped (queue full); total dropped=$total") } catch (_: Throwable) {}
-        }
-    )
-
-    // AGENT PROMOTION (piece 1): public HealLog entry point for
-    // InAppAgentCore repairs/audits. Same async write path as record()
-    // (HealLogIO executor); deliberately NOT gated by shouldLog() — each
-    // agent repair/audit is a distinct event and must appear exactly
-    // once, not at most once per 5 min per category.
-    fun recordAgentHeal(category: String, detected: String, fix: String, severity: String = "INFO") {
-        val ev = HealEvent(
-            timestamp = fmt.format(Date()),
-            category = category,
-            detected = detected,
-            fix = fix,
-            severity = severity,
-            source = "InAppAgentCore"
-        )
-        record(ev)
-    }
-
     private fun record(ev: HealEvent) {
         // SPLENDOR_P12_T4_SOURCE: writeToFile() used to call currentLocation()
         // itself, so every HealEvent SOURCE pointed at the writer, never the
@@ -1112,7 +942,7 @@ object RuntimeSelfHealEngine {
         val sourced = if (ev.source.isEmpty()) ev.copy(source = CrashForensics.currentLocation()) else ev
         healEvents.add(sourced)
         while (healEvents.size > 100) try { healEvents.removeAt(0) } catch (_: Throwable) {}
-        healLogExecutor.execute { try { writeToFile(sourced) } catch (_: Throwable) {} }
+        writeToFile(sourced)
         try {
             // F37-D11: the old .take(120) cut every CRITICAL line
             // mid-word (COLLECT_STALL "80" for 800, "43" for 4378). The
@@ -1162,9 +992,7 @@ object RuntimeSelfHealEngine {
             val decisions = (snap["decisions"] as? Long) ?: 0L
             val routed = (snap["routed"] as? Long) ?: 0L
             val dispatchPct = if (decisions > 0) routed * 100L / decisions else 0L
-            // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted —
-            // no shed signal exists anymore; "?" is the old catch default.
-            val shed = "?"
+            val shed = try { PerformanceTelemetryRegistry.currentLoadShed() } catch (_: Throwable) { "?" }
             val fg = try { VisionTrust.isGameForeground() } catch (_: Throwable) { false }
             val agentAge = agentAgeMs() / 1000L
             buildString {

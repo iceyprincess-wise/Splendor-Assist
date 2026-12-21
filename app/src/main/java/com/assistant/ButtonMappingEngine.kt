@@ -108,112 +108,20 @@ object ButtonMappingEngine {
     const val TRAINED_JOY_NX = 0.182f
     const val TRAINED_JOY_NY = 0.648f
 
-    val antiLatency = com.assistant.latency.EngineAntiLatency(
-        engineName = "ButtonMappingEngine",
-        maxFrameAgeMs = 150L,
-        maxComputeBudgetMs = 1f
-    )
-
-    /** Live dynamically detected button/joystick geometry (normalized landscape coords). */
-    data class DynamicControlGeometry(
-        val nx: Float,
-        val ny: Float,
-        val radiusNorm: Float = 0f,
-        val outerHaloNorm: Float = 0f,
-        val confidence: Float = 0f,
-        val updatedAtMs: Long = 0L
-    )
-
-    private const val DYNAMIC_MIN_CONFIDENCE = 0.55f
-    private val dynamicControls = java.util.concurrent.ConcurrentHashMap<Button, DynamicControlGeometry>()
-
-    fun updateDynamicButton(
-        button: Button,
-        nx: Float,
-        ny: Float,
-        radiusNorm: Float = 0f,
-        confidence: Float = 0.85f,
-        nowMs: Long = System.currentTimeMillis()
-    ) {
-        if (!nx.isFinite() || !ny.isFinite() || nx !in 0.50f..0.98f || ny !in 0.30f..0.97f) return
-        val prev = dynamicControls[button]
-        // Smooth EMA update when close to previous detection; snap immediately on confirmed relocation.
-        val jump = if (prev != null) kotlin.math.hypot((nx - prev.nx).toDouble(), (ny - prev.ny).toDouble()).toFloat() else 1f
-        val alpha = if (prev == null || jump > 0.045f) 1.0f else 0.35f
-        val nextNx = if (prev == null) nx else prev.nx * (1f - alpha) + nx * alpha
-        val nextNy = if (prev == null) ny else prev.ny * (1f - alpha) + ny * alpha
-        val nextR = if (radiusNorm > 0f && radiusNorm.isFinite()) {
-            if (prev == null || prev.radiusNorm <= 0f) radiusNorm else prev.radiusNorm * 0.7f + radiusNorm * 0.3f
-        } else prev?.radiusNorm ?: 0f
-        dynamicControls[button] = DynamicControlGeometry(
-            nx = nextNx.coerceIn(0.50f, 0.98f),
-            ny = nextNy.coerceIn(0.30f, 0.97f),
-            radiusNorm = nextR,
-            outerHaloNorm = prev?.outerHaloNorm ?: 0f,
-            confidence = confidence.coerceIn(0f, 1f),
-            updatedAtMs = nowMs
-        )
-    }
-
-    fun updateDynamicJoystick(
-        nx: Float,
-        ny: Float,
-        radiusNorm: Float = 0f,
-        outerHaloNorm: Float = 0f,
-        confidence: Float = 0.85f,
-        nowMs: Long = System.currentTimeMillis()
-    ) {
-        // Strict lower-left ergonomic control quadrant: never allow upper-left pitch/banners (y < 0.46) to hijack joystick.
-        if (!nx.isFinite() || !ny.isFinite() || nx !in 0.06f..0.44f || ny !in 0.46f..0.95f) return
-        val prev = dynamicControls[Button.JOYSTICK]
-        val jump = if (prev != null) kotlin.math.hypot((nx - prev.nx).toDouble(), (ny - prev.ny).toDouble()).toFloat() else 1f
-        val alpha = if (prev == null || jump > 0.05f) 1.0f else 0.30f
-        val nextNx = if (prev == null) nx else prev.nx * (1f - alpha) + nx * alpha
-        val nextNy = if (prev == null) ny else prev.ny * (1f - alpha) + ny * alpha
-        val nextR = if (radiusNorm > 0f && radiusNorm.isFinite()) radiusNorm else prev?.radiusNorm ?: 0f
-        val nextHalo = if (outerHaloNorm > 0f && outerHaloNorm.isFinite()) {
-            if (prev == null || prev.outerHaloNorm <= 0f) outerHaloNorm else prev.outerHaloNorm * 0.65f + outerHaloNorm * 0.35f
-        } else prev?.outerHaloNorm ?: 0f
-        dynamicControls[Button.JOYSTICK] = DynamicControlGeometry(
-            nx = nextNx.coerceIn(0.06f, 0.44f),
-            ny = nextNy.coerceIn(0.46f, 0.95f),
-            radiusNorm = nextR,
-            outerHaloNorm = nextHalo,
-            confidence = confidence.coerceIn(0f, 1f),
-            updatedAtMs = nowMs
-        )
-    }
-
-    fun dynamicState(button: Button): DynamicControlGeometry? = dynamicControls[button]
-
-    fun clearDynamic() {
-        dynamicControls.clear()
-    }
-
     fun measured(button: Button): MeasuredButton =
         BUTTONS.first { it.button == button }
 
     /**
      * Centre of [button] in capture-normalized coords for [orientation].
-     * Consults live dynamically detected geometry first so user button relocations
-     * and Narrow/Medium/Wide joystick adjustments apply automatically across the app.
+     * LANDSCAPE reuses the source-normalized values (same aspect).
+     * Portrait applies the rotation: CW (1-ny, nx), CCW (ny, 1-nx).
      */
     fun center(button: Button, orientation: Orientation): Pair<Float, Float> {
-        val dyn = dynamicControls[button]
-        val nx: Float
-        val ny: Float
-        if (dyn != null && dyn.confidence >= DYNAMIC_MIN_CONFIDENCE) {
-            nx = dyn.nx
-            ny = dyn.ny
-        } else {
-            val m = measured(button)
-            nx = m.nx
-            ny = m.ny
-        }
+        val m = measured(button)
         return when (orientation) {
-            Orientation.LANDSCAPE -> Pair(nx, ny)
-            Orientation.PORTRAIT_CW -> Pair(1f - ny, nx)
-            Orientation.PORTRAIT_CCW -> Pair(ny, 1f - nx)
+            Orientation.LANDSCAPE -> Pair(m.nx, m.ny)
+            Orientation.PORTRAIT_CW -> Pair(1f - m.ny, m.nx)
+            Orientation.PORTRAIT_CCW -> Pair(m.ny, 1f - m.nx)
         }
     }
 
@@ -224,34 +132,66 @@ object ButtonMappingEngine {
     @Volatile
     private var probeOutcome: JoystickProbeOutcome = JoystickProbeOutcome.UNDECIDED
 
-    /** Test hook / probe reset: clears recorded verdict and dynamic geometry. */
+    /** Test hook / probe reset: clears a recorded verdict. No production caller uses it. */
     fun resetProbe() {
         probeOutcome = JoystickProbeOutcome.UNDECIDED
-        dynamicControls.clear()
     }
 
     fun probeOutcome(): JoystickProbeOutcome = probeOutcome
 
+    /**
+     * The trained anchor expressed in [orientation] space. The anchor is
+     * a landscape-normalized point (PLAN.md cross-check: its source px
+     * are (291, 466.6)); portrait applies the same rotation as [center].
+     * The Q-N6-1 probe is a LANDSCAPE probe — portrait candidates are
+     * supplied for completeness, not as a probe verdict.
+     */
     fun anchorCenter(orientation: Orientation): Pair<Float, Float> = when (orientation) {
         Orientation.LANDSCAPE -> Pair(TRAINED_JOY_NX, TRAINED_JOY_NY)
         Orientation.PORTRAIT_CW -> Pair(1f - TRAINED_JOY_NY, TRAINED_JOY_NX)
         Orientation.PORTRAIT_CCW -> Pair(TRAINED_JOY_NY, 1f - TRAINED_JOY_NX)
     }
 
+    /**
+     * The two joystick candidates for [orientation], in capture-normalized
+     * coords: first the trained ANCHOR, second the MEASURED centre. The
+     * on-device probe (Q-N6-1) dispatches a test gesture at each and
+     * records which y the game responds to via [recordProbeOutcome].
+     * The probe execution itself needs Ed on the device — this engine
+     * only supplies the candidates and records the verdict.
+     */
     fun probeCandidates(orientation: Orientation): Pair<Pair<Float, Float>, Pair<Float, Float>> =
         Pair(anchorCenter(orientation), center(Button.JOYSTICK, orientation))
 
+    /**
+     * Records the Q-N6-1 verdict: [useMeasured] true when the game
+     * responded to the measured centre, false when it responded to the
+     * anchor (or to neither — the anchor stays live either way).
+     */
     fun recordProbeOutcome(useMeasured: Boolean) {
         probeOutcome = if (useMeasured) JoystickProbeOutcome.MEASURED else JoystickProbeOutcome.ANCHOR
     }
 
+    /**
+     * The live joystick centre for [orientation].
+     *
+     * RC1 fix (2026-11-24): the trained anchor is PROVEN wrong in
+     * landscape (52 source px above the measured centre, on the
+     * joystick's top edge), so an UNDECIDED probe now defaults to the
+     * MEASURED centre in landscape — dispatch from the true centre.
+     * An explicit verdict still wins: ANCHOR restores the anchor
+     * (the revert path), MEASURED keeps the measured centre.
+     * Portrait keeps the anchor while UNDECIDED: the rotation is
+     * unknown, so the measured centre cannot be trusted there.
+     * No probe verdict is fabricated here — the default changed,
+     * the verdict mechanism is untouched.
+     */
     fun resolvedJoystickCenter(orientation: Orientation): Pair<Float, Float> =
         when (probeOutcome) {
             JoystickProbeOutcome.ANCHOR -> anchorCenter(orientation)
             JoystickProbeOutcome.MEASURED -> center(Button.JOYSTICK, orientation)
             JoystickProbeOutcome.UNDECIDED ->
-                if (orientation == Orientation.LANDSCAPE || dynamicControls[Button.JOYSTICK]?.confidence?.let { it >= DYNAMIC_MIN_CONFIDENCE } == true) {
-                    center(Button.JOYSTICK, orientation)
-                } else anchorCenter(orientation)
+                if (orientation == Orientation.LANDSCAPE) center(Button.JOYSTICK, orientation)
+                else anchorCenter(orientation)
         }
 }

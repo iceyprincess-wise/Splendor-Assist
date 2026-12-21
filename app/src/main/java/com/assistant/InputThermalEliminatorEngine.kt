@@ -67,7 +67,6 @@ import com.assistant.diagnostic.RuntimeLogger
 
 
 object InputThermalEliminatorEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "InputThermalEliminatorEngine")
 
     @Volatile private var running = false
     @Volatile var thermalStatus = "UNKNOWN"; private set
@@ -123,13 +122,13 @@ object InputThermalEliminatorEngine {
                         // thermal state change, so 0L on both branches.
                         if (status == "MODERATE" || status == "SEVERE" || status == "CRITICAL" || status == "EMERGENCY" || status == "SHUTDOWN") {
                             AdapterSignalBus.publishInput("THERMAL_THROTTLE_ACTIVE", 0L)
-                            // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted —
-                            // the publishDeviceInput mirror is gone with it.
+                            // U2 (item 26, g54a): cross-process copy for the mirror.
+                            try { com.assistant.diagnostic.registry.PerformanceTelemetryRegistry.publishDeviceInput("THERMAL_THROTTLE_ACTIVE") } catch (_: Throwable) {}
                             RuntimeLogger.log("THERMAL THROTTLE DETECTED: $status — Signaling Queen Bee for Survival Mode", "INPUT")
                         } else {
                             AdapterSignalBus.publishInput("THERMAL_THROTTLE_CLEAR", 0L)
-                            // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted —
-                            // the publishDeviceInput mirror is gone with it.
+                            // U2 (item 26, g54a): clear the mirrored value too.
+                            try { com.assistant.diagnostic.registry.PerformanceTelemetryRegistry.publishDeviceInput("THERMAL_THROTTLE_CLEAR") } catch (_: Throwable) {}
                             RuntimeLogger.log("THERMAL THROTTLE CLEARED: $status — Restoring full performance", "INPUT")
                         }
                     }

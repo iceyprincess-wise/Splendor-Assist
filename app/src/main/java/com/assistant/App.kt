@@ -4,6 +4,7 @@ package com.assistant
 
 import com.assistant.storage.SplendorStorageRoot
 import com.assistant.diagnostic.RuntimeLogger
+import com.assistant.diagnostic.LogMirror
 import com.assistant.execution.DispatchBounds
 import android.content.ComponentCallbacks2
 import android.content.Context
@@ -16,6 +17,21 @@ class App : Application() {
         // FIX #5: Centralized process role suffixes to prevent silent role drift
         const val ROLE_SUFFIX_SURVIVAL = ":survival"
         const val ROLE_SUFFIX_TELEMETRY = ":telemetry"
+    }
+
+    private fun installF47CrashMirror() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            try {
+                val trace = java.io.StringWriter().also { writer ->
+                    error.printStackTrace(java.io.PrintWriter(writer))
+                }.toString()
+                LogMirror.mirrorCrashAndWait("F47CRASH", "F47CRASH\n$trace")
+            } catch (_: Throwable) {
+                // Crash reporting is best-effort and must not replace the process failure.
+            }
+            try { previous?.uncaughtException(thread, error) } catch (_: Throwable) {}
+        }
     }
 
     private fun getCurrentProcessName(): String {
@@ -44,17 +60,6 @@ class App : Application() {
         }
     }
 
-    // PULSE-OS: available RAM in MB for the trim callback (rare event
-    // only — never on the hot path). -1L when unreadable.
-    private fun memoryAvailMb(): Long {
-        return try {
-            val am = getSystemService(android.app.ActivityManager::class.java)
-            val info = android.app.ActivityManager.MemoryInfo()
-            am?.getMemoryInfo(info)
-            info.availMem / (1024L * 1024L)
-        } catch (_: Throwable) { -1L }
-    }
-
     override fun onCreate() {
         super.onCreate()
         // LOGFOLDER fresh-install reset: retain the application context
@@ -64,76 +69,25 @@ class App : Application() {
         // uninstall and never restores from backup) and recreate it
         // empty. Runs before any storage use; fail-open inside.
         SplendorStorageRoot.attach(this)
+        // No65-D10: LogMirror.init() takes no Context any more.
+        LogMirror.init()
         GlobalCrashHandler.install(this)
-        ShizukuShellExecutor.registerListeners()
         OverrideStore.initialize(this)
         EngineCreditStore.initialize(this)
-        // NEXT-FIX (2026-11-29): one-time slot training — load the
-        // persisted trained slots (if any) before the first frame.
-        try { com.assistant.ControlMappingTrainer.initialize(this) } catch (_: Throwable) { }
+        installF47CrashMirror()
         registerComponentCallbacks(object : ComponentCallbacks2 {
+            override fun onTrimMemory(level: Int) = DiagnosticSamplers.onTrimMemory(level)
+            @Suppress("DEPRECATION")
+            override fun onLowMemory() = DiagnosticSamplers.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
             override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {}
-            // PULSE-OS: free OS memory push (main process only — the
-            // getCurrentProcessName check below; :survival registers its
-            // own copy but the guard drops it there). Zero polling
-            // threads; the trim callback only fires on real OS pressure.
-            // Also re-connects the main copy of MemoryCaptureGateEngine
-            // (its captureThrottle was stuck 0 with no caller in main).
-            // PULSE-FIX P0-1: ONLY the RUNNING levels are memory
-            // pressure — 5 RUNNING_MODERATE, 10 RUNNING_LOW,
-            // 15 RUNNING_CRITICAL. UI_HIDDEN (20) fires every time the
-            // UI goes behind eFootball and is NOT pressure; 40/60/80
-            // are background levels, also not pressure. Ignoring them
-            // is load-bearing: Android never fires a callback to report
-            // recovery, so treating 20 as CRITICAL latched
-            // MEMORY_CRITICAL + captureThrottle=3 (ball-only vision)
-            // for the whole session. Level 5 unlatches the gate with
-            // "HEALTHY" (MemoryCaptureGateEngine maps it to throttle 0).
-            override fun onTrimMemory(level: Int) {
-                try {
-                    if (getCurrentProcessName() != packageName) return
-                    when (level) {
-                        5 -> {
-                            RuntimePulseEngine.onMemoryTrim(level)
-                            MemoryCaptureGateEngine.onTierChange("HEALTHY", memoryAvailMb())
-                        }
-                        10 -> {
-                            RuntimePulseEngine.onMemoryTrim(level)
-                            MemoryCaptureGateEngine.onTierChange("PRESSURE", memoryAvailMb())
-                            try { NonEssentialCacheEvictor.evictIfDue() } catch (_: Throwable) { }
-                            try { OverlayService.shedMemoryLoad(RuntimePulseEngine.MEMORY_PRESSURE) } catch (_: Throwable) { }
-                        }
-                        15 -> {
-                            RuntimePulseEngine.onMemoryTrim(level)
-                            MemoryCaptureGateEngine.onTierChange("CRITICAL", memoryAvailMb())
-                            try { NonEssentialCacheEvictor.evict() } catch (_: Throwable) { }
-                            try { OverlayService.shedMemoryLoad(RuntimePulseEngine.MEMORY_CRITICAL) } catch (_: Throwable) { }
-                            try { RuntimeLogger.flushAll(150L) } catch (_: Throwable) { }
-                        }
-                        else -> { /* 20 UI_HIDDEN, 40/60/80: not pressure, ignore */ }
-                    }
-                } catch (_: Throwable) { }
-            }
-            override fun onLowMemory() {
-                try {
-                    if (getCurrentProcessName() != packageName) return
-                    RuntimePulseEngine.onLowMemory()
-                    MemoryCaptureGateEngine.onTierChange("CRITICAL", memoryAvailMb())
-                    try { NonEssentialCacheEvictor.evict() } catch (_: Throwable) { }
-                    try { OverlayService.shedMemoryLoad(RuntimePulseEngine.MEMORY_CRITICAL) } catch (_: Throwable) { }
-                    try { RuntimeLogger.flushAll(150L) } catch (_: Throwable) { }
-                } catch (_: Throwable) { }
-            }
         })
+        DiagnosticSamplers.start(this)
+        try { CrashForensics.install() } catch (t: Throwable) { android.util.Log.e("App", "CrashForensics.install failed, no crash forensics this session", t) }
+
         val currentProcess = getCurrentProcessName()
         val isMainProcess = currentProcess == packageName
+        // FIX #5: Use centralized constants to prevent silent role drift
         val isBackgroundProcess = currentProcess.endsWith(ROLE_SUFFIX_SURVIVAL) || currentProcess.endsWith(ROLE_SUFFIX_TELEMETRY)
-
-        if (isMainProcess) {
-            try { CrashForensics.install() } catch (t: Throwable) { android.util.Log.e("App", "CrashForensics.install failed, no crash forensics this session", t) }
-            // Load libsplendor_native.so ONLY in main process (never :survival — saves ~13MB PSS).
-            try { NativeBridge.nativeSetCrashLogPath(java.io.File(filesDir, "native_sig_crash.txt").absolutePath) } catch (_: Throwable) { }
-        }
 
         // FIX #2: Capture storage initialization result to detect degraded bootstrap state
         val storageReady = SplendorStorageRoot.initialize()
@@ -141,15 +95,6 @@ class App : Application() {
             faultSafe("SplendorStorageRoot", "External storage unavailable. Degraded bootstrap state.")
         }
 
-        // GRACE STALE-SCORE FIX: a new session starts with no match state
-        // known. MatchStateEngine.reset() had zero callers, so the previous
-        // match's latched score/minute survived in this process singleton
-        // until OCR overwrote it. Reset BEFORE initialize() writes the
-        // SESSION START line, so the session marker and the clean state
-        // agree. In-session 60 s latch, Manual Match bypass, FULLTIME and
-        // forgotten-ON behaviour are all unchanged.
-        try { MatchStateEngine.reset() } catch (_: Throwable) { }
-        try { GamePlanGate.reset() } catch (_: Throwable) { }
         RuntimeLogger.initialize(this)
 
         // L15 (batch 1): restore the persisted VisionConfiguration
@@ -181,6 +126,26 @@ class App : Application() {
             logSafe("JOY_ORIGIN verdict=${ButtonMappingEngine.probeOutcome()} source=pref", "TRAINER")
         } catch (_: Throwable) { }
 
+        // Queue item 21 (v3 TFLite detector): initialise the trained
+        // detector on a background thread — initialize() reads the 80 MB
+        // model file and must never block onCreate. Main process only:
+        // :survival / :telemetry run no vision, so loading the model
+        // there would waste memory on a 4 GB phone. Runs after
+        // SplendorStorageRoot.initialize() (file-first needs the storage
+        // root) and after VisionConfigurationEngine.restore() above.
+        // File-first side-load (/sdcard/Splendor-Assist/
+        // splendor_detector.tflite, SHA-pinned v3); with no file present
+        // the engine stays MISSING_MODEL and behaviour is identical to
+        // today. The async inference loop starts only after a successful
+        // load (inside initialize()).
+        if (isMainProcess) {
+            try {
+                Thread({
+                    try { TrainedDetectionEngine.initialize(applicationContext) } catch (_: Throwable) { }
+                }, "tflite-init").start()
+            } catch (_: Throwable) { }
+        }
+
         // Domain Backup Generator: Forces class loading for all 216+ engine objects
         // and verifies SMART_ASSIST (90) and STUTTER (80) execution sources.
         // FIX #1: Removed duplicate RuntimeLogger.reconcileExpired() since initialize() already calls it
@@ -188,33 +153,36 @@ class App : Application() {
         // GlobalCrashHandler must be installed everywhere to catch process-wide crashes
 
         if (isMainProcess) {
-            // PULSE-OS: free OS thermal push (main process only, once).
-            // Zero polling threads — replaces any polling thermal read.
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                try {
-                    val pm = getSystemService(android.os.PowerManager::class.java)
-                    pm?.addThermalStatusListener { status ->
-                        try { RuntimePulseEngine.onThermalStatus(status) } catch (_: Throwable) { }
-                    }
-                } catch (_: Throwable) { }
-            }
             DeathWatch.install(this)
-            com.assistant.diagnostic.EngineLogger.start()
+            com.assistant.diagnostic.TruthLogcatEngine.start()
             com.assistant.controlroom.ControlRoomBootstrap.initialize()
             com.assistant.controlroom.AdapterControlRoomSync.start(this)
 
             // SPLENDOR_P7_APP_START_BEGIN
-            // PHASE-3-CUT-1: FilterEngine.start() removed — display-only.
-            // FILTERENGINE TOTAL REMOVAL (Dec 10): the engine file is
-            // deleted and its sole reader (DashboardInjector.kt:178)
-            // removed with it. Score was hardcoded 100, telemetryMissing
-            // pinned true, multiplier pinned 1.0; SpeedCompensation-
-            // Contributor reads fixed 1.0f. The filter report.txt
-            // stops being written — expected.
-            // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted — the
-            // registry initialize call is gone with it.
+            // Task 2B: start FilterEngine here, in the main process, not
+            // from the frame-gated BoosterIgnition path. App.onCreate runs
+            // on every process start, so after a restart FilterEngine runs
+            // even when no capture frame ever arrives (the old sole start
+            // path lived inside OverlayService's per-frame block). The
+            // :survival process must NOT start one: App.onCreate runs
+            // there too, and two FilterEngines would interleave writes to
+            // the same report file. Registry initialize first: without it
+            // the file fallbacks (currentNet / currentLoadShed /
+            // currentDeviceState) can never resolve their files in this
+            // process and every read stays at its UNKNOWN default (2A-b).
+            try {
+                com.assistant.diagnostic.registry.PerformanceTelemetryRegistry.initialize(applicationContext)
+            } catch (t: Throwable) {
+                logSafe("App.onCreate: PerformanceTelemetryRegistry init failed: ${t.message}", "BOOT")
+            }
+            try {
+                com.assistant.diagnostic.FilterEngine.start()
+                logSafe("App.onCreate: FilterEngine started (main process)", "BOOT")
+            } catch (t: Throwable) {
+                faultSafe("FilterEngine.start", "${t.javaClass.simpleName}: ${t.message ?: "unknown"}")
+            }
             // D31-5: start the adapter recovery engine here, in the main
-            // process only - same reason as the deleted FilterEngine block was:
+            // process only, next to FilterEngine.start() - same reason:
             // App.onCreate runs on every process start, so recovery runs
             // even when no capture frame ever arrives (the BoosterIgnition
             // path is frame-gated). Main-process-only is load-bearing:
@@ -222,8 +190,8 @@ class App : Application() {
             // which the :survival watchdog cannot do for itself, so the
             // engine must live in a process that outlives :survival.
             // start() is idempotent (started flag) and self-schedules
-            // its 30s scan; the try/catch mirrors the pattern above so
-            // a recovery-engine failure can never fail boot.
+            // its 30s scan; the try/catch mirrors the FilterEngine block
+            // above so a recovery-engine failure can never fail boot.
             try {
                 com.assistant.recovery.AdapterRecoveryEngine.start(this)
                 logSafe("App.onCreate: AdapterRecoveryEngine started (main process)", "BOOT")
@@ -232,7 +200,7 @@ class App : Application() {
             }
             // ComplianceMonitor wire (Ed's call, 2026-11-20): start the
             // 30 s COMPLIANCE heartbeat here, in the main process only,
-            // next to AdapterRecoveryEngine.start().
+            // next to FilterEngine.start() / AdapterRecoveryEngine.start().
             // App.onCreate runs on every process start, so the monitor
             // must NOT start in :survival (it would log a second
             // heartbeat from the headless process). The monitor only

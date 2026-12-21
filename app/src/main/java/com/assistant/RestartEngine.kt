@@ -28,7 +28,6 @@ enum class RestartKind { OPEN_PLAY, GOAL_KICK, THROW_IN, KICKOFF }
 data class RestartDetection(val kind: RestartKind)
 
 object RestartEngine {
-    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "RestartEngine")
 
     const val DEAD_BALL_SPEED_PX_PER_S = 25f
     const val GOAL_AREA_FRACTION_OF_WIDTH = 0.20f

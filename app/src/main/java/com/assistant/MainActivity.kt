@@ -33,8 +33,11 @@ import com.assistant.controlroom.ui.GoalkeeperControlRoomActivity
 import com.assistant.controlroom.ui.InterceptionControlRoomActivity
 import com.assistant.controlroom.ui.SmartAssistControlRoomActivity
 import com.assistant.SmartAssistRepository
+import com.assistant.RuntimePerformanceCoordinator
 import com.assistant.RuntimeDiagnosticsRegistry
 import com.assistant.RuntimeVisualizationRegistry
+import com.assistant.FPSMonitor
+import com.assistant.VisionLatencyMonitor
 import com.assistant.ConfidenceHeatmap
 import com.assistant.compliance.ComplianceState
 
@@ -54,6 +57,11 @@ class MainActivity : AppCompatActivity() {
     private var permissionStage = PermissionStage.BATTERY
 
     companion object {
+        // Batch booster: READ_PHONE_STATE is asked once per process in the
+        // notification stage. A denial never blocks the pipeline and is
+        // never re-asked (the booster then runs with signal unknown and
+        // logs the Settings path once).
+        private var phonePermissionAskedOnce = false
 
         // F-AUTOSTART-1: keys for the permission-pipeline state saved
         // across the settings round-trip (see onSaveInstanceState).
@@ -96,15 +104,6 @@ class MainActivity : AppCompatActivity() {
     // can never loop the way a pipeline re-dispatch would. The
     // Permissions room stays reachable from Settings for a later fix.
     private var allFilesPromptShown = false
-
-    // READLOGS-GRANT (2026-12-06, Ed): the READ_LOGS grant is
-    // one-time access, granted EVERY fresh app start — it is not
-    // permanent, and the crash reports prove it was missing ("no
-    // system_server lines — READ_LOGS grant may be missing") because
-    // nothing ever asked for it: ShizukuShellExecutor.grantReadLogs()
-    // had zero callers. Same once-per-instance guard shape as
-    // F-PERMS3 above.
-    private var readLogsPromptShown = false
 
 
     private lateinit var projectionManager: MediaProjectionManager
@@ -210,8 +209,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun synchronizeApplicationRuntime() {
+        runCatching { RuntimePerformanceCoordinator.synchronizeExistingPerformanceEngines() }
+        runCatching { RuntimePerformanceCoordinator.synchronizeRuntimePipeline() }
         runCatching { RuntimeDiagnosticsRegistry.refresh() }
         runCatching { RuntimeVisualizationRegistry.refresh() }
+        runCatching { FPSMonitor.refresh() }
         runCatching { ConfidenceHeatmap.refresh() }
     }
 
@@ -259,7 +261,6 @@ class MainActivity : AppCompatActivity() {
         // maybePromptAllFilesAccess). Runs only when the pipeline is NOT
         // active — while it runs, its own ALL_FILES stage owns this.
         maybePromptAllFilesAccess()
-        maybePromptReadLogsGrant()
 
         synchronizeApplicationRuntime()
         refreshRoomBulbs()
@@ -388,18 +389,14 @@ class MainActivity : AppCompatActivity() {
 
         val manufacturer = Build.MANUFACTURER.lowercase()
         val brand = Build.BRAND.lowercase()
-        val isXiaomi = manufacturer.contains("xiaomi") || manufacturer.contains("redmi") ||
-            manufacturer.contains("poco") || brand.contains("xiaomi") ||
-            brand.contains("redmi") || brand.contains("poco")
 
         // F-PERMS-3: the direct exemption request FIRST — it opens the
         // system allow dialog for this exact app (the page
         // ComplianceState.battery() checks). The old code only tried the
         // MIUI autostart activities and the system app LIST, so Ed landed
         // on a list and had to find the app by hand. Only when the
-        // exemption is not yet granted; when battery is already granted
-        // there is no dialog to request, so the flow below opens the
-        // system list instead of the vendor pages.
+        // exemption is not yet granted; the "Open Settings Again" path
+        // (battery already granted) goes straight to the vendor pages.
         if (!ComplianceState.battery(this)) {
             val direct = Intent(
                 Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
@@ -408,24 +405,45 @@ class MainActivity : AppCompatActivity() {
             if (launchIfExists(direct)) return true
         }
 
-        // Battery-page fix: the system battery-optimization intents come
-        // BEFORE the MIUI vendor pages. The vendor list's FIRST entry used
-        // to be the autostart main-setup page, so whenever it launched the
-        // system list was unreachable — and when battery was already
-        // granted the old code went straight to the vendor pages (exactly
-        // what Ed hit on the fresh install). The autostart entry is kept,
-        // reordered after the battery intents, as a fallback if no system
-        // intent launches.
-        val batteryIntents = listOf(
+        if (manufacturer.contains("xiaomi") || manufacturer.contains("redmi") || 
+            manufacturer.contains("poco") || brand.contains("xiaomi") || 
+            brand.contains("redmi") || brand.contains("poco")) {
+
+            val vendorIntents = listOf(
+                Intent().apply {
+                    component = ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")
+                },
+                Intent().apply {
+                    component = ComponentName("com.miui.securitycenter", "com.miui.powercenter.PowerSettings")
+                },
+                // Battery-page fix: the explicit AOSP app-info activity
+                // opens the NEW-style editable page (battery usage can be
+                // changed there). Ed confirmed in Termux that
+                // InstalledAppDetails opens it; the generic
+                // ACTION_APPLICATION_DETAILS_SETTINGS below resolves to
+                // the OLD MIUI page, where the battery setting cannot be
+                // edited. Tried before the generic intent; launchIfExists
+                // falls through if the component is absent.
+                Intent().apply {
+                    component = ComponentName("com.android.settings", "com.android.settings.applications.InstalledAppDetails")
+                    data = "package:$packageName".toUri()
+                },
+                Intent().apply {
+                    action = Settings.ACTION_APPLICATION_DETAILS_SETTINGS
+                    data = "package:$packageName".toUri()
+                }
+            )
+
+            vendorIntents.forEach {
+                if (launchIfExists(it)) return true
+            }
+        }
+
+        val fallback = listOf(
             Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
-            // Battery-page fix: the explicit AOSP app-info activity
-            // opens the NEW-style editable page (battery usage can be
-            // changed there). Ed confirmed in Termux that
-            // InstalledAppDetails opens it; the generic
-            // ACTION_APPLICATION_DETAILS_SETTINGS below resolves to
-            // the OLD MIUI page, where the battery setting cannot be
-            // edited. Tried before the generic intent; launchIfExists
-            // falls through if the component is absent.
+            // Battery-page fix: explicit AOSP app-info activity first (see
+            // the vendor list above — it opens the NEW-style editable
+            // page); the generic intent below it is the fallback.
             Intent().apply {
                 component = ComponentName("com.android.settings", "com.android.settings.applications.InstalledAppDetails")
                 data = "package:$packageName".toUri()
@@ -433,23 +451,8 @@ class MainActivity : AppCompatActivity() {
             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri())
         )
 
-        batteryIntents.forEach {
+        fallback.forEach {
             if (launchIfExists(it)) return true
-        }
-
-        if (isXiaomi) {
-            val vendorIntents = listOf(
-                Intent().apply {
-                    component = ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")
-                },
-                Intent().apply {
-                    component = ComponentName("com.miui.securitycenter", "com.miui.powercenter.PowerSettings")
-                }
-            )
-
-            vendorIntents.forEach {
-                if (launchIfExists(it)) return true
-            }
         }
 
         return false
@@ -497,9 +500,24 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        checkMediaProjectionAndProceed()
+        checkPhoneStateAndProceed()
     }
 
+    private fun checkPhoneStateAndProceed() {
+        // Batch booster: ask for READ_PHONE_STATE once per process so the
+        // free booster can read real signal level/dBm. This check sits
+        // AFTER the notification gate, so a denial here can never loop
+        // the pipeline: onResume re-enters by stage, the flag is already
+        // set, and the flow proceeds to media projection.
+        if (!phonePermissionAskedOnce &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+            phonePermissionAskedOnce = true
+            requestPermissions(arrayOf(Manifest.permission.READ_PHONE_STATE), 9002)
+            return
+        }
+
+        checkMediaProjectionAndProceed()
+    }
 
     private fun checkMediaProjectionAndProceed() {
         permissionStage = PermissionStage.MEDIA_PROJECTION
@@ -556,14 +574,23 @@ class MainActivity : AppCompatActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
 
         if (requestCode == 9001) {
-            // F-PERMS-1: re-enter the notification stage when granted.
-            // When denied, go straight to media projection: re-entering
+            // F-PERMS-1: re-enter the notification stage when granted, so
+            // the READ_PHONE_STATE prompt (9002) still comes up — the old
+            // code jumped straight to media projection, so 9002 never
+            // appeared when the notification prompt was shown first.
+            // When denied, go to the phone-state gate directly: re-entering
             // checkNotificationAndProceed would re-prompt 9001 forever.
             if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
                 checkNotificationAndProceed()
             } else {
-                checkMediaProjectionAndProceed()
+                checkPhoneStateAndProceed()
             }
+        }
+
+        if (requestCode == 9002) {
+            // F-PERMS-2: 9002 was unhandled — the flow only recovered via
+            // onResume re-entry. Advance explicitly.
+            checkMediaProjectionAndProceed()
         }
     }
 
@@ -632,77 +659,6 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("Later", null)
             .show()
-    }
-
-    // READLOGS-GRANT (2026-12-06, Ed): surface a missing READ_LOGS
-    // grant when the app opens fresh. READ_LOGS is signature|privileged
-    // so only the shell can grant it — ShizukuShellExecutor.grantReadLogs()
-    // runs `pm grant` via Shizuku. The grant is one-time: it must be
-    // asked for on every fresh start, never assumed to persist (a
-    // reinstall wipes it, and the 2026-12-06 crash drop proves it was
-    // missing). Guarded out while the permission pipeline is active
-    // (its stages own the screen then) and while the All files prompt
-    // is still unresolved (never stack two dialogs). Fires at most
-    // once per MainActivity instance — "Not now" never re-prompts in
-    // the same instance; the next fresh start asks again because the
-    // grant is still missing.
-    private fun maybePromptReadLogsGrant() {
-        if (readLogsPromptShown) return
-        if (permissionPipelineActive) return
-        if (com.assistant.ShizukuShellExecutor.isReadLogsGranted(this)) return
-        // Never stack on the All files prompt: if it fired this
-        // instance and storage is still ungranted, its dialog owns
-        // the screen; this prompt gets its turn on the next resume.
-        if (allFilesPromptShown && !android.os.Environment.isExternalStorageManager()) return
-        readLogsPromptShown = true
-        // setCancelable(false): the popup PERSISTS until Ed taps a
-        // button — never flashes away, never dismissed by back press
-        // or a stray touch. That was the reported failure.
-        androidx.appcompat.app.AlertDialog.Builder(this)
-            .setTitle("READ_LOGS Grant")
-            .setMessage("Grant one-time access to read system logs. This is not permanent — it must be granted every time the app starts, so crash reports can include system_server lines. Tap Grant to allow it.")
-            .setCancelable(false)
-            .setPositiveButton("Grant one-time access") { _, _ ->
-                // pm grant can block up to 10s on the Shizuku shell —
-                // never on the main thread. The tap always ends in a
-                // confirmation dialogue, success or failure.
-                Thread {
-                    runCatching { com.assistant.ShizukuShellExecutor.grantReadLogs() }
-                    val granted = com.assistant.ShizukuShellExecutor.isReadLogsGranted(this)
-                    runOnUiThread { showReadLogsGrantResult(granted) }
-                }.start()
-            }
-            .setNegativeButton("Not now", null)
-            .show()
-    }
-
-    // READLOGS-GRANT: the confirmation dialogue after the Grant tap.
-    // Success: "logs have been read". Failure: Shizuku was not
-    // running/authorized, so `pm grant` could not run — Retry
-    // re-attempts the grant, Close leaves it for the next start.
-    private fun showReadLogsGrantResult(granted: Boolean) {
-        if (granted) {
-            androidx.appcompat.app.AlertDialog.Builder(this)
-                .setTitle("READ_LOGS granted")
-                .setMessage("Logs have been read — crash reports will now include system_server lines.")
-                .setCancelable(false)
-                .setPositiveButton("OK", null)
-                .show()
-        } else {
-            androidx.appcompat.app.AlertDialog.Builder(this)
-                .setTitle("READ_LOGS grant failed")
-                .setMessage("The grant did not go through — Shizuku may not be running. Start Shizuku and try again, or close and grant it on the next start.")
-                .setCancelable(false)
-                .setPositiveButton("Retry") { _, _ ->
-                    Thread {
-                        runCatching { com.assistant.ShizukuShellExecutor.grantReadLogs() }
-                        val retried = com.assistant.ShizukuShellExecutor.isReadLogsGranted(this)
-                        runOnUiThread { showReadLogsGrantResult(retried) }
-                    }.start()
-                }
-                .setNegativeButton("Close", null)
-                .show()
-        }
     }
 
     // UI-1: the dashboard bulbs. Same live sources the old monospace dump
@@ -908,6 +864,7 @@ class MainActivity : AppCompatActivity() {
                 bool("permissionsVerified", "Permissions"),
                 bool("accessibilityReady", "Accessibility"),
                 bool("captureReady", "Capture"),
+                bool("boosterReady", "Booster"),
                 bool("enginesWarm", "Engines warm"),
                 bool("busEnabled", "Bus"),
                 bool("runtimeReady", "Runtime ready"),
@@ -943,6 +900,7 @@ class MainActivity : AppCompatActivity() {
                 alive("busAlive", "Bus", "bus-idle"),
                 alive("dispatchAlive", "Dispatch", "dispatch"),
                 alive("gameplayAlive", "Gameplay", "gameplay-idle"),
+                alive("boosterAlive", "Booster", "booster-not-ready"),
                 BulbEntry("Health checks", if (evaluations > 0) BulbState.GREEN else BulbState.YELLOW, "$evaluations checks")
             )
         )

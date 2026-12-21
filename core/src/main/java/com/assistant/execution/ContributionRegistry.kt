@@ -111,17 +111,18 @@ object ContributionRegistry {
      * only when best == null), so a retained entry is not consumed-and-
      * dropped by a frame that already has a live best.
      */
-    val antiLatency = com.assistant.latency.EngineAntiLatency(
-        engineName = "ContributionRegistry",
-        maxFrameAgeMs = 150L,
-        maxComputeBudgetMs = 2f,
-        emergencyExempt = true
-    )
-
     @Synchronized fun drainBest(): ExecutionRequest? {
         if (pending.isEmpty()) return null
 
+        // D4/D5: freshness uses the bus's own staleness budget
+        // (CentralExecutionBus.maxAgeMs, per source) on the monotonic
+        // clock (createdAtNanos), not a wall-clock 400ms window. The old
+        // 400ms wall-clock window let a 300ms-old SMART_ASSIST entry drain
+        // as "fresh" and then be stale-rejected at submit, and a clock
+        // jump could expire a fresh entry or revive a stale one. The bus
+        // timestamp field is now record-only repo-wide.
         val nowNanos = System.nanoTime()
+        // F37-D8: per-call loss deltas, for the drain log below.
         val expiredBefore = expired.get()
         val retainedBefore = retainedNonBest.get()
         var best: ExecutionRequest? = null
@@ -133,8 +134,6 @@ object ContributionRegistry {
             if (nowNanos - candidate.createdAtNanos > CentralExecutionBus.maxAgeMs(candidate.source) * 1_000_000L) {
                 iterator.remove()
                 expired.incrementAndGet()
-                com.assistant.latency.AntiLatencyHub.recordDropped(stale = true)
-                com.assistant.latency.AntiLatencyHub.notifyActionCancelled(candidate.actionId, "parked-expired")
                 continue
             }
             freshCount++
@@ -147,12 +146,19 @@ object ContributionRegistry {
             }
         }
 
+        // The returned entry leaves the map (remove by key+value, so a
+        // re-offer of the same key parked after this drain is not
+        // clobbered). Fresh entries that did not win STAY parked; count
+        // them so a retained fallback is visible instead of silent.
         if (best != null) {
             pending.remove(key(best), best)
             drained.incrementAndGet()
         }
         val retainedNow = (freshCount - if (best != null) 1 else 0).toLong()
         if (retainedNow > 0L) retainedNonBest.addAndGet(retainedNow)
+        // F37-D8: expiry losses were counted but never logged, so a parked
+        // request could vanish with no trace in the bundle. Retention is
+        // logged with the same line when it happens alongside an expiry.
         val expiredDelta = expired.get() - expiredBefore
         val retainedDelta = retainedNonBest.get() - retainedBefore
         if (expiredDelta > 0L || retainedDelta > 0L) {
@@ -214,10 +220,7 @@ object ContributionRegistry {
             "busAimNull" to stats.aimNullCompensations,
             "emergencyOffered" to emergencyOffered.get(),
             "emergencyAccepted" to emergencyAccepted.get(),
-            "emergencyRejected" to emergencyRejected.get(),
-            "antiLatencyRegime" to com.assistant.latency.AntiLatencyHub.current().regime.name,
-            "antiLatencyLocalE2eMs" to com.assistant.latency.AntiLatencyHub.current().localE2eMs,
-            "budgetGate" to GestureBudgetGate.snapshot()
+            "emergencyRejected" to emergencyRejected.get()
         )
     }
 }
