@@ -15,13 +15,16 @@ object OffsideRiskEstimationEngine {
      */
     fun analyze(
         graph: PassingLaneGraph,
-        lastDefenderX: Float = 1200f
+        lastDefenderX: Float = 1200f,
+        attackDirection: Int = 1
     ): OffsideRiskEstimationResult {
 
         val lanesList = graph.lanes
         if (lanesList.isEmpty()) {
             return OffsideRiskEstimationResult(emptyList())
         }
+
+        val attackingRight = attackDirection >= 0
 
         // Zero-Allocation Strategy: Pre-allocate precise capacity to eliminate GC pauses
         val count = lanesList.size
@@ -43,21 +46,29 @@ object OffsideRiskEstimationEngine {
             // Project receiver position 120ms into the future based on sprint momentum
             val projectedRx = rx + (rvxPerSec * 0.12f)
 
+            // Signed margin behind the offside line: positive = clearly onside, negative = past line (offside).
+            val signedBehindLine = if (attackingRight) lastDefenderX - rx else rx - lastDefenderX
+            val projectedBehindLine = if (attackingRight) lastDefenderX - projectedRx else projectedRx - lastDefenderX
+
             val risk: Float
             val isSafe: Boolean
 
             when {
-                // Receiver is clearly behind the offside line -> 0% Offside Risk
-                rx < (lastDefenderX - 15f) -> {
-                    risk = (rx / max(1f, lastDefenderX)) * 0.15f
+                // Receiver is clearly behind the offside line -> low offside risk
+                signedBehindLine > 15f -> {
+                    val progressRatio = if (attackingRight) {
+                        (rx / max(1f, lastDefenderX)).coerceIn(0f, 1f)
+                    } else {
+                        (1f - (signedBehindLine / max(1f, rx))).coerceIn(0f, 1f)
+                    }
+                    risk = progressRatio * 0.15f
                     isSafe = true
                 }
-                
-                // Receiver is running on the defender's shoulder (Unstoppable Forward Run window)
-                rx <= lastDefenderX -> {
-                    // If sprinting past the defender within the next 120ms window, compute precise risk margin
-                    if (projectedRx > lastDefenderX) {
-                        risk = 0.45f // Sharp threshold: High momentum break, highly effective onside pass
+
+                // Receiver is running on the defender's shoulder (on-side break window)
+                signedBehindLine >= 0f -> {
+                    if (projectedBehindLine < 0f) {
+                        risk = 0.45f // Sharp break: crosses line within 120ms, still onside at release
                         isSafe = true
                     } else {
                         risk = 0.25f
@@ -67,7 +78,7 @@ object OffsideRiskEstimationEngine {
 
                 // Receiver has already crossed the offside line before ball release
                 else -> {
-                    val excessDistance = rx - lastDefenderX
+                    val excessDistance = -signedBehindLine
                     risk = (0.70f + (excessDistance / 100f)).coerceIn(0.70f, 1.0f)
                     isSafe = false
                 }

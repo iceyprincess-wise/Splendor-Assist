@@ -164,6 +164,14 @@ object RuntimeDecisionLoop {
         decisions.incrementAndGet()
         lastUpdatedMs = System.currentTimeMillis()
 
+        // AssistMode.VISUAL_HUD_ONLY: zero synthetic touches (0 ms input lag).
+        // The live TacticalHudOverlay renders cues directly from RuntimeFrame.
+        if (SmartAssistRepository.assistMode() == AssistMode.VISUAL_HUD_ONLY) {
+            idleNoContribution.incrementAndGet()
+            lastAction = "idle-visual-hud-only"
+            return false
+        }
+
         // Early stale-frame latency cull before running 65 gameplay contributors.
         if (antiLatency.shouldSkipForLatency(frame.capturedAtNanos, isEmergency = frame.panic)) {
             staleFrame.incrementAndGet()
@@ -250,11 +258,7 @@ object RuntimeDecisionLoop {
         }
         ControlMappingTrainer.observeOutcome(frame)
 
-        // STRICT BUTTON-HUB ARCHITECTURE (v394):
-        // Never run autonomous background engines or parked-lane triggers.
-        // All gameplay dispatches come strictly from:
-        //   1. Touchable Overlay Trigger Pads (Pass/Switch, Through/Match-up, Shoot/Tackle, Manual GK)
-        //   2. Evdev Slot 4 (Dash / Dash & Pressure) sensor via ButtonHubCoordinator.onVisionFrame()
+        // BUTTON-HUB MODE (v394 strict zero auto-fire) when active:
         if (com.assistant.hub.ButtonHubCoordinator.strictButtonHubOnly) {
             val hubFired = com.assistant.hub.ButtonHubCoordinator.onVisionFrame(frame)
             if (hubFired) {
@@ -291,7 +295,11 @@ object RuntimeDecisionLoop {
 
             val contributions = ArrayList<EngineContribution>()
             idleFgSinceCollect.set(0L)
+            val reactiveFiveDomainOnly = SmartAssistRepository.assistMode() == AssistMode.REACTIVE_ASSIST
             for (c in GameplayEngineRegistry.collect(frame)) {
+                if (reactiveFiveDomainOnly && c.engine !in AppContributorRegistration.REACTIVE_5_DOMAIN_ENGINES) {
+                    continue
+                }
                 val ord = c.actionClass.ordinal
                 if (coolingCache[ord]) continue
                 val scaled = c.copy(confidence = c.confidence * confFactorCache[ord] * EngineCreditStore.credit(c.engine))
@@ -341,22 +349,7 @@ object RuntimeDecisionLoop {
             val inCrowdedZone = CrowdingZoneDetector.evaluate(frame)
 
             val finalRequest = request
-
-            // ── Captaincy Skill amplification ────────────────────────────────
-            // Compatibility timing policy driven by a local fatigue proxy.
-            // Never stretch discrete action buttons (PASS/SHOT/TACKLE/THROUGH/CROSS/SWITCH/PRESSURE_CALL):
-            // holding charges the power bar or delays release.
-            val captaincy = CaptaincySkillEngine.evaluate(frame)
-            val isDiscreteAction = isDiscreteButtonAction(finalRequest.actionClass)
-            val resolvedRequest = if (captaincy.active && !isDiscreteAction) {
-                val liftedDuration = (finalRequest.duration * captaincy.teamLiftFactor).toLong()
-                finalRequest.copy(
-                    duration = antiLatency.cleanseDuration(
-                        liftedDuration + captaincy.composureBoostMs,
-                        isDiscreteTap = false
-                    )
-                )
-            } else finalRequest
+            val resolvedRequest = finalRequest
 
             // ── Crowding Zone saturation cap ──────────────────────────────
             // Penalty box / corner: keep holds deliberate (<=115ms, ~2.3 ticks at 20fps)

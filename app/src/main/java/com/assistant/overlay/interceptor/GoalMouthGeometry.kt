@@ -58,8 +58,39 @@ object GoalMouthGeometry {
         val goalWidthPx: Float = 0f,
         val goalHeightPx: Float = 0f,
         /** Goal line Y: the goal box bottom when the goal is detected, else the frame bottom. */
-        val goalLineY: Float = 0f
+        val goalLineY: Float = 0f,
+        /** True when captureWidth > captureHeight (landscape eFootball gameplay). */
+        val isLandscape: Boolean = false,
+        /** In landscape mode, true when this goal sits on the left half of the screen. */
+        val goalOnLeft: Boolean = false
     ) {
+        /**
+         * Returns the open corner (targetX, targetY) inside this goal mouth relative to
+         * the goalkeeper's position. In landscape mode picks upper/lower post away from
+         * [keeperY]; in portrait mode picks left/right post away from [keeperX].
+         */
+        fun openCornerTarget(keeperX: Float, keeperY: Float): Pair<Float, Float>? {
+            if (!valid) return null
+            if (isLandscape && goalBottomY > goalTopY) {
+                val centerY = (goalTopY + goalBottomY) * 0.5f
+                val insetY = (goalHeightPx * 0.18f).coerceAtLeast(4f)
+                val targetY = if (keeperY >= centerY) {
+                    (goalTopY + insetY).coerceAtMost(centerY)
+                } else {
+                    (goalBottomY - insetY).coerceAtLeast(centerY)
+                }
+                val targetX = if (goalOnLeft) goalRightX else goalLeftX
+                return targetX to targetY
+            }
+            val insetX = (goalWidthPx * 0.18f).coerceAtLeast(4f)
+            val targetX = if (keeperX >= goalCenterX) {
+                (goalLeftX + insetX).coerceAtMost(goalCenterX)
+            } else {
+                (goalRightX - insetX).coerceAtLeast(goalCenterX)
+            }
+            return targetX to ((goalTopY + goalBottomY) * 0.5f)
+        }
+
         /**
          * True when the point is inside the mouth. FRAME source: inside the
          * detected box. CALIBRATION source: calibration carries posts only
@@ -70,6 +101,9 @@ object GoalMouthGeometry {
         fun isInsideMouth(x: Float, y: Float): Boolean {
             if (!valid) return false
             if (!x.isFinite() || !y.isFinite()) return false
+            if (isLandscape && source == GoalMouthSource.FRAME) {
+                return y in goalTopY..goalBottomY && x in goalLeftX..goalRightX
+            }
             if (x < goalLeftX || x > goalRightX) return false
             return when (source) {
                 GoalMouthSource.FRAME -> y in goalTopY..goalBottomY
@@ -112,10 +146,19 @@ object GoalMouthGeometry {
                 GoalMouthSource.CALIBRATION -> goalLineY
                 GoalMouthSource.UNAVAILABLE -> return null
             }
-            val side = when {
-                targetX < goalCenterX -> DiveSide.LEFT
-                targetX > goalCenterX -> DiveSide.RIGHT
-                else -> DiveSide.CENTER
+            val side = if (isLandscape && goalBottomY > goalTopY) {
+                val centerY = (goalTopY + goalBottomY) * 0.5f
+                when {
+                    targetY < centerY -> DiveSide.LEFT
+                    targetY > centerY -> DiveSide.RIGHT
+                    else -> DiveSide.CENTER
+                }
+            } else {
+                when {
+                    targetX < goalCenterX -> DiveSide.LEFT
+                    targetX > goalCenterX -> DiveSide.RIGHT
+                    else -> DiveSide.CENTER
+                }
             }
             val distancePx = hypot((targetX - keeperX).toDouble(), (targetY - keeperY).toDouble()).toFloat()
             val reachPx = GoalMouthGeometry.diveReachPx(captureWidth, captureHeight)
@@ -189,6 +232,7 @@ object GoalMouthGeometry {
         if (captureWidth <= 0f || captureHeight <= 0f) {
             return GoalMouth(valid = false, source = GoalMouthSource.UNAVAILABLE)
         }
+        val isLandscape = captureWidth > captureHeight
         if (isSaneBox(
                 frame.goalDetected, frame.goalLeftX, frame.goalRightX,
                 frame.goalTopY, frame.goalBottomY, captureWidth, captureHeight
@@ -196,17 +240,20 @@ object GoalMouthGeometry {
         ) {
             val width = frame.goalRightX - frame.goalLeftX
             val height = frame.goalBottomY - frame.goalTopY
+            val centerX = (frame.goalLeftX + frame.goalRightX) * 0.5f
             return GoalMouth(
                 valid = true,
                 source = GoalMouthSource.FRAME,
                 goalLeftX = frame.goalLeftX,
                 goalRightX = frame.goalRightX,
-                goalCenterX = (frame.goalLeftX + frame.goalRightX) * 0.5f,
+                goalCenterX = centerX,
                 goalTopY = frame.goalTopY,
                 goalBottomY = frame.goalBottomY,
                 goalWidthPx = width,
                 goalHeightPx = height,
-                goalLineY = frame.goalBottomY
+                goalLineY = frame.goalBottomY,
+                isLandscape = isLandscape,
+                goalOnLeft = isLandscape && centerX < captureWidth * 0.5f
             )
         }
         val calibration = try {
@@ -219,17 +266,20 @@ object GoalMouthGeometry {
             calibration.leftPostX >= 0f && calibration.rightPostX <= captureWidth
         ) {
             val width = calibration.rightPostX - calibration.leftPostX
+            val centerX = (calibration.leftPostX + calibration.rightPostX) * 0.5f
             return GoalMouth(
                 valid = true,
                 source = GoalMouthSource.CALIBRATION,
                 goalLeftX = calibration.leftPostX,
                 goalRightX = calibration.rightPostX,
-                goalCenterX = (calibration.leftPostX + calibration.rightPostX) * 0.5f,
+                goalCenterX = centerX,
                 goalTopY = captureHeight,
                 goalBottomY = captureHeight,
                 goalWidthPx = width,
                 goalHeightPx = 0f,
-                goalLineY = captureHeight
+                goalLineY = captureHeight,
+                isLandscape = isLandscape,
+                goalOnLeft = isLandscape && centerX < captureWidth * 0.5f
             )
         }
         return GoalMouth(valid = false, source = GoalMouthSource.UNAVAILABLE)
@@ -256,17 +306,21 @@ object GoalMouthGeometry {
         ) {
             return GoalMouth(valid = false, source = GoalMouthSource.UNAVAILABLE)
         }
+        val isLandscape = captureWidth > captureHeight && captureWidth > 0f && captureHeight > 0f
+        val centerX = (goalLeftX + goalRightX) * 0.5f
         return GoalMouth(
             valid = true,
             source = GoalMouthSource.FRAME,
             goalLeftX = goalLeftX,
             goalRightX = goalRightX,
-            goalCenterX = (goalLeftX + goalRightX) * 0.5f,
+            goalCenterX = centerX,
             goalTopY = goalTopY,
             goalBottomY = goalBottomY,
             goalWidthPx = goalRightX - goalLeftX,
             goalHeightPx = goalBottomY - goalTopY,
-            goalLineY = goalBottomY
+            goalLineY = goalBottomY,
+            isLandscape = isLandscape,
+            goalOnLeft = isLandscape && centerX < captureWidth * 0.5f
         )
     }
 

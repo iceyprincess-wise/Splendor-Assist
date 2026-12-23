@@ -139,7 +139,9 @@ class ButtonHubOverlayController(
         val pitchVisible = MatchScreenClassifier.isLiveMatch() ||
             try { PitchColorModel.current().isPitchFrame } catch (_: Throwable) { false }
 
-        val shouldShow = inGame && enabled && !modOpen && !inSettings && !hardNonPitch && pitchVisible
+        val assistMode = try { SmartAssistRepository.assistMode() } catch (_: Throwable) { com.assistant.AssistMode.REACTIVE_ASSIST }
+        val shouldShow = inGame && enabled && !modOpen && !inSettings && !hardNonPitch && pitchVisible &&
+            assistMode != com.assistant.AssistMode.VISUAL_HUD_ONLY
         val screenW = currentScreenWidth()
         val screenH = currentScreenHeight()
 
@@ -147,7 +149,11 @@ class ButtonHubOverlayController(
             if (!started) return@post
             padsVisible = shouldShow
             for (p in pads) {
-                val showThis = shouldShow && if (p.slot == ButtonHubSlot.MANUAL_GK) manualGkPadEnabled else actionPadsEnabled
+                val showThis = shouldShow && if (p.slot == ButtonHubSlot.MANUAL_GK) {
+                    manualGkPadEnabled
+                } else {
+                    assistMode == com.assistant.AssistMode.BUTTON_HUB && actionPadsEnabled
+                }
                 val desiredVis = if (showThis) View.VISIBLE else View.GONE
                 if (p.view.visibility != desiredVis) {
                     p.view.visibility = desiredVis

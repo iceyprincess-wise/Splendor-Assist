@@ -163,17 +163,30 @@ object GameCoexistenceGovernor {
         // bounded, not pinned. The snapshot's updatedMs refreshes on every
         // publisher write, so freshness here is the snapshot's, not the
         // thermal value's own age.
-        // LIGHTWEIGHT-2D: disabled — the thermal publisher (the
-        // PerformanceScheduler registry mirror) is gone with the
-        // registry, so no thermal signal can ever arrive here.
-        val thermalForcesYellow = false
-        if (thermalForcesYellow && currentPressure == PressureLevel.GREEN) {
+        // Public Android API 29+ (PowerManager.addThermalStatusListener) feeds live
+        // thermal status directly here with zero polling threads.
+        val thermalStatus = osThermalStatus
+        if (thermalStatus >= 3 && currentPressure != PressureLevel.RED) {
+            // THERMAL_STATUS_SEVERE (3) or higher -> RED pressure
+            currentPressure = PressureLevel.RED
+            lastPressureSource = "os-thermal-$thermalStatus"
+        } else if (thermalStatus >= 1 && currentPressure == PressureLevel.GREEN) {
+            // THERMAL_STATUS_LIGHT (1) or MODERATE (2) -> YELLOW pressure
             currentPressure = PressureLevel.YELLOW
-            lastPressureSource = "thermal"
+            lastPressureSource = "os-thermal-$thermalStatus"
         }
         lastFrameTimeMs = now
         frameCounter.incrementAndGet()
     }
+
+    @Volatile
+    private var osThermalStatus: Int = 0
+
+    fun onOsThermalStatusChanged(status: Int) {
+        osThermalStatus = status.coerceAtLeast(0)
+    }
+
+    fun getOsThermalStatus(): Int = osThermalStatus
 
     val antiLatency = com.assistant.latency.EngineAntiLatency(
         engineName = "GameCoexistenceGovernor",
@@ -184,45 +197,12 @@ object GameCoexistenceGovernor {
     fun getPressure(): PressureLevel = currentPressure
 
     /**
-     * Adaptive ML Kit OCR gating for 4 GB HyperOS 4 coexistence:
-     * - Never run OCR when eFootball is not foregrounded.
-     * - Under memory PRESSURE/CRITICAL (tier >= 1), disable ML Kit OCR completely
-     *   so native TFLite memory stays released and never triggers HyperOS LMK.
-     * - During confirmed visual/OCR live match play, skip OCR (or keep long 12s cadence)
-     *   since pure-heuristic MatchScreenClassifier detects replays/menus/Game Plan in 2 frames
-     *   with zero ML Kit RAM overhead.
+     * ML Kit OCR has been permanently retired (~20 MB native RAM/APK savings on 4 GB Redmi 15C).
+     * Pure-heuristic MatchScreenClassifier (< 0.10 ms/frame) handles live match vs menu/replay gating.
      */
-    fun shouldRunOcr(): Boolean {
-        val inGame = try { VisionTrust.isGameForeground() } catch (_: Throwable) { false }
-        if (!inGame) return false
-        if (RuntimePulseEngine.memoryTier >= RuntimePulseEngine.MEMORY_PRESSURE ||
-            MemoryCaptureGateEngine.captureThrottle >= 2) {
-            return false
-        }
-        val gateState = try { GamePlanGate.currentState() } catch (_: Throwable) { GamePlanGate.GateState.IDLE }
-        if (gateState == GamePlanGate.GateState.ARMING || gateState == GamePlanGate.GateState.ARMED) {
-            return true
-        }
-        val ms = try { MatchStateEngine.current() } catch (_: Throwable) { MatchState() }
-        val liveKnown = ms.known && ms.phase != com.assistant.runtime.MatchPhase.FULLTIME
-        // Once live match is visually + OCR confirmed and RAM is in WATCH (throttle >= 1),
-        // keep ML Kit OCR unloaded so its ~50MB native heap never churns mid-match.
-        val visualLive = try { com.assistant.vision.MatchScreenClassifier.isLiveMatch() } catch (_: Throwable) { false }
-        if (liveKnown && visualLive && MemoryCaptureGateEngine.captureThrottle >= 1) return false
-        if (liveKnown && getPressure() != PressureLevel.GREEN) return false
-        return true
-    }
+    fun shouldRunOcr(): Boolean = false
 
-    /** Fast 1.8s OCR on menus / Game Plan; calm 15.0s cadence during confirmed live match. */
-    fun recommendedOcrIntervalMs(): Long {
-        val gateState = try { GamePlanGate.currentState() } catch (_: Throwable) { GamePlanGate.GateState.IDLE }
-        if (gateState == GamePlanGate.GateState.ARMING || gateState == GamePlanGate.GateState.ARMED) {
-            return 1_800L
-        }
-        val ms = try { MatchStateEngine.current() } catch (_: Throwable) { MatchState() }
-        val liveKnown = ms.known && ms.phase != com.assistant.runtime.MatchPhase.FULLTIME
-        return if (liveKnown) 15_000L else 2_500L
-    }
+    fun recommendedOcrIntervalMs(): Long = Long.MAX_VALUE
 
     fun shouldRunAnalytics(): Boolean {
         if (getPressure() == PressureLevel.RED || RuntimePulseEngine.memoryTier >= RuntimePulseEngine.MEMORY_CRITICAL) return false

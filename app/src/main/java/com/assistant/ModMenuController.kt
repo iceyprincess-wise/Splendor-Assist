@@ -35,15 +35,15 @@ class ModMenuController(private val context: Context) {
     private val fpsPreferences by lazy { context.getSharedPreferences("splendor_capture", Context.MODE_PRIVATE) }
 
     init {
-        val migrated60 = fpsPreferences.getBoolean("migrated_60fps_v393", false)
-        val saved = if (!migrated60) {
+        val migrated20 = fpsPreferences.getBoolean("migrated_20fps_4gb_v396", false)
+        val saved = if (!migrated20) {
             fpsPreferences.edit {
-                putInt("target_fps", 60)
-                putBoolean("migrated_60fps_v393", true)
+                putInt("target_fps", 20)
+                putBoolean("migrated_20fps_4gb_v396", true)
             }
-            60
+            20
         } else {
-            fpsPreferences.getInt("target_fps", 60)
+            fpsPreferences.getInt("target_fps", 20)
         }
         com.assistant.MemoryCaptureGateEngine.setTargetFps(saved)
         // SPLENDOR_P11_D15: restore the persisted bypass flag before the
@@ -321,6 +321,11 @@ class ModMenuController(private val context: Context) {
         statusLine.append(" TRUST=").append(onOff(trusted))
             .append(" [").append(VisionTrust.trustOverrideMode()).append("]")
         statusLine.append("\n")
+        val budget = OsThermalAndPerformanceBridge.snapshot()
+        statusLine.append("MODE=").append(SmartAssistRepository.assistMode().name)
+        statusLine.append(" PSS=").append(budget.pssMb).append("MB")
+        statusLine.append(" THERM=").append(budget.thermalLabel)
+        statusLine.append("\n")
         statusLine.append("SA=").append(onOff(SmartAssistRepository.enabled()))
         statusLine.append(" GK=").append(onOff(GoalkeeperRuntimeState.enabled))
         statusLine.append(" INT=").append(onOff(InterceptionRuntimeRegistry.enabled))
@@ -584,6 +589,34 @@ class ModMenuController(private val context: Context) {
             }
         }
         contentContainer.addView(swSmart)
+
+        val btnAssistMode = Button(context).apply {
+            fun labelFor(mode: AssistMode) = "Mode: ${mode.label}"
+            text = labelFor(SmartAssistRepository.assistMode())
+            setTextColor(Color.WHITE)
+            setBackgroundColor("#232B45".toColorInt())
+            isAllCaps = false
+            setOnClickListener {
+                val modes = AssistMode.entries
+                val next = modes[(SmartAssistRepository.assistMode().ordinal + 1) % modes.size]
+                smartRepo.updateAssistMode(next)
+                text = labelFor(next)
+                OverlayService.activeButtonHubOverlay?.refreshVisibilityAndLayout(force = true)
+                statusView?.text = liveStatusLine()
+            }
+        }
+        contentContainer.addView(btnAssistMode)
+
+        val swVisualHud = Switch(context).apply {
+            text = "Visual Tactical HUD Cues (Read-Only)"
+            setTextColor(Color.rgb(128, 216, 255))
+            isChecked = SmartAssistRepository.visualHudOverlayEnabled()
+            setOnCheckedChangeListener { _, isChecked ->
+                smartRepo.updateVisualHudOverlayEnabled(isChecked)
+                OverlayService.refreshTacticalHudVisibility()
+            }
+        }
+        contentContainer.addView(swVisualHud)
 
         val swButtonHubPads = Switch(context).apply {
             text = "Overlay Button Hubs (Pass/Through/Shoot)"

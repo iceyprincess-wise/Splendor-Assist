@@ -80,12 +80,11 @@ object ButtonHubCoordinator {
         "Shot", "TrueShot", "TrueShotPass", "APEX_FINISHER",
         "ShotOpportunity", "KickingPosture", "Clearance"
     )
-    val SHOOT_TACKLE_DEFEND_ENGINES: Set<String> = setOf("BeastTackle", "PhysicalBarge")
+    val SHOOT_TACKLE_DEFEND_ENGINES: Set<String> = setOf("BeastTackle")
 
-    val DASH_PRESSURE_ATTACK_ENGINES: Set<String> = setOf("SharpTouchTiming")
+    val DASH_PRESSURE_ATTACK_ENGINES: Set<String> = setOf("SharpTouchTiming", "Agility")
     val DASH_PRESSURE_DEFEND_ENGINES: Set<String> = setOf(
-        "DashPressure", "BallPress", "MagneticFeet", "MAGNETIC_FEET",
-        "BodyWeightPress", "DREADNOUGHT_BUMPER", "SecondBall"
+        "DashPressure", "BallPress", "MagneticFeet", "MAGNETIC_FEET", "SecondBall"
     )
 
     val MANUAL_GK_ENGINES: Set<String> = setOf(

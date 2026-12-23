@@ -15,6 +15,8 @@ class SmartAssistRepository(context: Context) {
         private const val KEY_CROSS = "cross_threshold"
         private const val KEY_PANIC_THRESHOLD = "panic_threshold"
         private const val KEY_AUTHORITY = "authority"
+        private const val KEY_ASSIST_MODE = "assist_mode"
+        private const val KEY_VISUAL_HUD_OVERLAY = "visual_hud_overlay"
         
         // Static accessor for controllers that need it
         private var instance: SmartAssistRepository? = null
@@ -24,10 +26,35 @@ class SmartAssistRepository(context: Context) {
         internal fun setEnabledForTest(enabled: Boolean) {
             staticState = staticState.copy(enabled = enabled)
         }
+        fun assistMode(): AssistMode = staticState.configuration.assistMode
+        fun visualHudOverlayEnabled(): Boolean =
+            staticState.configuration.visualHudOverlayEnabled || staticState.configuration.assistMode == AssistMode.VISUAL_HUD_ONLY
+
+        internal fun setAssistModeForTest(mode: AssistMode) {
+            staticState = staticState.copy(configuration = staticState.configuration.copy(assistMode = mode))
+            applyModeSideEffects(mode)
+        }
+
+        private fun applyModeSideEffects(mode: AssistMode) {
+            when (mode) {
+                AssistMode.REACTIVE_ASSIST -> {
+                    com.assistant.hub.ButtonHubCoordinator.strictButtonHubOnly = false
+                    com.assistant.hub.ButtonHubCoordinator.overlayPadsEnabled = false
+                }
+                AssistMode.BUTTON_HUB -> {
+                    com.assistant.hub.ButtonHubCoordinator.strictButtonHubOnly = true
+                    com.assistant.hub.ButtonHubCoordinator.overlayPadsEnabled = true
+                }
+                AssistMode.VISUAL_HUD_ONLY -> {
+                    com.assistant.hub.ButtonHubCoordinator.strictButtonHubOnly = false
+                    com.assistant.hub.ButtonHubCoordinator.overlayPadsEnabled = false
+                }
+            }
+        }
         fun panicActive(): Boolean = staticState.panicMode
         // AUTO-PANIC GATE: the user's Panic switch choice. True only when
         // the user turned Panic on in the mod menu or the Smart Assist
-        // control room. The OCR match-detection gates on this.
+        // control room.
         fun panicUserEnabled(): Boolean = staticState.panicUserEnabled
         fun configuration(): SmartAssistConfiguration = staticState.configuration
         
@@ -57,6 +84,7 @@ class SmartAssistRepository(context: Context) {
     init {
         instance = this
         updateStaticState()
+        applyModeSideEffects(_state.value.configuration.assistMode)
     }
     
     private fun updateStaticState() {
@@ -76,7 +104,9 @@ class SmartAssistRepository(context: Context) {
                 shotThreshold = prefs.getInt(KEY_SHOT, 50).coerceIn(0, 100),
                 crossThreshold = prefs.getInt(KEY_CROSS, 50).coerceIn(0, 100),
                 panicThreshold = prefs.getInt(KEY_PANIC_THRESHOLD, 80).coerceIn(0, 100),
-                authority = prefs.getInt(KEY_AUTHORITY,100).coerceIn(0, 100)
+                authority = prefs.getInt(KEY_AUTHORITY, 100).coerceIn(0, 100),
+                assistMode = AssistMode.fromStored(prefs.getString(KEY_ASSIST_MODE, AssistMode.REACTIVE_ASSIST.name)),
+                visualHudOverlayEnabled = prefs.getBoolean(KEY_VISUAL_HUD_OVERLAY, true)
             )
         )
     }
@@ -90,13 +120,20 @@ class SmartAssistRepository(context: Context) {
             putInt(KEY_CROSS, newState.configuration.crossThreshold)
             putInt(KEY_PANIC_THRESHOLD, newState.configuration.panicThreshold)
             putInt(KEY_AUTHORITY, newState.configuration.authority)
+            putString(KEY_ASSIST_MODE, newState.configuration.assistMode.name)
+            putBoolean(KEY_VISUAL_HUD_OVERLAY, newState.configuration.visualHudOverlayEnabled)
             apply()
         }
         _state.value = newState.copy(lastUpdated = System.currentTimeMillis())
         updateStaticState()
+        applyModeSideEffects(newState.configuration.assistMode)
     }
     
     fun updateEnabled(enabled: Boolean) = saveState(_state.value.copy(enabled = enabled))
+    fun updateAssistMode(mode: AssistMode) =
+        saveState(_state.value.copy(configuration = _state.value.configuration.copy(assistMode = mode)))
+    fun updateVisualHudOverlayEnabled(enabled: Boolean) =
+        saveState(_state.value.copy(configuration = _state.value.configuration.copy(visualHudOverlayEnabled = enabled)))
     // User write (mod-menu Panic toggle, Smart Assist control room): records
     // the user's switch choice AND the live panic state. This is the ONLY
     // writer of panicUserEnabled — the system paths (activatePanic /

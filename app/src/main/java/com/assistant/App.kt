@@ -131,6 +131,7 @@ class App : Application() {
 
         if (isMainProcess) {
             try { CrashForensics.install() } catch (t: Throwable) { android.util.Log.e("App", "CrashForensics.install failed, no crash forensics this session", t) }
+            try { OsThermalAndPerformanceBridge.install(this) } catch (_: Throwable) { }
             // Load libsplendor_native.so ONLY in main process (never :survival — saves ~13MB PSS).
             try { NativeBridge.nativeSetCrashLogPath(java.io.File(filesDir, "native_sig_crash.txt").absolutePath) } catch (_: Throwable) { }
         }

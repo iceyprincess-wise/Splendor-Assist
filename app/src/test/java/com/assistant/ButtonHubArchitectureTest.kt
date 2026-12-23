@@ -351,8 +351,8 @@ class ButtonHubArchitectureTest {
     }
 
     @Test
-    fun expectedContributorCountMatches36ButtonWiredEngines() {
-        assertEquals(36, AppContributorRegistration.EXPECTED_CONTRIBUTOR_COUNT)
+    fun expectedContributorCountMatches34ButtonWiredEngines() {
+        assertEquals(34, AppContributorRegistration.EXPECTED_CONTRIBUTOR_COUNT)
         val allHubWired = ButtonHubCoordinator.PASS_SWITCH_ATTACK_ENGINES +
             ButtonHubCoordinator.PASS_SWITCH_DEFEND_ENGINES +
             ButtonHubCoordinator.THROUGH_MATCHUP_ATTACK_ENGINES +
@@ -362,6 +362,10 @@ class ButtonHubArchitectureTest {
             ButtonHubCoordinator.DASH_PRESSURE_ATTACK_ENGINES +
             ButtonHubCoordinator.DASH_PRESSURE_DEFEND_ENGINES +
             ButtonHubCoordinator.MANUAL_GK_ENGINES
-        assertEquals("Every retained contributor must be wired to a Button Hub", 36, allHubWired.size)
+        assertEquals("Every retained contributor must be wired to a Button Hub", 34, allHubWired.size)
+        assertTrue("Restored V5 Agility must be wired", "Agility" in allHubWired)
+        assertFalse("PhysicalBarge stat illusion removed", "PhysicalBarge" in allHubWired)
+        assertFalse("BodyWeightPress stat illusion removed", "BodyWeightPress" in allHubWired)
+        assertFalse("DREADNOUGHT_BUMPER stat illusion removed", "DREADNOUGHT_BUMPER" in allHubWired)
     }
 }

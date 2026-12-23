@@ -9,13 +9,19 @@ object MemoryCaptureGateEngine {
 
     @Volatile var captureThrottle = 0; private set
     @Volatile var targetFps: Int = 60; private set
+    @Volatile var thermalStatus: Int = 0; private set
 
     private val criticalFrameCounter = AtomicInteger(0)
 
     fun setTargetFps(fps: Int) {
-        if (fps in setOf(15, 20, 25, 30, 45, 60)) { targetFps = fps; return }
-        RuntimeLogger.log("MemoryCaptureGate: invalid targetFps=$fps, keeping 60", "MEMORY")
-        targetFps = 60
+        if (fps in setOf(10, 12, 15, 20, 25, 30, 45, 60)) { targetFps = fps; return }
+        RuntimeLogger.log("MemoryCaptureGate: invalid targetFps=$fps, keeping 20", "MEMORY")
+        targetFps = 20
+    }
+
+    /** Called from OsThermalAndPerformanceBridge (API 29+ PowerManager.addThermalStatusListener). */
+    fun onOsThermalStatusChanged(status: Int) {
+        thermalStatus = status.coerceAtLeast(0)
     }
     @Volatile private var lastTier = "UNKNOWN"
 
@@ -73,8 +79,8 @@ object MemoryCaptureGateEngine {
 
     /**
      * Returns the recommended capture frame interval in ms.
-     * In-game: runs at full 60 fps (16ms floor) when HEALTHY and steps gracefully
-     * (45 / 30 / 20 fps) only under genuine memory pressure.
+     * In-game: respects memory throttle, OS PowerManager thermal status (API 29+),
+     * and the configured targetFps floor (20 FPS default on 4 GB Redmi 15C).
      * Off-match: relaxes to 66-150 ms to keep RAM & battery overhead near zero.
      */
     @JvmOverloads
@@ -87,8 +93,13 @@ object MemoryCaptureGateEngine {
                 1 -> 22L  // ~45 fps under WATCH
                 else -> 16L // 60 fps floor (1000/60 = 16ms admits a true 16.67ms stream)
             }
-            val userFloorMs = (1000L / targetFps.coerceIn(15, 60))
-            return maxOf(coexistentInGameMs, userFloorMs)
+            val thermalFloorMs = when {
+                thermalStatus >= 3 -> 100L // SEVERE+: cap to 10 FPS to protect Helio G81-Ultra
+                thermalStatus == 2 -> 66L  // MODERATE: cap to 15 FPS
+                else -> 0L
+            }
+            val userFloorMs = (1000L / targetFps.coerceIn(10, 60))
+            return maxOf(coexistentInGameMs, thermalFloorMs, userFloorMs)
         }
         return when (captureThrottle) {
             3 -> 150L
@@ -111,6 +122,7 @@ object MemoryCaptureGateEngine {
     internal fun resetForTest() {
         captureThrottle = 0
         targetFps = 60
+        thermalStatus = 0
         lastTier = "UNKNOWN"
         criticalFrameCounter.set(0)
     }

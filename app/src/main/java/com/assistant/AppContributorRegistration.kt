@@ -13,11 +13,29 @@ enum class RegistrationState { IDLE, REGISTERING, READY, PARTIAL, FAILED }
 
 object AppContributorRegistration {
 
-    // Button-Hub Architecture (v394): strictly 36 button-wired contributors
-    // mapped to the 4 Attacking/Defending hubs + Manual Overlay GK button.
-    // All 29 autonomous/unwired engines (AutoEngage, Agility, Evade, Formations,
-    // Marking, Transition, Overload, MidfieldHold, etc.) have been deleted.
-    const val EXPECTED_CONTRIBUTOR_COUNT = 36
+    // Unified 5-Domain Architecture (v396): 34 verified contributors
+    // (+restored V5 AgilityContributor, -3 pure stat/physics illusions:
+    // PhysicalBarge, BodyWeightPress, DreadnoughtBumper).
+    const val EXPECTED_CONTRIBUTOR_COUNT = 34
+
+    /**
+     * Focused 5-domain set active in AssistMode.REACTIVE_ASSIST:
+     * eliminates 34-60 engine contention inside ConAIEngine while preserving
+     * Passing, Shooting, Ball Control & Agility, Defending & Interception,
+     * and honest Goalkeeper coverage.
+     */
+    val REACTIVE_5_DOMAIN_ENGINES: Set<String> = setOf(
+        // Domain 1: Passing & Through-Ball
+        "Passing", "TruePass", "TrueThroughPass", "Cross", "TrueCross",
+        // Domain 2: Shooting & Posture
+        "Shot", "TrueShot", "KickingPosture",
+        // Domain 3: Ball Control & Agility (close-control micro-deflections)
+        "MagneticFeet", "MAGNETIC_FEET", "Agility", "SharpTouchTiming",
+        // Domain 4: Defending & Interception (controlled defender)
+        "OurInterception", "InstantIntercept", "LegGapBlocker", "PlayerSwitch",
+        // Domain 5: Goalkeeper (honest threat/rush coverage)
+        "ThreatPriority", "PanicSave"
+    )
 
     // HIGH: Completeness invariant - explicit set of expected names
     private val EXPECTED_CONTRIBUTOR_NAMES = setOf(
@@ -29,10 +47,10 @@ object AppContributorRegistration {
         "InstantIntercept", "Anticipation",
         // Shoot / Tackle Hub (Slot 2)
         "Shot", "TrueShot", "TrueShotPass", "APEX_FINISHER", "ShotOpportunity",
-        "KickingPosture", "Clearance", "BeastTackle", "PhysicalBarge",
-        // Dash / Dash & Pressure Hub (Slot 4; MagneticFeet also wired under Pass Hub)
-        "SharpTouchTiming", "DashPressure", "BallPress", "MagneticFeet",
-        "MAGNETIC_FEET", "BodyWeightPress", "DREADNOUGHT_BUMPER", "SecondBall",
+        "KickingPosture", "Clearance", "BeastTackle",
+        // Dash / Dash & Pressure + Ball Control Hub (Slot 4)
+        "SharpTouchTiming", "Agility", "DashPressure", "BallPress", "MagneticFeet",
+        "MAGNETIC_FEET", "SecondBall",
         // Manual Overlay GK Trigger Button Hub (strict zero auto-fire)
         "ThreatPriority", "PanicSave", "CrossClaim", "KeeperBias", "KeeperDistribution"
     )
@@ -121,15 +139,13 @@ object AppContributorRegistration {
                         com.assistant.KickingPostureContributor,
                         com.assistant.contributors.ClearanceContributor,
                         com.assistant.contributors.BeastTackleContributor,
-                        com.assistant.contributors.PhysicalBargeContributor,
-                        // Dash / Dash & Pressure Hub (Slot 4; MagneticFeet also wired under Pass Hub)
+                        // Dash / Dash & Pressure + Ball Control Hub (Slot 4)
                         com.assistant.SharpTouchTimingContributor,
+                        com.assistant.AgilityContributor,
                         com.assistant.DashPressureContributor,
                         com.assistant.contributors.BallPressContributor,
                         com.assistant.MagneticFeetContributor,
                         com.assistant.gameplay.AbsoluteMagneticFeetEngine(),
-                        com.assistant.contributors.BodyWeightPressContributor,
-                        com.assistant.gameplay.DreadnoughtBumperEngine(),
                         com.assistant.contributors.SecondBallContributor,
                         // Manual Overlay GK Trigger Button Hub (strict zero auto-fire)
                         com.assistant.contributors.ThreatPriorityContributor,
@@ -139,7 +155,7 @@ object AppContributorRegistration {
                         com.assistant.contributors.KeeperDistributionContributor
                     )
 
-                    // MEDIUM: Runtime assertion for 36-contributor Button-Hub contract
+                    // MEDIUM: Runtime assertion for 34-contributor contract
                     check(allContributors.size == EXPECTED_CONTRIBUTOR_COUNT) {
                         "CRITICAL: Hardcoded contributor list size (${allContributors.size}) != expected ($EXPECTED_CONTRIBUTOR_COUNT)"
                     }

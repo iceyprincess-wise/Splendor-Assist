@@ -73,6 +73,9 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
     @Volatile private var lastPreemptKey: String? = null
     @Volatile private var latchStuckSinceMs = 0L
     @Volatile private var pathClampLogged = false
+    @Volatile var continuousJoystickStrokesEnabled: Boolean = true
+    private val joystickStrokeController = ContinuousJoystickStrokeController()
+    @Volatile private var activeContinuedStroke: GestureDescription.StrokeDescription? = null
     @Synchronized private fun completeDispatch(actionId: String) {
         if (currentActionId == actionId) releaseDispatch()
     }
@@ -261,28 +264,50 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
             val screenStartY = com.assistant.vision.CameraProfile.captureToScreenY(request.startY)
             val screenEndX = com.assistant.vision.CameraProfile.captureToScreenX(request.endX)
             val screenEndY = com.assistant.vision.CameraProfile.captureToScreenY(request.endY)
-            val optimizedPath = generatePrecisionPath(
-                screenStartX,
-                screenStartY,
-                screenEndX,
-                screenEndY,
-                com.assistant.vision.CameraProfile.sourceWidth.toFloat(),
-                com.assistant.vision.CameraProfile.sourceHeight.toFloat()
-            )
+            val screenW = com.assistant.vision.CameraProfile.sourceWidth.toFloat()
+            val screenH = com.assistant.vision.CameraProfile.sourceHeight.toFloat()
             val syncedDuration = clampDispatchDuration(request.duration)
 
-            val stroke = GestureDescription.StrokeDescription(
-                optimizedPath,
-                0L,
-                syncedDuration
+            val plan = joystickStrokeController.planNext(
+                actionClass = request.actionClass,
+                startX = screenStartX,
+                startY = screenStartY,
+                endX = screenEndX,
+                endY = screenEndY,
+                nowMs = System.currentTimeMillis(),
+                enabled = continuousJoystickStrokesEnabled
             )
+            val stroke: GestureDescription.StrokeDescription = when (plan.kind) {
+                ContinuousJoystickStrokeController.StrokePlanKind.CONTINUE_CHAIN,
+                ContinuousJoystickStrokeController.StrokePlanKind.FINISH_CHAIN -> {
+                    val prev = activeContinuedStroke
+                    val contPath = generatePrecisionPath(plan.fromX, plan.fromY, plan.toX, plan.toY, screenW, screenH)
+                    if (prev != null) {
+                        prev.continueStroke(contPath, 0L, syncedDuration, plan.willContinue)
+                    } else {
+                        val fallbackPath = generatePrecisionPath(screenStartX, screenStartY, screenEndX, screenEndY, screenW, screenH)
+                        GestureDescription.StrokeDescription(fallbackPath, 0L, syncedDuration, plan.willContinue)
+                    }
+                }
+                ContinuousJoystickStrokeController.StrokePlanKind.START_CONTINUED -> {
+                    val startPath = generatePrecisionPath(plan.fromX, plan.fromY, plan.toX, plan.toY, screenW, screenH)
+                    GestureDescription.StrokeDescription(startPath, 0L, syncedDuration, true)
+                }
+                ContinuousJoystickStrokeController.StrokePlanKind.ONE_SHOT -> {
+                    activeContinuedStroke = null
+                    val oneShotPath = generatePrecisionPath(screenStartX, screenStartY, screenEndX, screenEndY, screenW, screenH)
+                    GestureDescription.StrokeDescription(oneShotPath, 0L, syncedDuration)
+                }
+            }
+            activeContinuedStroke = if (plan.willContinue) stroke else null
+
             val gesture = GestureDescription.Builder()
                 .addStroke(stroke)
                 .build()
 
             RuntimeLogger.execution(
                 "DIRECT_DISPATCH",
-                "actionId=${request.actionId} source=${request.source} phase=${request.phase} actionClass=${request.actionClass ?: "NONE"} engine=${request.engine.ifBlank { "?" }} duration=$syncedDuration start=($screenStartX,$screenStartY) end=($screenEndX,$screenEndY)"
+                "actionId=${request.actionId} source=${request.source} phase=${request.phase} actionClass=${request.actionClass ?: "NONE"} engine=${request.engine.ifBlank { "?" }} duration=$syncedDuration strokeKind=${plan.kind} start=($screenStartX,$screenStartY) end=($screenEndX,$screenEndY)"
             )
 
             val dispatchFrame = FrameAssembler.current()?.takeIf { it.trusted }
@@ -299,6 +324,8 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
                     }
 
                     override fun onCancelled(gestureDescription: GestureDescription?) {
+                        activeContinuedStroke = null
+                        joystickStrokeController.reset()
                         RuntimeLogger.log("Direct dispatch gesture cancelled actionId=${request.actionId}", "SMART_ASSIST")
                         completeDispatch(request.actionId)
                     }
@@ -314,6 +341,8 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
             )
 
             if (!accepted) {
+                activeContinuedStroke = null
+                joystickStrokeController.reset()
                 lastRejectReason = GestureExecutionAuthority.lastRejectReason
                 cancelTracking(request.actionId, lastRejectReason)
                 releaseDispatch()
@@ -324,6 +353,8 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
 
             accepted
         } catch (t: Throwable) {
+            activeContinuedStroke = null
+            joystickStrokeController.reset()
             cancelTracking(request.actionId, "exception")
             releaseDispatch()
             RuntimeLogger.log(

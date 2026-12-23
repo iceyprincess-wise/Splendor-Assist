@@ -51,6 +51,20 @@ object OverlaySelfMask {
     }
 
     @JvmStatic
+    fun publishScreenRect(tag: String, left: Int, top: Int, right: Int, bottom: Int) {
+        if (right <= left || bottom <= top) {
+            clear(tag)
+            return
+        }
+        rects[tag] = Rect(
+            left - EDGE_PAD,
+            top - EDGE_PAD,
+            right + EDGE_PAD,
+            bottom + EDGE_PAD
+        )
+    }
+
+    @JvmStatic
     fun clear(tag: String) {
         rects.remove(tag)
     }

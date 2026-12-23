@@ -47,7 +47,7 @@ android {
         applicationId = "com.assistant.overlay"
         minSdk = 26
         targetSdk = 36
-        versionCode = 394
+        versionCode = 395
         versionName = "1.0-SECURE-LOCKED"
         
         externalNativeBuild {
@@ -121,9 +121,6 @@ dependencies {
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("com.google.mlkit:text-recognition:16.0.1") {
-        exclude(group = "org.tensorflow", module = "tensorflow-lite-api")
-    }
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
     // Phase 1 foundation: Shizuku shell executor (api 13.1.5 — latest on

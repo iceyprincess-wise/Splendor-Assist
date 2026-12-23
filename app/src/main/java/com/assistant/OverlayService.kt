@@ -24,7 +24,6 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
@@ -47,9 +46,6 @@ import android.view.WindowManager
 import android.view.ViewTreeObserver
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.io.FileWriter
 import java.io.PrintWriter
 import java.text.SimpleDateFormat
@@ -131,13 +127,23 @@ class OverlayService : Service(), ComponentCallbacks2 {
         fun submitScreencapFrame(buffer: java.nio.ByteBuffer, width: Int, height: Int, rowStride: Int, pixelStride: Int): Boolean =
             instance?.submitScreencapFrameImpl(buffer, width, height, rowStride, pixelStride) ?: false
 
+        // 4 GB Redmi 15C capture scale: 0.30x (~480x216 on 1600x720) cuts pixel count
+        // by 44% vs 0.40x while preserving crisp ball, ring, and 2D radar resolution.
+        internal const val CAPTURE_SCALE = 0.30f
+
         // CAPTUREAUTHORITY: the current capture geometry for the screencap
-        // backend to scale to (640x288 landscape / 288x640 portrait at
-        // scale 0.4, same as the MediaProjection path). Falls back to
-        // 640x288 before the first capture setup.
+        // backend to scale to (480x216 landscape / 216x480 portrait at
+        // scale 0.30, same as the MediaProjection path). Falls back to
+        // 480x216 before the first capture setup.
         @JvmStatic
         fun currentCaptureGeometry(): Pair<Int, Int> =
-            instance?.let { if (it.currentWidth > 0 && it.currentHeight > 0) it.currentWidth to it.currentHeight else 640 to 288 } ?: (640 to 288)
+            instance?.let { if (it.currentWidth > 0 && it.currentHeight > 0) it.currentWidth to it.currentHeight else 480 to 216 } ?: (480 to 216)
+
+        @JvmStatic
+        fun refreshTacticalHudVisibility() {
+            try { instance?.tacticalHudOverlay?.refreshVisibility() } catch (_: Throwable) {}
+            try { instance?.buttonHubOverlay?.refreshVisibilityAndLayout(force = true) } catch (_: Throwable) {}
+        }
 
         // SPLENDOR_V42_AUTOHEAL_STATIC_BEGIN
         // Named requestAutoHeal() (not autoHealCapture()) to avoid JVM signature
@@ -186,6 +192,7 @@ class OverlayService : Service(), ComponentCallbacks2 {
     @Volatile private var isRunning = false
     private var modMenuController: ModMenuController? = null
     private var buttonHubOverlay: com.assistant.hub.ButtonHubOverlayController? = null
+    private var tacticalHudOverlay: com.assistant.hub.TacticalHudOverlayController? = null
     private var interceptionBridge: com.assistant.overlay.bridge.InterceptionControlRoomBridge? = null
     private var processingThread: Thread? = null
     // FIX 2 (GC audit): the two vision buffers are a PING-PONG pair.
@@ -294,65 +301,13 @@ class OverlayService : Service(), ComponentCallbacks2 {
 
     private var captureIoThread: android.os.HandlerThread? = null
     private var captureIoHandler: android.os.Handler? = null
-    private var ocrIoThread: android.os.HandlerThread? = null
-    private var ocrIoHandler: android.os.Handler? = null
-    private val ocrCompletionExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
-        Thread(r, "OverlayOCR-Done").apply {
-            isDaemon = true
-            priority = Thread.MIN_PRIORITY
-        }
-    }
-    private val ocrInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
-    private var lastOcrTime = 0L
-    @Volatile private var lastLoggedOcrText = ""
     @Volatile private var lastRecreateSurfacesMs = 0L
     private val RECREATE_COOLDOWN_MS = 15_000L
-    private var reusableBitmap: Bitmap? = null
-    private val taskExecutionLock = ReentrantLock()
-    private val recognizerLock = Any()
-    @Volatile private var recognizer: com.google.mlkit.vision.text.TextRecognizer? = null
-
-    private fun acquireRecognizer(): com.google.mlkit.vision.text.TextRecognizer {
-        val current = recognizer
-        if (current != null) return current
-        return synchronized(recognizerLock) {
-            recognizer ?: TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).also {
-                recognizer = it
-            }
-        }
-    }
-
-    private fun releaseRecognizerIfIdle(): Boolean {
-        if (ocrInFlight.get()) return false
-        val toClose = synchronized(recognizerLock) {
-            if (ocrInFlight.get()) null else recognizer.also { recognizer = null }
-        }
-        if (toClose != null) {
-            try { toClose.close() } catch (_: Throwable) {}
-            return true
-        }
-        return false
-    }
 
     internal fun shedMemoryLoadImpl(tier: Int) {
         if (tier < RuntimePulseEngine.MEMORY_PRESSURE) return
-        val freedOcr = releaseRecognizerIfIdle()
-        var freedBitmap = false
-        if (taskExecutionLock.tryLock()) {
-            try {
-                if (reusableBitmap != null) {
-                    reusableBitmap?.recycle()
-                    reusableBitmap = null
-                    freedBitmap = true
-                }
-            } finally {
-                taskExecutionLock.unlock()
-            }
-        }
         try { com.assistant.SnapshotBufferPool.evict() } catch (_: Throwable) {}
-        if (freedOcr || freedBitmap) {
-            RuntimeLogger.log("MEMORY_SHED tier=$tier: released ocr=$freedOcr bitmap=$freedBitmap", "MEMORY")
-        }
+        RuntimeLogger.log("MEMORY_SHED tier=$tier: evicted snapshot pool", "MEMORY")
     }
 
     @Volatile private var lastFrameProcessedMs = 0L
@@ -688,31 +643,6 @@ class OverlayService : Service(), ComponentCallbacks2 {
         }
         // SPLENDOR_V23B_VISION_BUFFER_REUSE_END
         
-        val ocrNowMs = System.currentTimeMillis()
-        val ocrIntervalMs = com.assistant.GameCoexistenceGovernor.recommendedOcrIntervalMs()
-        val ocrDue = !ocrInFlight.get() &&
-            (ocrNowMs - lastOcrTime >= ocrIntervalMs) &&
-            com.assistant.GameCoexistenceGovernor.shouldRunOcr()
-
-        // Deep copy for OCR (serialized under taskExecutionLock so onTrimMemory()
-        // can never recycle reusableBitmap mid-copy) — only when OCR is due.
-        val ocrReady = if (ocrDue && taskExecutionLock.tryLock()) {
-            try {
-                if (reusableBitmap == null || reusableBitmap!!.isRecycled ||
-                    reusableBitmap!!.width != width || reusableBitmap!!.height != height
-                ) {
-                    reusableBitmap?.recycle()
-                    reusableBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                }
-                reusableBitmap!!.copyPixelsFromBuffer(originalBuffer)
-                true
-            } catch (_: Throwable) {
-                false
-            } finally {
-                taskExecutionLock.unlock()
-            }
-        } else false
-
         // CLOSE IMAGE IMMEDIATELY: Frees native surface, prevents queue backup and faults
         image.close()
 
@@ -720,13 +650,6 @@ class OverlayService : Service(), ComponentCallbacks2 {
         if (startVision) {
             val priorBuffer: java.nio.ByteBuffer? = if (visionLatestInPrevious) reusableVisionBuffer else previousVisionBuffer
             launchVisionFrame(visionBuffer, priorBuffer, width, height, rowStride, pixelStride, capturedAtNanos)
-        }
-
-        // Dispatch OCR onto dedicated low-priority ocrIoHandler (separate from captureIoHandler).
-        if (ocrReady) {
-            lastOcrTime = ocrNowMs
-            val ocrHandler = ocrIoHandler ?: ocrIoThread?.looper?.let { Handler(it) }
-            if (ocrHandler != null) ocrHandler.post { processBitmapForOCR() } else processBitmapForOCR()
         }
     }
 
@@ -933,6 +856,12 @@ class OverlayService : Service(), ComponentCallbacks2 {
                 stage("assemble", t0); t0 = System.nanoTime()
                 recordCaptureFpsTick(System.currentTimeMillis(), processed = true)
                 refreshLiveStatusBadge()
+                try { tacticalHudOverlay?.onRuntimeFrame(frame) } catch (_: Throwable) { }
+                // API 31+ ADPF PerformanceHintManager session on the dedicated vision thread
+                try {
+                    OsThermalAndPerformanceBridge.attachVisionThread(Process.myTid())
+                    OsThermalAndPerformanceBridge.reportVisionWorkNanos(t0 - visionStartedNanos)
+                } catch (_: Throwable) { }
                 // PULSE-2: queue + vision legs (measurement only; t0 here
                 // IS the assemble-end timestamp).
                 try { com.assistant.RuntimePulseEngine.recordVision(capturedAtNanos, visionStartedNanos, t0) } catch (_: Throwable) { }
@@ -978,7 +907,9 @@ class OverlayService : Service(), ComponentCallbacks2 {
                 // it either.
                 if (frameGeneration != visionGeneration.get()) return@launch
                 // WIRE SILOED GK ENGINES: Activate Dive, Claim, Rush, and Block action engines
-                com.assistant.overlay.interceptor.OmnipotentGoalkeeperEngine.scanFrameForOpponentAnimation(visionBuffer, width, height, rowStride)
+                if (SmartAssistRepository.assistMode() != AssistMode.VISUAL_HUD_ONLY) {
+                    com.assistant.overlay.interceptor.OmnipotentGoalkeeperEngine.scanFrameForOpponentAnimation(visionBuffer, width, height, rowStride)
+                }
                 stage("gameState+keeperScan", t0)
             } catch (t: Throwable) {
                 val now = System.currentTimeMillis()
@@ -1375,7 +1306,6 @@ class OverlayService : Service(), ComponentCallbacks2 {
         // first assembled frame — otherwise a never-started capture leaves
         // the registry at 0/55 forever. The frame-path call stays as well.
         try { com.assistant.AppContributorRegistration.ensureRegistered() } catch (t: Throwable) { com.assistant.diagnostic.RuntimeLogger.log("AppContributorRegistration.ensureRegistered at startup failed: ${t.message}", "OVERLAY") }
-        try { com.assistant.CaptaincySkillEngine.init(applicationContext) } catch (t: Throwable) { com.assistant.diagnostic.RuntimeLogger.log("CaptaincySkillEngine.init failed: ${t.message}", "OVERLAY") }
         try { com.assistant.CrowdingZoneDetector.init(applicationContext) } catch (t: Throwable) { com.assistant.diagnostic.RuntimeLogger.log("CrowdingZoneDetector.init failed: ${t.message}", "OVERLAY") }
 
         instance = this
@@ -1384,8 +1314,6 @@ class OverlayService : Service(), ComponentCallbacks2 {
         ChoreographerRenderLoop.start()
         captureIoThread = android.os.HandlerThread("OverlayCaptureIO", android.os.Process.THREAD_PRIORITY_DEFAULT).apply { start() }
         captureIoHandler = android.os.Handler(captureIoThread!!.looper)
-        ocrIoThread = android.os.HandlerThread("OverlayOCRThread", android.os.Process.THREAD_PRIORITY_BACKGROUND).apply { start() }
-        ocrIoHandler = android.os.Handler(ocrIoThread!!.looper)
         initializeOverlayUI()
         interceptionBridge = com.assistant.overlay.bridge.InterceptionControlRoomBridge(com.assistant.overlay.repository.InterceptionRepository.shared(this)).also { it.start() }
         modMenuController = ModMenuController(this).also { it.show() }
@@ -1544,6 +1472,11 @@ class OverlayService : Service(), ComponentCallbacks2 {
             activeButtonHubOverlay = hubCtrl
             hubCtrl.start()
         }
+        if (tacticalHudOverlay == null) {
+            tacticalHudOverlay = com.assistant.hub.TacticalHudOverlayController(this, windowManager).also {
+                it.start()
+            }
+        }
     }
 
     private fun collapseOverlaySurfaceForGameplay() {
@@ -1683,7 +1616,9 @@ class OverlayService : Service(), ComponentCallbacks2 {
             return CaptureResult.INVALID_SESSION
         }
 
-        val scale = 0.4f
+        // 4 GB Redmi 15C tuning: 0.30x scale (~480x216 on 1600x720) cuts pixel count
+        // by 44% vs 0.40x while preserving crisp ball, ring, and 2D radar resolution.
+        val scale = CAPTURE_SCALE
         val metrics = DisplayMetrics()
         var finalWidth: Int
         var finalHeight: Int
@@ -1829,14 +1764,14 @@ class OverlayService : Service(), ComponentCallbacks2 {
                             val orientH: Int
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                                 val orientBounds = windowManager.currentWindowMetrics.bounds
-                                orientW = (orientBounds.width() * 0.4f).toInt() and 0xFFFFFFFE.toInt()
-                                orientH = (orientBounds.height() * 0.4f).toInt() and 0xFFFFFFFE.toInt()
+                                orientW = (orientBounds.width() * CAPTURE_SCALE).toInt() and 0xFFFFFFFE.toInt()
+                                orientH = (orientBounds.height() * CAPTURE_SCALE).toInt() and 0xFFFFFFFE.toInt()
                             } else {
                                 val orientMetrics = DisplayMetrics()
                                 @Suppress("DEPRECATION")
                                 windowManager.defaultDisplay.getRealMetrics(orientMetrics)
-                                orientW = (orientMetrics.widthPixels * 0.4f).toInt() and 0xFFFFFFFE.toInt()
-                                orientH = (orientMetrics.heightPixels * 0.4f).toInt() and 0xFFFFFFFE.toInt()
+                                orientW = (orientMetrics.widthPixels * CAPTURE_SCALE).toInt() and 0xFFFFFFFE.toInt()
+                                orientH = (orientMetrics.heightPixels * CAPTURE_SCALE).toInt() and 0xFFFFFFFE.toInt()
                             }
                             if (orientW > 0 && orientH > 0 && (orientW != currentWidth || orientH != currentHeight)) {
                                 RuntimeLogger.log("KEEPALIVE: display size changed " + currentWidth + "x" + currentHeight + " -> " + orientW + "x" + orientH + "; recreating capture surfaces (orientation change)", "OVERLAY")
@@ -1854,97 +1789,6 @@ class OverlayService : Service(), ComponentCallbacks2 {
         keepAliveHandler.postDelayed(keepAliveRunnable!!, 45000L)
     }
 
-    private fun processBitmapForOCR() {
-        if (!ocrInFlight.compareAndSet(false, true)) return
-        var handedToRecognizer = false
-        try {
-            var snapshot: Bitmap? = null
-            var pooled = false
-            var snapW = 0
-            var snapH = 0
-            if (taskExecutionLock.tryLock()) {
-                try {
-                    val source = reusableBitmap
-                    if (source != null && !source.isRecycled) {
-                        snapW = source.width
-                        snapH = source.height
-                        var pooledSnapshot: Bitmap? = null
-                        try {
-                            val acquired = com.assistant.SnapshotBufferPool.acquire(snapW, snapH, source.config ?: Bitmap.Config.ARGB_8888)
-                            if (com.assistant.SnapshotBufferPool.fill(acquired, source)) {
-                                pooledSnapshot = acquired
-                                pooled = true
-                            } else {
-                                try { acquired.recycle() } catch (_: Throwable) {}
-                            }
-                        } catch (_: Throwable) {}
-                        snapshot = pooledSnapshot ?: source.copy(source.config ?: Bitmap.Config.ARGB_8888, false)
-                    }
-                } finally {
-                    taskExecutionLock.unlock()
-                }
-            }
-            val snap = snapshot ?: return
-            if (snapW <= 0 || snapH <= 0) {
-                try {
-                    if (pooled) com.assistant.SnapshotBufferPool.release(snap) else snap.recycle()
-                } catch (_: Throwable) {}
-                return
-            }
-            val snapshotForClosure = snap
-            val pooledForClosure = pooled
-            val widthForClosure = snapW.toFloat()
-            val heightForClosure = snapH.toFloat()
-            handedToRecognizer = true
-
-            acquireRecognizer().process(InputImage.fromBitmap(snap, 0))
-                .addOnCompleteListener(ocrCompletionExecutor) { task ->
-                    try {
-                        try {
-                            if (pooledForClosure) com.assistant.SnapshotBufferPool.release(snapshotForClosure)
-                            else snapshotForClosure.recycle()
-                        } catch (_: Throwable) {}
-
-                        if (task.isSuccessful) {
-                            val visionText = task.result
-                            val keptBlocks = visionText.textBlocks.filterNot {
-                                com.assistant.vision.OverlaySelfMask.isSelfDrawnCapture(it.boundingBox)
-                            }
-                            val detectedText = keptBlocks.joinToString(" ") { it.text }
-                                .replace("\n", " ")
-                            val gateBlocks = keptBlocks.mapNotNull { b ->
-                                b.boundingBox?.let { box ->
-                                    GamePlanGate.GateBlock(
-                                        b.text,
-                                        box.centerX().toFloat() / widthForClosure,
-                                        box.centerY().toFloat() / heightForClosure
-                                    )
-                                }
-                            }
-
-                            UiStateObserver.observeText(detectedText, gateBlocks)
-                            com.assistant.vision.OverlaySelfMask.tickAndLog()
-
-                            if (detectedText.isNotBlank() && detectedText != lastLoggedOcrText) {
-                                lastLoggedOcrText = detectedText
-                                RuntimeMetricsRegistry.ocrDetections.incrementAndGet()
-                                RuntimeLogger.log("OCR: ${detectedText.take(120)}", "OCR")
-                            }
-                        }
-                    } finally {
-                        ocrInFlight.set(false)
-                        if (RuntimePulseEngine.memoryTier >= RuntimePulseEngine.MEMORY_PRESSURE) {
-                            releaseRecognizerIfIdle()
-                        }
-                    }
-                }
-        } catch (_: Throwable) {
-            if (!handedToRecognizer) ocrInFlight.set(false)
-        } finally {
-            if (!handedToRecognizer) ocrInFlight.set(false)
-        }
-    }
-
     private fun initializeProcessingEngine() {
         isRunning = true
     }
@@ -1952,6 +1796,7 @@ class OverlayService : Service(), ComponentCallbacks2 {
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
         try { buttonHubOverlay?.refreshVisibilityAndLayout(force = true) } catch (_: Throwable) { }
+        try { tacticalHudOverlay?.refreshVisibility() } catch (_: Throwable) { }
         if (captureState == CaptureState.ACTIVE || captureState == CaptureState.AUTHORIZED) {
             postCaptureMaintenance("onConfigurationChanged") {
                 recreateCaptureSurfaces()
@@ -1972,6 +1817,8 @@ class OverlayService : Service(), ComponentCallbacks2 {
         try { buttonHubOverlay?.stop() } catch (_: Throwable) { }
         buttonHubOverlay = null
         activeButtonHubOverlay = null
+        try { tacticalHudOverlay?.stop() } catch (_: Throwable) { }
+        tacticalHudOverlay = null
         modMenuController?.hideLauncher()
         modMenuController?.hide()
         modMenuController = null
@@ -2013,24 +1860,6 @@ class OverlayService : Service(), ComponentCallbacks2 {
         try { captureIoThread?.quitSafely(); captureIoThread?.join(1000L) } catch (_: Throwable) {}
         captureIoThread = null
         captureIoHandler = null
-        try { ocrIoThread?.quitSafely(); ocrIoThread?.join(2000L) } catch (_: Throwable) {}
-        ocrIoThread = null
-        ocrIoHandler = null
-        try { ocrCompletionExecutor.shutdownNow() } catch (_: Throwable) {}
-        try {
-            synchronized(recognizerLock) {
-                recognizer?.close()
-                recognizer = null
-            }
-        } catch (_: Throwable) {}
-        if (taskExecutionLock.tryLock()) {
-            try {
-                reusableBitmap?.recycle()
-                reusableBitmap = null
-            } finally {
-                taskExecutionLock.unlock()
-            }
-        }
 
         ChoreographerRenderLoop.stop()
 
