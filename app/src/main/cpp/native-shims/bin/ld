@@ -306,13 +306,19 @@ NDK_BUILTINS=""
 
 shopt -s nullglob
 builtin_cands=(
+  "$NDK_ROOT"/toolchains/llvm/prebuilt/*/lib/clang/*/lib/linux/libclang_rt.builtins-aarch64-android.a
+  "$NDK_ROOT"/toolchains/llvm/prebuilt/*/lib/clang/*/lib/linux/aarch64/libclang_rt.builtins-aarch64-android.a
+  "$NDK_ROOT"/toolchains/llvm/prebuilt/*/lib64/clang/*/lib/linux/libclang_rt.builtins-aarch64-android.a
   "$NDK_ROOT"/toolchains/llvm/prebuilt/*/lib64/clang/*/lib/linux/aarch64/libclang_rt.builtins-aarch64-android.a
+  "$NDK_ROOT"/toolchains/llvm/prebuilt/lib/clang/*/lib/linux/libclang_rt.builtins-aarch64-android.a
   "$NDK_ROOT"/toolchains/llvm/prebuilt/lib64/clang/*/lib/linux/aarch64/libclang_rt.builtins-aarch64-android.a
 )
 shopt -u nullglob
 
 if [ "${#builtin_cands[@]}" -gt 0 ]; then
   NDK_BUILTINS="${builtin_cands[0]}"
+elif [ -d "$NDK_ROOT/toolchains/llvm" ]; then
+  NDK_BUILTINS="$(find "$NDK_ROOT/toolchains/llvm" -maxdepth 8 -type f -name 'libclang_rt.builtins-aarch64-android.a' 2>/dev/null | head -n 1 || true)"
 fi
 
 if [ -n "$NDK_BUILTINS" ] && [ -f "$NDK_BUILTINS" ]; then

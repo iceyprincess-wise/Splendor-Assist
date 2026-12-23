@@ -52,6 +52,7 @@ set_target_properties(splendor_native PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_options(splendor_native PRIVATE
   -fPIC
   -ftls-model=global-dynamic
+  -mno-outline-atomics
 )
 
 # SPLENDOR_NATIVE_LINK_SHIM_V9_BEGIN
