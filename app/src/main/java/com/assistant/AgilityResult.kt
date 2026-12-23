@@ -18,6 +18,13 @@ import com.assistant.runtime.*
 // (tangential burst-dribble exit vector), burstIntensity (knock-on /
 // sprint exit urgency), threatLevel (combined proximity + closing-speed
 // threat) and predictedDist (projected defender distance at leadTime).
+//
+// closingSpeed is the 11th field and is NOT a native output: AGC computes
+// it in Kotlin from TrackedPlayer velocities with the same formula as
+// AgilityObservation.closingOf (-((relV . d) / |d|), px/s, positive when
+// the defender is closing). It exists so AGC's burst gate can match
+// AgilityContributor's (burst only when closingSpeed > 0f) instead of
+// bursting on burstIntensity alone. Default 0f = no burst (safe direction).
 data class AgilityResult(
     val shieldActive: Boolean,
     val stabilityBoost: Float,
@@ -28,7 +35,8 @@ data class AgilityResult(
     val escapeAngleDegrees: Float,
     val burstIntensity: Float,
     val threatLevel: Float,
-    val predictedDist: Float
+    val predictedDist: Float,
+    val closingSpeed: Float = 0f
 )
 
 /* AgilityEngine moved to NativeBridge */

@@ -1,5 +1,6 @@
 package com.assistant
 
+import com.assistant.runtime.RuntimeEntity
 import com.assistant.runtime.RuntimeFrame
 import kotlin.math.*
 
@@ -22,72 +23,211 @@ const val DEFAULT_PERSPECTIVE_STRETCH_Y = 1.6f
 // px/s, so the product is px and the score stays in px (lower = more urgent).
 const val THREAT_LOOKAHEAD_SEC = 0.25f
 
-/** Pixel motion and distance; referenceSpeed is a model scale, not a game speed stat. */
-data class AgilityObservation(val carrierId: Int, val x: Float, val y: Float,
-    val opponentX: Float, val opponentY: Float, val speed: Float, val distance: Float,
-    val directionDegrees: Float, val turnIntensity: Float, val confidence: Float,
+/**
+ * Pixel motion and distance; referenceSpeed is the capture diagonal (model scale, not a game stat).
+ *
+ * V5 additive trailing defaults (source-compatible with all existing callers/tests):
+ * - headingDegrees: actual carrier velocity heading (atan2(vy, vx)) when moving (>1 px/s),
+ *   else directionDegrees. Passed to native_agility_physics.c so C reconstructs real carrier
+ *   velocity (playerVx, playerVy) instead of projecting speed along a rearward passTargetId.
+ * - carrierVelocityXPerSecond / carrierVelocityYPerSecond: raw measured carrier velocity (px/s).
+ * - captureWidth / captureHeight: live frame dimensions so AgilityContributor scales units
+ *   without relying on stale CameraProfile fallbacks.
+ * - usedCursorFallback: true when carrier was recovered via frame.cursorId after ownerId flickered null.
+ */
+data class AgilityObservation(
+    val carrierId: Int,
+    val x: Float,
+    val y: Float,
+    val opponentX: Float,
+    val opponentY: Float,
+    val speed: Float,
+    val distance: Float,
+    val directionDegrees: Float,
+    val turnIntensity: Float,
+    val confidence: Float,
     val referenceSpeed: Float,
-    val oppVelocityXPerSecond: Float, val oppVelocityYPerSecond: Float,
-    val closingSpeed: Float)
+    val oppVelocityXPerSecond: Float,
+    val oppVelocityYPerSecond: Float,
+    val closingSpeed: Float,
+    val headingDegrees: Float = directionDegrees,
+    val carrierVelocityXPerSecond: Float = 0f,
+    val carrierVelocityYPerSecond: Float = 0f,
+    val captureWidth: Float = 0f,
+    val captureHeight: Float = 0f,
+    val usedCursorFallback: Boolean = false
+)
 
-fun observeAgility(frame: RuntimeFrame,
-    perspectiveStretchY: Float = DEFAULT_PERSPECTIVE_STRETCH_Y): AgilityObservation? {
+private fun isValidAgilityEntity(p: RuntimeEntity): Boolean =
+    p.x.isFinite() && p.y.isFinite() &&
+        p.confidence.isFinite() && p.confidence > 0f &&
+        p.velocityXPerSecond.isFinite() && p.velocityYPerSecond.isFinite()
+
+/**
+ * Pure, zero-allocation explanation of why [observeAgility] returned null on [frame].
+ * Called ONLY on the miss path when logging is due, so Agility can never fail silently.
+ */
+fun explainAgilityObservationMiss(frame: RuntimeFrame): String {
+    if (!frame.enabled) return "assist-disabled"
+    if (!frame.trusted) return "frame-untrusted"
+    if (!frame.hasBall) return "no-possession"
+    if (!frame.captureWidth.isFinite() || !frame.captureHeight.isFinite() ||
+        frame.captureWidth <= 0f || frame.captureHeight <= 0f
+    ) return "invalid-capture-dims"
+
+    val entities = frame.entities
+    var carrierFound = false
+    val ownerId = frame.ownerId
+    if (ownerId != null) {
+        for (i in entities.indices) {
+            val e = entities[i]
+            if (e.id == ownerId && e.teammate && isValidAgilityEntity(e)) {
+                carrierFound = true
+                break
+            }
+        }
+    }
+    if (!carrierFound) {
+        val cursorId = frame.cursorId
+        if (cursorId != null) {
+            for (i in entities.indices) {
+                val e = entities[i]
+                if (e.id == cursorId && e.teammate && isValidAgilityEntity(e)) {
+                    carrierFound = true
+                    break
+                }
+            }
+        }
+    }
+    if (!carrierFound) {
+        return when {
+            ownerId == null && frame.cursorId == null -> "no-owner-or-cursor"
+            else -> "carrier-not-in-entities"
+        }
+    }
+
+    for (i in entities.indices) {
+        val e = entities[i]
+        if (!e.teammate && isValidAgilityEntity(e)) {
+            return "non-finite-kinematics"
+        }
+    }
+    return "no-valid-opponent"
+}
+
+fun observeAgility(
+    frame: RuntimeFrame,
+    perspectiveStretchY: Float = DEFAULT_PERSPECTIVE_STRETCH_Y
+): AgilityObservation? {
     if (!frame.trusted || !frame.hasBall || !frame.captureWidth.isFinite() ||
-        !frame.captureHeight.isFinite() || frame.captureWidth <= 0 || frame.captureHeight <= 0) return null
-    fun valid(p: com.assistant.runtime.RuntimeEntity) = p.x.isFinite() && p.y.isFinite() &&
-        p.confidence.isFinite() && p.confidence > 0f
-    val carrier = frame.entities.firstOrNull { it.id == frame.ownerId && it.teammate && valid(it) } ?: return null
-    if (!carrier.velocityXPerSecond.isFinite() || !carrier.velocityYPerSecond.isFinite()) return null
-    // No58-D3: THREAT selection, not nearest. Every detected defender is
-    // scored by its time-to-intercept proxy (threat = perspective-corrected
-    // distance - closingSpeed * THREAT_LOOKAHEAD_SEC) and the LOWEST score
-    // wins. A farther defender sprinting at the carrier outranks a nearer
-    // one drifting away. closingSpeed is the raw-geometry closing rate
-    // (positive when the gap shrinks); opponent velocities are real — the
-    // frame's predictor projection fills velocityXPerSecond /
-    // velocityYPerSecond for every entity (FrameAssembler), so no
-    // frame-to-frame tracker is needed here. frame.trusted already
-    // guarantees every entity velocity is finite (RuntimeFrame.trusted).
-    // Duplicate ownerIds resolve first-wins (deterministic; a duplicate id
-    // is an upstream data error, not something this function can repair).
+        !frame.captureHeight.isFinite() || frame.captureWidth <= 0f || frame.captureHeight <= 0f
+    ) return null
+
+    // Zero-allocation carrier resolution: prefer ownerId; fall back to ring-marked cursorId
+    // when ownerId transiently flickers null during tight dribbles (never guesses an unowned
+    // teammate when both ownerId and cursorId are null).
+    val entities = frame.entities
+    var carrier: RuntimeEntity? = null
+    var usedCursorFallback = false
+    val ownerId = frame.ownerId
+    if (ownerId != null) {
+        for (i in entities.indices) {
+            val e = entities[i]
+            if (e.id == ownerId && e.teammate && isValidAgilityEntity(e)) {
+                carrier = e
+                break
+            }
+        }
+    }
+    if (carrier == null) {
+        val cursorId = frame.cursorId
+        if (cursorId != null) {
+            for (i in entities.indices) {
+                val e = entities[i]
+                if (e.id == cursorId && e.teammate && isValidAgilityEntity(e)) {
+                    carrier = e
+                    usedCursorFallback = true
+                    break
+                }
+            }
+        }
+    }
+    if (carrier == null) return null
+
+    // No58-D3 + V5 zero-allocation single-pass threat scan:
+    // Every valid defender is scored by time-to-intercept proxy
+    //   threat = perspective-corrected distance - closingSpeed * THREAT_LOOKAHEAD_SEC
+    // Lowest score wins. Single loop eliminates per-frame ArrayList + lambda allocations
+    // on Redmi 15C at 30 fps and avoids duplicate hypot() evaluations.
     val stretch = if (perspectiveStretchY.isFinite() && perspectiveStretchY > 0f) perspectiveStretchY else 1f
-    fun closingOf(opponent: com.assistant.runtime.RuntimeEntity): Float {
-        val dx = opponent.x - carrier.x
-        val dy = opponent.y - carrier.y
+    val cx = carrier.x
+    val cy = carrier.y
+    val cvx = carrier.velocityXPerSecond
+    val cvy = carrier.velocityYPerSecond
+
+    var bestOpponent: RuntimeEntity? = null
+    var bestThreat = Float.POSITIVE_INFINITY
+    var bestDistance = 0f
+    var bestClosing = 0f
+
+    for (i in entities.indices) {
+        val opp = entities[i]
+        if (opp.teammate || !isValidAgilityEntity(opp)) continue
+        val dx = opp.x - cx
+        val dy = opp.y - cy
         val rawDist = hypot(dx, dy)
-        if (rawDist <= 0f) return 0f
-        val relVx = opponent.velocityXPerSecond - carrier.velocityXPerSecond
-        val relVy = opponent.velocityYPerSecond - carrier.velocityYPerSecond
-        return -((relVx * dx + relVy * dy) / rawDist)
+        val closing = if (rawDist > 0f) {
+            val relVx = opp.velocityXPerSecond - cvx
+            val relVy = opp.velocityYPerSecond - cvy
+            -((relVx * dx + relVy * dy) / rawDist)
+        } else 0f
+        val dist = hypot(dx, dy * stretch)
+        val threat = dist - closing * THREAT_LOOKAHEAD_SEC
+        if (threat.isFinite() && threat < bestThreat) {
+            bestThreat = threat
+            bestOpponent = opp
+            bestDistance = dist
+            bestClosing = closing
+        }
     }
-    fun threatOf(opponent: com.assistant.runtime.RuntimeEntity): Float {
-        val dx = opponent.x - carrier.x
-        val dy = (opponent.y - carrier.y) * stretch
-        val distance = hypot(dx, dy)
-        return distance - closingOf(opponent) * THREAT_LOOKAHEAD_SEC
-    }
-    val opponent = frame.entities.filter { !it.teammate && valid(it) }
-        .minByOrNull { threatOf(it) } ?: return null
-    val speed = hypot(carrier.velocityXPerSecond, carrier.velocityYPerSecond)
-    val distance = hypot(opponent.x - carrier.x, (opponent.y - carrier.y) * stretch)
-    val closingSpeed = closingOf(opponent)
+    val opponent = bestOpponent ?: return null
+
+    val speed = hypot(cvx, cvy)
     val reference = hypot(frame.captureWidth, frame.captureHeight)
-    if (!speed.isFinite() || !distance.isFinite() || !reference.isFinite()) return null
-    val heading = atan2(carrier.velocityYPerSecond, carrier.velocityXPerSecond)
+    if (!speed.isFinite() || !bestDistance.isFinite() || !bestClosing.isFinite() || !reference.isFinite()) return null
+
+    val heading = atan2(cvy, cvx)
     val desired = if (frame.passTargetId != null && frame.passTargetX.isFinite() && frame.passTargetY.isFinite())
-        atan2(frame.passTargetY - carrier.y, frame.passTargetX - carrier.x) else heading
-    // No58-D4: the field is named directionDegrees, not headingDegrees: it
-    // holds the DESIRED direction (toward the pass target) when a pass
-    // target is set, and the velocity heading otherwise. The old name lied
-    // on the pass-target branch; the value is unchanged. A stationary
-    // carrier (speed == 0) has no heading, so turn is 0 even with a pass
-    // target — intended, not a missing branch.
+        atan2(frame.passTargetY - cy, frame.passTargetX - cx) else heading
+    // No58-D4: directionDegrees holds the DESIRED direction (toward passTarget when set,
+    // velocity heading otherwise). headingDegrees carries the ACTUAL carrier velocity heading
+    // when moving (>1 px/s) so native kinematics project along real motion rather than a
+    // rearward pass target.
     val turn = if (speed > 0f) abs(atan2(sin(desired - heading), cos(desired - heading))) / PI.toFloat() else 0f
-    // No58-D5: confidence is the weakest link (min of frame, carrier and
-    // opponent), coerced to 0..1. Entity confidences are not capped at 1 by
-    // valid(), so the coerce is load-bearing when one exceeds 1.
-    return AgilityObservation(carrier.id, carrier.x, carrier.y, opponent.x, opponent.y, speed, distance,
-        Math.toDegrees(desired.toDouble()).toFloat(), turn,
-        minOf(frame.confidence, carrier.confidence, opponent.confidence).coerceIn(0f, 1f), reference,
-        opponent.velocityXPerSecond, opponent.velocityYPerSecond, closingSpeed)
+    val desiredDeg = Math.toDegrees(desired.toDouble()).toFloat()
+    val headingDeg = if (speed > 1f) Math.toDegrees(heading.toDouble()).toFloat() else desiredDeg
+
+    // No58-D5: confidence is the weakest link (min of frame, carrier and opponent), coerced to 0..1.
+    return AgilityObservation(
+        carrierId = carrier.id,
+        x = cx,
+        y = cy,
+        opponentX = opponent.x,
+        opponentY = opponent.y,
+        speed = speed,
+        distance = bestDistance,
+        directionDegrees = desiredDeg,
+        turnIntensity = turn,
+        confidence = minOf(frame.confidence, carrier.confidence, opponent.confidence).coerceIn(0f, 1f),
+        referenceSpeed = reference,
+        oppVelocityXPerSecond = opponent.velocityXPerSecond,
+        oppVelocityYPerSecond = opponent.velocityYPerSecond,
+        closingSpeed = bestClosing,
+        headingDegrees = headingDeg,
+        carrierVelocityXPerSecond = cvx,
+        carrierVelocityYPerSecond = cvy,
+        captureWidth = frame.captureWidth,
+        captureHeight = frame.captureHeight,
+        usedCursorFallback = usedCursorFallback
+    )
 }

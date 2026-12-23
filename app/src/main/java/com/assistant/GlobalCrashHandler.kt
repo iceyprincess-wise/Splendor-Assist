@@ -30,6 +30,7 @@ class GlobalCrashHandler(
 
     override fun uncaughtException(t: Thread, e: Throwable) {
         try { CrashForensics.onUncaught(t, e) } catch (t2: Throwable) { android.util.Log.e("GlobalCrashHandler", "CrashForensics.onUncaught failed", t2) }
+        try { com.assistant.diagnostic.RuntimeLogger.flushAll(200L) } catch (_: Throwable) { }
         try {
             writeJavaCrashMarker(t)
         } catch (t2: Throwable) { android.util.Log.e("GlobalCrashHandler", "writeJavaCrashMarker failed", t2) }
@@ -162,6 +163,18 @@ class GlobalCrashHandler(
             sb.appendLine()
             sb.appendLine("--- FEATURE HEALTH AUDIT ---")
             sb.appendLine(probeFeatures(ctx))
+            sb.appendLine()
+            // Phase 2 (DiagnosticsAuthority): SYSTEM VIEW from the
+            // in-memory cache — a crash report never runs a live
+            // collection. probeFeatures() is untouched.
+            // #133: fall back to the persisted file when the main-process
+            // cache is empty — the :survival watcher writes the same
+            // deathwatch/systemview.txt, so a crash whose main-process
+            // collector never ran still names the freezer state. A file
+            // read, not a collection; a stale view is self-identifying
+            // (its first line carries "Collected at : <timestamp>").
+            sb.appendLine("--- SYSTEM VIEW (SHIZUKU, last collected) ---")
+            sb.appendLine(DiagnosticsAuthority.cachedSystemView()?.formatForReport() ?: DiagnosticsAuthority.readPersistedSystemView() ?: "not collected (Shizuku not bound or no staleness trigger fired)")
             sb.appendLine()
             sb.appendLine("--- END ---")
             return sb.toString()
@@ -400,59 +413,33 @@ class GlobalCrashHandler(
                 EngineEntry("GoalkeeperDetector","com.assistant.GoalkeeperDetector","ACTIVE","runs every frame inside VisionCore"),
                 EngineEntry("GoalDetector","com.assistant.GoalDetector","ACTIVE","runs every frame; MIN_PIXEL_COUNT=12 score-based detection"),
                 EngineEntry("BallCandidateEngine","com.assistant.BallCandidateEngine","ACTIVE","runs every frame on filtered blobs"),
-                EngineEntry("TrainedDetectionEngine","com.assistant.TrainedDetectionEngine","PASSIVE","side-load only: reads /sdcard/Splendor-Assist/splendor_detector.tflite (SHA-pinned v3, AGPL-3.0) or the asset; MISSING_MODEL until placed, then async inference feeds VisionCore (ball/keeper/players) with the heuristic owning every frame"),
                 EngineEntry("ConnectedComponentEngine","com.assistant.ConnectedComponentEngine","ACTIVE","BFS blob extraction runs every frame"),
                 EngineEntry("FrameScanner","com.assistant.FrameScanner","ACTIVE","pixel scan hot-loop runs every frame"),
-                EngineEntry("MagneticFeetContributor","com.assistant.MagneticFeetContributor","ACTIVE","vision-backed possession movement assist; bounded MOVE contribution"),
-                EngineEntry("ShotContributor","com.assistant.contributors.ShotContributor","ACTIVE","fires only on real goal detection; no hallucinated aim points"),
-                EngineEntry("PassingContributor","com.assistant.PassingContributor","ACTIVE","fires when viable pass lanes exist"),
-                EngineEntry("CrossContributor","com.assistant.CrossContributor","ACTIVE","fires on crossing lane detection"),
-                EngineEntry("DefenseContributor","com.assistant.DefenseContributor","ACTIVE","fires when !hasBall and defenders threatening"),
-                EngineEntry("InstantInterceptContributor","com.assistant.InstantInterceptContributor","ACTIVE","0-delay intercept on opponent proximity"),
-                EngineEntry("BuildUpPressContributor","com.assistant.BuildUpPressContributor","ACTIVE","build-up press when opponent in possession"),
-                EngineEntry("BallRetentionShieldContributor","com.assistant.BallRetentionShieldContributor","ACTIVE","shield on possession + pressure"),
-                EngineEntry("SpeedCompensationContributor","com.assistant.SpeedCompensationContributor","ACTIVE","reads all bus signals for duration scaling"),
-                EngineEntry("TrueShotContributor","com.assistant.TrueShotContributor","ACTIVE","high-accuracy shot with keeper bias"),
-                EngineEntry("TrueCrossContributor","com.assistant.TrueCrossContributor","ACTIVE","precision cross delivery"),
-                EngineEntry("TruePassContributor","com.assistant.TruePassContributor","ACTIVE","true target passing with receiver prediction"),
-                EngineEntry("SmartAssistUltimateCorrectorContributor","com.assistant.SmartAssistUltimateCorrectorContributor","ACTIVE","ultimate corrector — last-resort normalizer"),
-                EngineEntry("KeeperFeedbackContributor","com.assistant.KeeperFeedbackContributor","ACTIVE","goalkeeper real-position feedback"),
-                EngineEntry("AgilityContributor","com.assistant.AgilityContributor","ACTIVE","agility-based movement contributor"),
-                EngineEntry("AttackingVectorContributor","com.assistant.AttackingVectorContributor","ACTIVE","attacking vector director"),
-                EngineEntry("ForwardRunContributor","com.assistant.ForwardRunContributor","ACTIVE","forward run opportunity contributor"),
-                EngineEntry("TouchRecoveryContributor","com.assistant.TouchRecoveryContributor","ACTIVE","ball retention touch recovery"),
-                EngineEntry("InterceptMatrixContributor","com.assistant.InterceptMatrixContributor","ACTIVE","defensive intercept matrix"),
-                EngineEntry("DashAnchorContributor","com.assistant.DashAnchorContributor","ACTIVE","dash anchor with pressure fallback"),
-                EngineEntry("DashPressureContributor","com.assistant.DashPressureContributor","ACTIVE","dash under defensive pressure"),
-                EngineEntry("ShotOpportunityContributor","com.assistant.ShotOpportunityContributor","ACTIVE","shot opportunity analyzer"),
-                EngineEntry("DefenseAuthorityContributor","com.assistant.DefenseAuthorityContributor","ACTIVE","defensive authority claim"),
-                EngineEntry("ShotAnticipationContributor","com.assistant.ShotAnticipationContributor","ACTIVE","shot anticipation keeper response"),
-                EngineEntry("ReceiverEngagementContributor","com.assistant.ReceiverEngagementContributor","ACTIVE","receiver engagement for passing"),
-                EngineEntry("OverloadPlaystyleContributor","com.assistant.OverloadPlaystyleContributor","ACTIVE","overload playstyle contributor"),
-                EngineEntry("WingBlockContributor","com.assistant.WingBlockContributor","ACTIVE","wing block defensive contributor"),
-                EngineEntry("EvadeContributor","com.assistant.EvadeContributor","ACTIVE","evade/dodge contributor"),
-                EngineEntry("SupportContributor","com.assistant.SupportContributor","ACTIVE","support movement contributor"),
-                EngineEntry("ThreatPriorityContributor","com.assistant.contributors.ThreatPriorityContributor","ACTIVE","defensive threat priority; fires when !hasBall and threat detected"),
-                EngineEntry("CrossClaimContributor","com.assistant.contributors.CrossClaimContributor","ACTIVE","goalkeeper cross claim"),
-                EngineEntry("KeeperBiasContributor","com.assistant.contributors.KeeperBiasContributor","ACTIVE","keeper positional bias"),
-                EngineEntry("PanicSaveContributor","com.assistant.contributors.PanicSaveContributor","ACTIVE","1v1 panic save — highest urgency keeper"),
-                EngineEntry("BallPressContributor","com.assistant.contributors.BallPressContributor","ACTIVE","out-of-possession pressing"),
-                EngineEntry("PressEvadeContributor","com.assistant.contributors.PressEvadeContributor","ACTIVE","press evasion when being pressed"),
-                                EngineEntry("CrossDeliveryContributor","com.assistant.contributors.CrossDeliveryContributor","ACTIVE","cross into goal box delivery"),
-                EngineEntry("HybridOmnipotentMatrixEngine","com.assistant.HybridOmnipotentMatrixEngine","ACTIVE","direct intercept injector; 16ms cooldown; bypasses contributor registry"),
-                EngineEntry("AntiCutbackSubEngine","com.assistant.AntiCutbackSubEngine","ACTIVE","anti-cutback defensive sub-engine"),
-                EngineEntry("ConnectionHealEngine","com.assistant.ConnectionHealEngine","ACTIVE","WiFi rescan+rebind on HOLD; 15s cooldown"),
-                EngineEntry("InputLatencyEngine","com.assistant.InputLatencyEngine","ACTIVE","main-thread dispatch latency; 6s boot suppress"),
-                EngineEntry("InputPriorityEngine","com.assistant.InputPriorityEngine","ACTIVE","URGENT_DISPLAY priority; re-applies every 500ms"),
-                EngineEntry("TouchQualityEngine","com.assistant.TouchQualityEngine","ACTIVE","OOM adj + IRQ stall monitor"),
-                EngineEntry("MemoryPressureBusEngine","com.assistant.MemoryPressureBusEngine","ACTIVE","memory tier → bus publish"),
-                EngineEntry("StutterPulseEngine","com.assistant.StutterPulseEngine","ACTIVE","burst radar; BURST_MULT=4 for 30fps eFootball on 90Hz panel"),
-                EngineEntry("BurstForensicsEngine","com.assistant.BurstForensicsEngine","ACTIVE","burst classifier; now correctly publishes to AdapterSignalBus"),
-                EngineEntry("LagVerdictEngine","com.assistant.LagVerdictEngine","ACTIVE","SMOOTH/JITTERY/CHOKING verdict; CHOKE_STALLS=18"),
-                EngineEntry("LoadShedGovernor","com.assistant.LoadShedGovernor","ACTIVE","load shed; 10s boot grace; ARM_POLLS=4"),
-                EngineEntry("FramePacingEngine","com.assistant.FramePacingEngine","ACTIVE","vsync bucket mixture analysis; real stall detection"),
-                EngineEntry("SpeedCompensationEngine","com.assistant.SpeedCompensationEngine","ACTIVE","speed compensation math; called by SpeedCompensationContributor"),
-                EngineEntry("AutoEvadeEngine","com.assistant.AutoEvadeEngine","ACTIVE","auto-evade evasion path")
+                EngineEntry("ButtonHubCoordinator","com.assistant.hub.ButtonHubCoordinator","ACTIVE","strict user-triggered button-hub dispatcher (zero autonomous fire)"),
+                EngineEntry("ButtonHubOverlayController","com.assistant.hub.ButtonHubOverlayController","ACTIVE","touchable overlay trigger pads for Pass/Through/Shoot/Manual GK"),
+                EngineEntry("MagneticFeetContributor","com.assistant.MagneticFeetContributor","ACTIVE","wired to Dash & Pressure Hub + Pass Hub"),
+                EngineEntry("ShotContributor","com.assistant.contributors.ShotContributor","ACTIVE","wired to Shoot/Tackle Hub"),
+                EngineEntry("PassingContributor","com.assistant.PassingContributor","ACTIVE","wired to Pass/Switch Hub"),
+                EngineEntry("CrossContributor","com.assistant.CrossContributor","ACTIVE","wired to Pass/Switch Hub (flick up/down/right)"),
+                EngineEntry("InstantInterceptContributor","com.assistant.InstantInterceptContributor","ACTIVE","wired to Through/Match-up Hub"),
+                EngineEntry("TrueShotContributor","com.assistant.TrueShotContributor","ACTIVE","wired to Shoot/Tackle Hub"),
+                EngineEntry("TrueCrossContributor","com.assistant.TrueCrossContributor","ACTIVE","wired to Pass/Switch Hub"),
+                EngineEntry("TruePassContributor","com.assistant.TruePassContributor","ACTIVE","wired to Pass/Switch Hub"),
+                EngineEntry("TrueThroughPassContributor","com.assistant.TrueThroughPassContributor","ACTIVE","wired to Through/Match-up Hub"),
+                EngineEntry("TrueShotPassContributor","com.assistant.TrueShotPassContributor","ACTIVE","wired to Shoot/Tackle Hub"),
+                EngineEntry("DashPressureContributor","com.assistant.DashPressureContributor","ACTIVE","wired to Dash & Pressure Hub (Slot 4 evdev)"),
+                EngineEntry("ShotOpportunityContributor","com.assistant.ShotOpportunityContributor","ACTIVE","wired to Shoot/Tackle Hub"),
+                EngineEntry("WingBlockContributor","com.assistant.WingBlockContributor","ACTIVE","wired to Through/Match-up Hub"),
+                EngineEntry("ThreatPriorityContributor","com.assistant.contributors.ThreatPriorityContributor","ACTIVE","wired to Manual Overlay GK Button Hub"),
+                EngineEntry("CrossClaimContributor","com.assistant.contributors.CrossClaimContributor","ACTIVE","wired to Manual Overlay GK Button Hub"),
+                EngineEntry("KeeperBiasContributor","com.assistant.contributors.KeeperBiasContributor","ACTIVE","wired to Manual Overlay GK Button Hub"),
+                EngineEntry("PanicSaveContributor","com.assistant.contributors.PanicSaveContributor","ACTIVE","wired to Manual Overlay GK Button Hub"),
+                EngineEntry("BallPressContributor","com.assistant.contributors.BallPressContributor","ACTIVE","wired to Dash & Pressure Hub"),
+                EngineEntry("CrossDeliveryContributor","com.assistant.contributors.CrossDeliveryContributor","ACTIVE","wired to Pass/Switch Hub"),
+                EngineEntry("PlayerSwitchContributor","com.assistant.contributors.PlayerSwitchContributor","ACTIVE","wired to Pass/Switch Hub (Defending)"),
+                EngineEntry("InputPriorityEngine","com.assistant.InputPriorityEngine","PASSIVE","retired from :survival"),
+                EngineEntry("TouchQualityEngine","com.assistant.TouchQualityEngine","PASSIVE","retired from :survival"),
+                EngineEntry("MemoryPressureBusEngine","com.assistant.MemoryPressureBusEngine","PASSIVE","retired from :survival")
             )
 
             for (e in engines) {
@@ -479,31 +466,6 @@ class GlobalCrashHandler(
                 } else if (e.expectedStatus != "ACTIVE") {
                     out.appendLine("           WHY ${e.expectedStatus}: ${e.why}")
                 }
-            }
-            out.appendLine()
-
-            out.appendLine("═══ LOAD SHED GOVERNOR ═══")
-            try {
-                val lsg = Class.forName("com.assistant.LoadShedGovernor")
-                // Batch 6c (v219 item g): the old call read the level by
-                // direct reflective field access on the object class.
-                // That throws NoSuchFieldException two ways: the Kotlin
-                // backing field for `var level` is private (getField
-                // finds public fields only), and it is an INSTANCE field
-                // of the object, not a static — so the catch printed
-                // "[FAIL] LoadShedGovernor: level" (the exception message
-                // IS the field name) in all three v219 crash reports.
-                // Read it the way the neighbouring sections already do:
-                // the public getLevel() on the object INSTANCE.
-                val level = lsg.getMethod("getLevel").invoke(lsg.getField("INSTANCE").get(null)) as? String ?: "UNKNOWN"
-                out.appendLine("  current level     : $level")
-                out.appendLine("  NONE=full engines  LIGHT=minor shed  HEAVY=major shed (kills most gameplay compute)")
-                if (level == "HEAVY") {
-                    out.appendLine("  *** HEAVY LOAD SHED ACTIVE — gameplay engines severely throttled ***")
-                    out.appendLine("      This is the primary cause of poor gameplay effectiveness when present")
-                }
-            } catch (e: Throwable) {
-                out.appendLine("  [FAIL] LoadShedGovernor: ${e.message}")
             }
             out.appendLine()
 

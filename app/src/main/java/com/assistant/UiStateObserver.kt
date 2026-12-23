@@ -27,4 +27,9 @@ object UiStateObserver {
             .firstOrNull { normalized.contains(it) } ?: return
         UiExecutionGate.block("ocr:$reason")
     }
+
+    fun observeText(text: String, blocks: List<GamePlanGate.GateBlock>) {
+        observeText(text)
+        try { GamePlanGate.observe(text, blocks) } catch (_: Throwable) { }
+    }
 }

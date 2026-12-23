@@ -14,8 +14,8 @@ import com.assistant.diagnostic.registry.AdapterHealthRegistry
 /*
  * D31-5: this engine was dead - start() had no callers repo-wide, so no
  * recovery scan ever ran. It is NOT superseded: WatchdogAdapterService
- * (the :survival watchdog) restarts only performance_engine and
- * gameplay_engine, every 15s with no cooldown; it cannot restart itself,
+ * (the :survival watchdog) restarts only gameplay_engine,
+ * every 15s with no cooldown; it cannot restart itself,
  * and nothing else re-launches it after death - IgnitionEngine.ignite()
  * is a one-shot at boot. This engine is the only mechanism that can
  * restart adapter_watchdog, and it must run in the MAIN process to do
@@ -28,6 +28,7 @@ import com.assistant.diagnostic.registry.AdapterHealthRegistry
  * re-delivery, so the two scanners cannot fight each other.
  */
 object AdapterRecoveryEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "AdapterRecoveryEngine")
 
     private val handler =
         Handler(Looper.getMainLooper())
@@ -67,8 +68,6 @@ object AdapterRecoveryEngine {
 
         private val adapterMap =
         mapOf(
-            "performance_engine" to
-                "com.assistant.PerformanceEngineService",
 
             "adapter_watchdog" to
                 "com.assistant.adapter.watchdog.WatchdogAdapterService",
@@ -206,8 +205,9 @@ object AdapterRecoveryEngine {
                                 // happened within the logged 67 s: OFFLINE needs
                                 // a 120 s-stale heartbeat, so the first launch
                                 // could only fire ~17:03:10, past log end, and
-                                // the filter telemetry (perf_device.txt, read
-                                // by FilterEngine) stayed frozen meanwhile.
+                                // the filter telemetry (perf_device.txt,
+                                // formerly read by the deleted FilterEngine)
+                                // stayed frozen meanwhile.
                                 // An adapter whose last heartbeat PREDATES this
                                 // engine's start died before this process did —
                                 // it is not a slow heartbeat, it is a known-dead

@@ -22,13 +22,6 @@ class SmartAssistControlRoomBridge(
         repository.updateThresholds(pass, shot, cross)
     }
 
-    // No66-D34: the authority path (twin parity) — the activity's authority
-    // slider used to call repo + coordinator directly; the bridge owns the
-    // pair-write now so the bridge is the single write path for the room.
-    fun updateAuthority(authority: Int) {
-        repository.updateAuthority(authority)
-        com.assistant.RuntimePerformanceCoordinator.updateAuthority(authority)
-    }
     
     fun saveCurrentSettings(): Boolean {
         return try {

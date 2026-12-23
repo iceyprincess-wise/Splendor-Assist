@@ -1,6 +1,7 @@
 package com.assistant
 
 object SpaceOccupancyEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "SpaceOccupancyEngine")
 
     private const val GRID_COLUMNS = 8
     private const val GRID_ROWS = 6

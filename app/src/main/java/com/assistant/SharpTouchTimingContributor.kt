@@ -16,9 +16,17 @@ object SharpTouchTimingContributor : GameplayContributor {
         EngineCapability.PASSING,
         EngineCapability.DEFENSE
     )
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "SharpTouchTiming",
+        maxFrameAgeMs = 120L,
+        maxComputeBudgetMs = 2f
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && !frame.panic && frame.entities.isNotEmpty()
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
-        if (!frame.trusted) return null
+        if (!fastGate(frame)) return null
 
         val scene = try { SceneTracker.current() } catch (_: Throwable) { null } ?: return null
         val players = scene.trackedPlayers
@@ -42,7 +50,9 @@ object SharpTouchTimingContributor : GameplayContributor {
             }
         }
 
-        if (activePlayer == null || minDist > 180f) return null
+        // Sharp-touch timing is only meaningful when the active player is actually
+        // within striking/touch range of the ball (75 px at 640x288, not 180 px).
+        if (activePlayer == null || minDist > 75f) return null
 
         val result = SharpTouchTimingEngine.evaluateTiming(
             ballX = frame.ballX,
@@ -65,30 +75,43 @@ object SharpTouchTimingContributor : GameplayContributor {
             return null
         }
 
+        val goalAhead = frame.goalDetected &&
+            (frame.attackDirection == 0 || (frame.goalCenterX - frame.ballX) * frame.attackDirection > 0f)
         val action = when {
-            frame.hasBall && frame.goalDetected -> ActionClass.SHOT
-            frame.hasBall -> ActionClass.PASS
+            frame.hasBall && goalAhead -> ActionClass.SHOT
+            frame.hasBall -> {
+                if (frame.viableLaneCount <= 0 || frame.passTargetX <= 0f || frame.passTargetY <= 0f) return null
+                ActionClass.PASS
+            }
             else -> ActionClass.DEFEND
         }
 
-        // No68-I-D12: same class as No68-I-D1 — a SHOT must aim at the goal,
-        // not at the pass target or the ball.
-        // No68-I-D43 (reconstruction fix): the first tracer's D12 applied the
-        // goal-centre aim whenever goalDetected, including DEFEND frames
-        // (!hasBall), where the target must stay the ball — a DEFEND drag
-        // toward the goal centre sends the defender goal-side instead of to
-        // the ball. Gate the goal aim on the action actually being SHOT.
-        val targetX = if (action == ActionClass.SHOT) frame.goalCenterX else if (frame.passTargetX > 0f) frame.passTargetX else frame.ballX
-        val targetY = if (action == ActionClass.SHOT) frame.goalCenterY else if (frame.passTargetY > 0f) frame.passTargetY else frame.ballY
+        val targetX = when (action) {
+            ActionClass.SHOT -> frame.goalCenterX
+            ActionClass.PASS -> frame.passTargetX
+            else -> frame.ballX
+        }
+        val targetY = when (action) {
+            ActionClass.SHOT -> frame.goalCenterY
+            ActionClass.PASS -> frame.passTargetY
+            else -> frame.ballY
+        }
+
+        val isDiscrete = action == ActionClass.SHOT || action == ActionClass.PASS
+        val cleanDur = antiLatency.cleanseDuration(
+            (result.optimalFrameOffset * 16L).coerceAtLeast(16L),
+            isDiscreteTap = isDiscrete
+        )
 
         return EngineContribution(
             engine = engineName,
             actionClass = action,
             targetX = targetX,
             targetY = targetY,
-            authority = result.timingAuthority,
+            authority = result.timingAuthority.coerceIn(0.45f, 0.78f),
             confidence = frame.confidence,
-            durationHintMs = (result.optimalFrameOffset * 16L).coerceAtLeast(16L)
+            durationHintMs = cleanDur,
+            targetEntityId = if (action == ActionClass.DEFEND) activePlayer.id else null
         )
     }
 }

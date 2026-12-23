@@ -46,6 +46,7 @@ data class BeastWindow(
 )
 
 object BeastTackleEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "BeastTackleEngine")
 
     /** Inside this, the presser can go in hard. */
     const val BEAST_RADIUS_FRACTION_OF_HEIGHT = 0.12f
@@ -58,21 +59,56 @@ object BeastTackleEngine {
     /** Carrier must be this far ahead of the tight line (px). */
     const val LINE_CLEARANCE_PX = 40f
 
+    // FOLLOW-UP (2026-11-29): the v328 match closed this window on
+    // every frame and the reason was computed and discarded — the log
+    // never said WHY no tackle was offered. Log the close reason +
+    // the three measurements, throttled to one line per 5 s so the
+    // per-frame window evaluation cannot spam. No gate changed.
+    @Volatile private var lastClosedLogMs = 0L
+
     fun window(frame: RuntimeFrame): BeastWindow {
-        val closed = { reason: String -> BeastWindow(false, reason, null) }
+        // NEXT-FIX (2026-11-29): radius anomaly probe — v331 implied an
+        // effective radius of 28–35 px vs the nominal 76.8 px, and the
+        // dist/radius spaces may differ. The radius + captureHeight are
+        // logged on every BEAST-CLOSED line so the next session
+        // resolves the anomaly. Declared BEFORE closed() (a local fun
+        // can only see vals declared above it). No gate changed.
+        val radius = BEAST_RADIUS_FRACTION_OF_HEIGHT * frame.captureHeight
+        val captureHeight = frame.captureHeight
+        // CI REPAIR (2026-11-29, run 46284592013): `closed` was a lambda
+        // literal with default parameter values — Kotlin lambda
+        // literals do not support defaults, and named-argument calls
+        // on a lambda resolve to invoke() with the wrong arity. A
+        // local fun supports defaults + named arguments. Log text,
+        // 5 s throttle and every gate are identical.
+        fun closed(reason: String, ballSpeed: Float = Float.NaN, dist: Float = Float.NaN, dot: Float = Float.NaN): BeastWindow {
+            val now = System.currentTimeMillis()
+            if (now - lastClosedLogMs >= 5_000L) {
+                lastClosedLogMs = now
+                try {
+                    com.assistant.diagnostic.RuntimeLogger.log(
+                        "BEAST-CLOSED reason=$reason ballSpeed=$ballSpeed dist=$dist dot=$dot radius=$radius captureHeight=$captureHeight",
+                        "BEAST"
+                    )
+                } catch (_: Throwable) { }
+            }
+            return BeastWindow(false, reason, null)
+        }
         if (!frame.trusted || frame.hasBall) return closed("no-ball-or-ours")
         if (frame.captureWidth <= 0f || frame.captureHeight <= 0f) return closed("no-capture")
         val ballSpeed = hypot(frame.ballVelocityXPerSecond, frame.ballVelocityYPerSecond)
         if (!ballSpeed.isFinite() || ballSpeed > STRUCK_BALL_SPEED_PX_PER_S) {
-            return closed("ball-struck")
+            return closed("ball-struck", ballSpeed = ballSpeed)
         }
         val teammates = frame.entities.filter { it.teammate }
         if (teammates.isEmpty()) return closed("no-teammates")
-        val radius = BEAST_RADIUS_FRACTION_OF_HEIGHT * frame.captureHeight
         val presser = teammates.minByOrNull { t -> hypot(t.x - frame.ballX, t.y - frame.ballY) }
             ?: return closed("no-presser")
         val dist = hypot(presser.x - frame.ballX, presser.y - frame.ballY)
-        if (dist > radius) return closed("out-of-range")
+        // D2/D14: beaten presser (shared tracker — a tackle loss
+        // blocks the beast re-offer too). New carrier = new duel.
+        if (BeatenPresserTracker.isBeaten(frame, presser.id)) return closed("beaten-cooldown", ballSpeed = ballSpeed, dist = dist)
+        if (dist > radius) return closed("out-of-range", ballSpeed = ballSpeed, dist = dist)
         // RISK GATE 1 — from behind.
         val ax = frame.ballX - presser.x
         val ay = frame.ballY - presser.y
@@ -81,7 +117,7 @@ object BeastTackleEngine {
         if (mLen > 1f) {
             val dot = (ax / aLen) * (frame.ballVelocityXPerSecond / mLen) +
                 (ay / aLen) * (frame.ballVelocityYPerSecond / mLen)
-            if (dot > FROM_BEHIND_DOT) return closed("from-behind")
+            if (dot > FROM_BEHIND_DOT) return closed("from-behind", ballSpeed = mLen, dist = dist, dot = dot)
         }
         // Our goal end (opposite the attack direction; detected box wins).
         val ownGoalX = if (frame.goalDetected) frame.goalCenterX
@@ -109,6 +145,8 @@ object BeastTackleEngine {
                 else frame.ballX < frame.captureWidth / 3f
             if (ownThird) return closed("own-third-no-line")
         }
+        // D2/D14: open window = the offer goes out; record the duel frame.
+        BeatenPresserTracker.noteAttempt(frame, presser.id, dist)
         return BeastWindow(true, "", presser.id)
     }
 }

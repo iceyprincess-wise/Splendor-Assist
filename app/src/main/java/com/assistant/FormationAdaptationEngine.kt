@@ -94,6 +94,7 @@ import kotlin.math.*
 
 
 object FormationAdaptationEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "FormationAdaptationEngine")
 
     fun analyze(
         tactical:TacticalIntelligenceResult,

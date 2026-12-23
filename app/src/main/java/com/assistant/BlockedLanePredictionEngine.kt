@@ -94,6 +94,7 @@ import kotlin.math.hypot
 
 
 object BlockedLanePredictionEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "BlockedLanePredictionEngine")
 
     /**
      * [OMEGA PREDICTIVE ENGINE] - High-Precision Spatial and Vector Blocked Lane Analysis.

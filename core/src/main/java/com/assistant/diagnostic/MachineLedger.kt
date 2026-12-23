@@ -5,17 +5,17 @@ package com.assistant.diagnostic
 
 // F41: this file was a dead stub - startMonitoring() did nothing and had
 // ZERO callers repo-wide, while its comment pointed at
-// PerformanceEngineService as the owner of the loop. That half is true:
-// PerformanceEngineService really does own the monitoring loop (15 engines
+// GameplayEngineService as the owner of the loop. That half is true:
+// GameplayEngineService really does own the monitoring loop (LIGHTWEIGHT-2E2:
+// the performance service is deleted; its surviving starts were re-homed here) (9 engines
 // + scheduler + 10s health heartbeat). What was missing was this object's
 // own purpose. Per the standing rule (wire it if its purpose is real),
 // MachineLedger is now the lightweight JVM-level machine sample ledger:
 // a bounded ring of Runtime samples (heap + CPUs) that any engine can read
 // without touching Android APIs. Pure java.lang.Runtime, so it runs on the
 // plain JVM and is unit-testable. No in-repo caller is added here - the
-// natural call site is PerformanceEngineService.onCreate (start) /
-// onDestroy (stop); that is a later-round wiring step for the app module,
-// recorded as an open item, not silently assumed.
+// natural call site is GameplayEngineService.onCreate (start) /
+// onDestroy (stop) since LIGHTWEIGHT-2E2.
 object MachineLedger {
 
     // F41-D2: a ledger with no read API and no stop path is unobservable

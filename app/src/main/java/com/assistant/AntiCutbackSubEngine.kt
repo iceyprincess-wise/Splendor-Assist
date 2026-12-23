@@ -100,6 +100,7 @@ import kotlin.math.sin
 // directly — so the parameter was dead. Sole call site updated:
 // ActiveGestureController.kt:122 now constructs AntiCutbackSubEngine().
 class AntiCutbackSubEngine(){
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "AntiCutbackSubEngine")
   companion object{@Volatile private var lastExecutionTimestamp=0L;private const val DEBOUNCE_COOLDOWN_MS=20L}
   fun blockCutbackPassingLanes(wingerX:Float,wingerY:Float,myNearestDefenderX:Float,myNearestDefenderY:Float,penaltyBoxCenterX:Float,penaltyBoxCenterY:Float,joystickX:Float,joystickY:Float,screenWidth:Float=com.assistant.vision.CameraProfile.captureWidthOrFallback(),screenHeight:Float=com.assistant.vision.CameraProfile.captureHeightOrFallback()):Boolean{
     val now=System.currentTimeMillis()
@@ -120,7 +121,7 @@ class AntiCutbackSubEngine(){
     val swipeRadius=screenHeight*0.22f
     val runX=(joystickX+(cos(targetAngle)*swipeRadius).toFloat()).coerceIn(0f,screenWidth)
     val runY=(joystickY+(sin(targetAngle)*swipeRadius).toFloat()).coerceIn(0f,screenHeight)
-    val request=ExecutionRequest(source=ExecutionSource.INTERCEPTION,phase=4,actionClass=com.assistant.runtime.ActionClass.DEFEND,engine="AntiCutbackSubEngine",startX=joystickX,startY=joystickY,endX=runX,endY=runY,duration=18L)
+    val request=ExecutionRequest(source=ExecutionSource.INTERCEPTION,phase=4,actionClass=com.assistant.runtime.ActionClass.DEFEND,engine="AntiCutbackSubEngine",startX=joystickX,startY=joystickY,endX=runX,endY=runY,duration=antiLatency.cleanseDuration(115L, isDiscreteTap = false))
     val submitted=ContributionRegistry.offer(request)
     if(submitted){lastExecutionTimestamp=now;RuntimeLogger.log("ANTI_CUTBACK lane blocked vector=(\$runX,\$runY)","DEFENSE");return true}
     return false

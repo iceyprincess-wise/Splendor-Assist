@@ -39,6 +39,24 @@ data class TrackedPlayer(
     // clears it, so a stale ring can never claim the cursor. Appended
     // LAST, per the B6 note above: positional constructors must not
     // shift. Default false: every existing track starts unmarked.
-    var isControlled:Boolean = false
+    var isControlled:Boolean = false,
+
+    // LIGHTWEIGHT-2E (4): identity confidence 0..1 — how stable this
+    // track is (consecutive sightings x confidence). Stops the
+    // keeper/pass engine switching targets on flickering tracks.
+    // Maintained by SceneTracker.update; default 0 = unproven track.
+    var consecutiveSeen:Int = 0,
+    var identityConfidence:Float = 0f,
+
+    // LIGHTWEIGHT-2E (5): stamina PROXY — measures work done, not
+    // physiology (no ground truth exists; honest limit, see
+    // SceneTracker). distanceCoveredPx accumulates per-frame
+    // displacement; sprintSeconds accumulates time above the sprint
+    // threshold; staminaEstimate 1 = fresh, decays with work,
+    // recovers slowly at rest, floored at 0.2. Maintained by
+    // SceneTracker.update; default 1 = fresh.
+    var distanceCoveredPx:Float = 0f,
+    var sprintSeconds:Float = 0f,
+    var staminaEstimate:Float = 1f
 
 )

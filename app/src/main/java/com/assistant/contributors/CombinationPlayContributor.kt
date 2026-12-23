@@ -18,6 +18,7 @@ import com.assistant.runtime.*
  * clean shot or a lane pass still outranks it.
  */
 object CombinationPlayContributor : GameplayContributor {
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "CombinationPlay", maxFrameAgeMs = 115L, maxComputeBudgetMs = 2f, allowDurationStretch = false, emergencyExempt = false)
     override val engineName = "CombinationPlay"
     override val capabilities = setOf(EngineCapability.PASSING, EngineCapability.ATTACK)
 

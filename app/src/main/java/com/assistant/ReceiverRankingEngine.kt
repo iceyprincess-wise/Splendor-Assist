@@ -3,6 +3,7 @@ package com.assistant
 import kotlin.math.hypot
 
 object ReceiverRankingEngine{
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ReceiverRankingEngine")
 
     fun analyze(
         graph:PassingLaneGraph

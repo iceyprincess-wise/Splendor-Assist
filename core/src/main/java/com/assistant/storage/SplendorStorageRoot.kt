@@ -339,7 +339,7 @@ object SplendorStorageRoot {
         // Check-then-use is best-effort, not atomic (S17-D8): storage can
         // still be revoked between this check and the caller's use, so
         // callers must stay inside try/catch - already the convention
-        // (RuntimeLogger, CrashForensics, FilterEngine all catch).
+        // (RuntimeLogger, CrashForensics all catch).
         check(isReady()) {
             "Splendor storage is not ready: ${root.absolutePath}"
         }

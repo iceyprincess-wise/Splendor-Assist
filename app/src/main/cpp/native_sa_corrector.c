@@ -8,15 +8,6 @@
 #include <math.h>
 #include <stdint.h>
 
-static inline float fast_inv_sqrt(float x) {
-    float xhalf = 0.5f * x;
-    union { int i; float f; } u;
-    u.f = x;
-    u.i = 0x5f3759df - (u.i >> 1);
-    u.f = u.f * (1.5f - xhalf * u.f * u.f);
-    return u.f;
-}
-
 static inline float branchless_coerce(float value, float min_val, float max_val) {
     float r = value;
     r = 0.5f * (r + min_val + fabsf(r - min_val));
@@ -40,26 +31,29 @@ Java_com_assistant_NativeBridge_nativeSACorrectPass(
 
     jfloat* r = (*env)->GetPrimitiveArrayCritical(env, outBuffer, NULL);
     if (!r) return;
-    
+
     float dx = intendedX - ballX;
     float dy = intendedY - ballY;
-    float distSq = dx*dx + dy*dy;
-    float invDist = fast_inv_sqrt(distSq);
-    float dist = (distSq > 0.0f) ? (1.0f / invDist) : 0.0f;
-    
-    float travelS = branchless_coerce(dist * 0.00125f + 0.16f, 0.0f, 0.55f);
-    float predX = intendedX + receiverVx * 60.0f * travelS;
-    float predY = intendedY + receiverVy * 60.0f * travelS;
-    
+    float distSq = dx * dx + dy * dy;
+    float dist = (distSq > 0.0f) ? sqrtf(distSq) : 0.0f;
+
+    float widthScale = (screenW > 1.0f) ? (screenW / 1600.0f) : 1.0f;
+    float travelS = branchless_coerce((dist / fmaxf(1.0f, 800.0f * widthScale)) + 0.16f, 0.0f, 0.55f);
+    // Receiver velocity is px/frame at ~20 fps processed capture rate (not 60 fps).
+    float predX = intendedX + receiverVx * 20.0f * travelS;
+    float predY = intendedY + receiverVy * 20.0f * travelS;
+
     float saDx = nearestOppX - intendedX;
     float saDy = nearestOppY - intendedY;
-    float saDistSq = saDx*saDx + saDy*saDy;
-    float saInvDist = fast_inv_sqrt(saDistSq);
-    
-    float evadeMag = branchless_coerce(120.0f - ((saDistSq > 0.0f) ? (1.0f / saInvDist) : 0.0f) * 0.5f, 40.0f, 120.0f);
-    float evadeX = (saDistSq > 0.0f) ? (-saDx * saInvDist * evadeMag) : 0.0f;
-    float evadeY = (saDistSq > 0.0f) ? (-saDy * saInvDist * evadeMag) : 0.0f;
-    
+    float saDistSq = saDx * saDx + saDy * saDy;
+    float saDist = (saDistSq > 0.0f) ? sqrtf(saDistSq) : 0.0f;
+
+    float maxEvade = (screenW > 1.0f) ? fminf(120.0f, fmaxf(24.0f, screenW * 0.075f)) : 120.0f;
+    float minEvade = maxEvade * 0.33f;
+    float evadeMag = branchless_coerce(maxEvade - saDist * 0.5f, minEvade, maxEvade);
+    float evadeX = (saDist > 1e-4f) ? (-saDx / saDist * evadeMag) : 0.0f;
+    float evadeY = (saDist > 1e-4f) ? (-saDy / saDist * evadeMag) : 0.0f;
+
     r[0] = branchless_coerce(predX + evadeX, 0.0f, screenW);
     r[1] = branchless_coerce(predY + evadeY, 0.0f, screenH);
     r[2] = branchless_coerce(0.55f + pressure * 0.45f, 0.0f, 1.0f);
@@ -81,42 +75,43 @@ Java_com_assistant_NativeBridge_nativeSACorrectShot(
 
     jfloat* r = (*env)->GetPrimitiveArrayCritical(env, outBuffer, NULL);
     if (!r) return;
-    
+
     float minX = glX <= grX ? glX : grX; float maxX = glX <= grX ? grX : glX;
-    float minY = gtY <= gbY ? gtY : gbY; float maxY = gtY <= gbY ? gtY : gbY;
-    
+    float minY = gtY <= gbY ? gtY : gbY; float maxY = gtY <= gbY ? gbY : gtY;
+
     float goalDetMask = (float)goalDet;
     float goalCX = goalDetMask * ((minX + maxX) * 0.5f) + (1.0f - goalDetMask) * screenW;
     float goalCY = goalDetMask * ((minY + maxY) * 0.5f) + (1.0f - goalDetMask) * ballY;
-    
+
     float dx = ballX - goalCX; float dy = ballY - goalCY;
-    float distSq = dx*dx + dy*dy;
-    float invDist = fast_inv_sqrt(distSq);
-    float dist = (distSq > 0.0f) ? (1.0f / invDist) : 0.0f;
-    
+    float distSq = dx * dx + dy * dy;
+    float dist = (distSq > 0.0f) ? sqrtf(distSq) : 0.0f;
+
     float gkVisMask = (float)gkVis;
-    float gkActiveMask = goalDetMask * gkVisMask * branchless_coerce(gkX * 0.001f, 0.0f, 1.0f);
-    
-    float leftOpenMask = branchless_coerce((goalCX - gkX) * 0.01f, 0.0f, 1.0f);
-    float rightOpenMask = 1.0f - leftOpenMask;
-    
-    float openXLeft = goalCX + (maxX - goalCX) * 0.75f;
-    float openXRight = goalCX - (goalCX - minX) * 0.75f;
-    
-    float gkOffsetX = openXLeft * leftOpenMask + openXRight * rightOpenMask;
+    float gkActiveMask = goalDetMask * gkVisMask;
+
+    float halfW = fmaxf(1.0f, (maxX - minX) * 0.5f);
+    float awayRightMask = branchless_coerce(0.5f + 0.5f * ((goalCX - gkX) / halfW), 0.0f, 1.0f);
+    float awayLeftMask = 1.0f - awayRightMask;
+
+    float openXRight = goalCX + (maxX - goalCX) * 0.75f;
+    float openXLeft = goalCX - (goalCX - minX) * 0.75f;
+
+    float gkOffsetX = openXRight * awayRightMask + openXLeft * awayLeftMask;
     float openX = goalCX * (1.0f - gkActiveMask) + gkOffsetX * gkActiveMask;
-    
+
     openX = branchless_coerce(openX, minX, maxX);
     openX = branchless_coerce(openX, 0.0f, screenW);
     goalCY = branchless_coerce(goalCY, 0.0f, screenH);
-    
-    float proximity = branchless_coerce(1.0f - (dist * 0.00138f), 0.0f, 1.0f);
-    
+
+    float maxShotDist = (screenW > 1.0f) ? (screenW * 0.65f) : 725.0f;
+    float proximity = branchless_coerce(1.0f - (dist / maxShotDist), 0.0f, 1.0f);
+
     r[0] = openX;
     r[1] = goalCY;
     r[2] = branchless_coerce(0.70f + proximity * 0.30f, 0.0f, 1.0f);
-    r[3] = 1.0f;
-    
+    r[3] = goalDetMask;
+
     (*env)->ReleasePrimitiveArrayCritical(env, outBuffer, r, 0);
 }
 
@@ -135,38 +130,42 @@ Java_com_assistant_NativeBridge_nativeSACorrectCross(
 
     jfloat* r = (*env)->GetPrimitiveArrayCritical(env, outBuffer, NULL);
     if (!r) return;
-    
+
     float dx = rx - ballX; float dy = ry - ballY;
-    float distSq = dx*dx + dy*dy;
-    float invDist = fast_inv_sqrt(distSq);
-    float dist = (distSq > 0.0f) ? (1.0f / invDist) : 0.0f;
-    
-    float travelS = branchless_coerce(dist * 0.00142f + 0.06f, 0.0f, 0.55f);
-    float predX = rx + rvx * 60.0f * travelS;
-    float predY = ry + rvy * 60.0f * travelS;
-    
+    float distSq = dx * dx + dy * dy;
+    float dist = (distSq > 0.0f) ? sqrtf(distSq) : 0.0f;
+
+    float widthScale = (screenW > 1.0f) ? (screenW / 1600.0f) : 1.0f;
+    float travelS = branchless_coerce((dist / fmaxf(1.0f, 700.0f * widthScale)) + 0.06f, 0.0f, 0.55f);
+    float predX = rx + rvx * 20.0f * travelS;
+    float predY = ry + rvy * 20.0f * travelS;
+
     float dpdx = predX - gcx; float dpdy = predY - gcy;
-    float distPredSq = dpdx*dpdx + dpdy*dpdy;
-    float invDistPred = fast_inv_sqrt(distPredSq);
-    float distPredToGoal = (distPredSq > 0.0f) ? (1.0f / invDistPred) : 0.0f;
-    
-    float closeMask = branchless_coerce((220.0f - distPredToGoal) * 0.01f, 0.0f, 1.0f);
-    float penX = branchless_coerce(gcx - 160.0f, 0.0f, screenW);
-    
+    float distPredSq = dpdx * dpdx + dpdy * dpdy;
+    float distPredToGoal = (distPredSq > 0.0f) ? sqrtf(distPredSq) : 0.0f;
+
+    float closeDist = (screenW > 1.0f) ? fminf(220.0f, fmaxf(48.0f, screenW * 0.14f)) : 220.0f;
+    float closeMask = branchless_coerce((closeDist - distPredToGoal) / fmaxf(1.0f, closeDist * 0.5f), 0.0f, 1.0f);
+    float penOffset = (screenW > 1.0f) ? fminf(160.0f, fmaxf(32.0f, screenW * 0.10f)) : 160.0f;
+    float penX = (gcx >= screenW * 0.5f)
+        ? branchless_coerce(gcx - penOffset, 0.0f, screenW)
+        : branchless_coerce(gcx + penOffset, 0.0f, screenW);
+
     float targetX = predX * closeMask + (predX * 0.55f + penX * 0.45f) * (1.0f - closeMask);
     float targetY = predY * closeMask + (predY * 0.55f + gcy * 0.45f) * (1.0f - closeMask);
-    
+
     targetX = branchless_coerce(targetX, 0.0f, screenW);
     targetY = branchless_coerce(targetY, 0.0f, screenH);
-    
-    float distFactor = branchless_coerce(1.0f - (dist * 0.00111f), 0.0f, 1.0f);
+
+    float maxCrossDist = (screenW > 1.0f) ? (screenW * 0.85f) : 900.0f;
+    float distFactor = branchless_coerce(1.0f - (dist / maxCrossDist), 0.0f, 1.0f);
     float laneFactor = branchless_coerce(laneScore * 10.0f, 0.0f, 1.0f);
-    
-    r[0] = targetX; 
+
+    r[0] = targetX;
     r[1] = targetY;
     r[2] = branchless_coerce(laneFactor * 0.75f + distFactor * 0.25f, 0.0f, 1.0f);
     r[3] = 1.0f;
-    
+
     (*env)->ReleasePrimitiveArrayCritical(env, outBuffer, r, 0);
 }
 
@@ -185,15 +184,15 @@ Java_com_assistant_NativeBridge_nativeSACorrectKeeper(
 
     jfloat* r = (*env)->GetPrimitiveArrayCritical(env, outBuffer, NULL);
     if (!r) return;
-    
+
     float minY = gtY <= gbY ? gtY : gbY; float maxY = gtY <= gbY ? gbY : gtY;
     float goalMidY = (minY > 0.0f && maxY > minY) ? (minY + maxY) * 0.5f : ballY;
     float gl = glX <= grX ? glX : grX; float gr = glX <= grX ? grX : glX;
-    
+
     float interceptX = branchless_coerce(ballX, fmaxf(gl, 0.0f), fminf(gr, screenW));
-    
-    r[0] = interceptX; 
-    r[1] = goalMidY; 
+
+    r[0] = interceptX;
+    r[1] = goalMidY;
     r[2] = 0.0f; /* No keeper-correction confidence is measured here: this function is pure geometry (clamp + goal mid-Y). Callers must use the goal detector's real confidence instead of this slot. */
     (*env)->ReleasePrimitiveArrayCritical(env, outBuffer, r, 0);
 }

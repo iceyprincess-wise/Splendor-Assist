@@ -1,6 +1,7 @@
 package com.assistant.overlay.interceptor
 
 object RushOutActionEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "RushOutActionEngine")
 
     private fun biasMultiplier(): Float {
 

@@ -28,6 +28,7 @@ import kotlin.math.hypot
  * The keeper velocity is px per FRAME here (the predictor's unit).
  */
 object PreShotRushEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "PreShotRushEngine")
 
     const val RUSH_DISTANCE_PX = 200f
     const val POSSESSION_DISTANCE_PX = 60f

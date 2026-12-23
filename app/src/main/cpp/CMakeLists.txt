@@ -11,6 +11,7 @@ add_library(splendor_native SHARED
   native_kicking_posture.c
   native_agility_physics.c
   native_registration.c
+  native_crash_logger.c
   native_arbitration.c
   native_gameplay_compute.c
   native_vision_blob.c
@@ -28,6 +29,8 @@ add_library(splendor_native SHARED
 
   native_true_shot.c
   native_optical_variance.c
+  native_post_mask.c
+  native_ring_scan.c
   native_sa_corrector.c
 
   native_critical_vector.c
@@ -41,6 +44,7 @@ add_library(splendor_native SHARED
 
 find_library(log-lib log)
 find_library(android-lib android)
+find_library(dl-lib dl)
 
 
 set_target_properties(splendor_native PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -73,6 +77,7 @@ target_link_options(splendor_native PRIVATE
 target_link_libraries(splendor_native PRIVATE
   ${log-lib}
   ${android-lib}
+  ${dl-lib}
 
 )
 # SPLENDOR_NATIVE_LINK_SHIM_V9_END
@@ -80,3 +85,4 @@ target_link_libraries(splendor_native PRIVATE
 # SPLENDOR_V31A_SUPPRESS_UNUSED_LINK_PATH_WARNING_BEGIN
 target_compile_options(splendor_native PRIVATE -Wno-unused-command-line-argument)
 # SPLENDOR_V31A_SUPPRESS_UNUSED_LINK_PATH_WARNING_END
+

@@ -568,20 +568,10 @@ class AgentHubActivity : AppCompatActivity() {
                 if (data.fg == "true") "In game" else "Background"),
             BulbEntry("FG forces", if ((fgForces ?: 0L) == 0L) BulbState.GREEN else BulbState.YELLOW,
                 "${fgForces ?: "—"}"),
-            BulbEntry("Load shed", when (data.shed) {
-                "NONE" -> BulbState.GREEN
-                "LIGHT" -> BulbState.YELLOW
-                "HEAVY" -> BulbState.RED
-                else -> BulbState.YELLOW
-            }, data.shed ?: "—"),
             BulbEntry("Dispatch", if ((disp ?: 0L) > 0) BulbState.GREEN else BulbState.YELLOW,
                 data.dispatch ?: "—"),
             BulbEntry("Network", if (data.net == "GO") BulbState.GREEN else BulbState.YELLOW,
                 data.net ?: "—"),
-            BulbEntry("Lag", if (data.lag == "SMOOTH") BulbState.GREEN else BulbState.YELLOW,
-                data.lag ?: "—"),
-            BulbEntry("Stutter", if (data.stutter == "CALM") BulbState.GREEN else BulbState.YELLOW,
-                data.stutter ?: "—"),
             BulbEntry("Memory", when (data.mem) {
                 "NORMAL" -> BulbState.GREEN
                 "PRESSURE" -> BulbState.YELLOW

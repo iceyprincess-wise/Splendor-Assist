@@ -52,7 +52,6 @@ object NativeBridge {
                 "NATIVE_VISION"
             )
         } catch (e: Throwable) {
-            com.assistant.diagnostic.LogMirror.mirror("NativeBridge", android.util.Log.WARN, "RuntimeLogger failed: ${e.message}")
             android.util.Log.w("NativeBridge", "RuntimeLogger failed", e)
         }
     }
@@ -68,7 +67,6 @@ object NativeBridge {
                 "NATIVE_ARBITRATION"
             )
         } catch (e: Throwable) {
-            com.assistant.diagnostic.LogMirror.mirror("NativeBridge", android.util.Log.WARN, "RuntimeLogger failed: ${e.message}")
             android.util.Log.w("NativeBridge", "RuntimeLogger failed", e)
         }
     }
@@ -182,6 +180,75 @@ object NativeBridge {
         outputBlobs: IntArray
     ): Int
 
+    // #122 (gap 8, first native piece): the goal reader's postlike mask
+    // (PostPairReader step 1) in native C/NEON — one call per frame,
+    // never per-pixel. Returns the postlike count (>= 0) or a negative
+    // error code; on any negative code or throw the Kotlin scan runs
+    // instead (fail-open). The mask is written into `out` in place.
+    // NOT in the RegisterNatives table (name lookup, like 21 of 24
+    // methods) — a signature mistake here must never fail the whole
+    // library load (the no58 lesson).
+    @JvmStatic
+    external fun nativePostMask(
+        buffer: java.nio.ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        out: BooleanArray
+    ): Int
+
+    // Full zero-alloc native PostPairReader (steps 1..3 in one JNI call).
+    // Returns 1 if a post pair was found (16 floats written into outResult),
+    // 0 if no pair qualified, or a negative error code (triggers Kotlin fallback).
+    @JvmStatic
+    external fun nativePostPairRead(
+        buffer: java.nio.ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        outResult: FloatArray
+    ): Int
+
+    // Native C/NEON frame deduplication with packed capture-space self-mask
+    // ignore rectangles [left, top, right, bottom]. Returns 1 if identical,
+    // 0 if differing, or <0 on error (triggers Kotlin CaptureContent fallback).
+    @JvmStatic
+    external fun nativeFrameSame(
+        bufA: java.nio.ByteBuffer,
+        bufB: java.nio.ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        ignoreRects: IntArray?,
+        rectCount: Int
+    ): Int
+
+    // #127 (gap 8, second native piece): the ring reader's scan
+    // (ControlledRingReader.read step 1) in native C/NEON — one call
+    // per frame, never per-pixel. Fills the per-row arrays in place
+    // (min/max x, cyan/pale counts, counting flags) and returns the
+    // counting-row count (>= 0) or a negative error code; on any
+    // negative code or throw the Kotlin scan runs instead (fail-open).
+    // NOT in the RegisterNatives table (name lookup, like 23 of 26
+    // methods) — a signature mistake here must never fail the whole
+    // library load (the no58 lesson).
+    @JvmStatic
+    external fun nativeRingScan(
+        buffer: java.nio.ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        rowMinX: IntArray,
+        rowMaxX: IntArray,
+        rowCyan: IntArray,
+        rowPale: IntArray,
+        rowCounting: BooleanArray
+    ): Int
+
     // Phase 2 (detection stack #3, native_shot_scan): the full-res
     // zero-alloc gauge-pixel scan. C owns only the loop; the gaugeModel
     // (7 floats per rule: rLo, rHi, gLo, gHi, bLo, bHi, score) and the
@@ -200,6 +267,16 @@ object NativeBridge {
         scanStride: Int,
         out: FloatArray
     ): Int
+
+    // NATIVE-CRASH-LOGGER (Dec 10 crash round): points the in-process
+    // signal handler (native_crash_logger.c) at the app filesDir path as
+    // the preferred crash-record location. JNI export lives in
+    // native_crash_logger.c (name lookup, not RegisterNatives). Called
+    // once from App.onCreate, guarded — a missing symbol on an old .so
+    // throws UnsatisfiedLinkError, caught there, never blocking boot.
+    @JvmStatic
+    external fun nativeSetCrashLogPath(path: String)
+
     // SPLENDOR_V25_NATIVE_TRUTH_END
 init {
         try {
@@ -214,7 +291,6 @@ init {
             nativeLastError = e.toString()
             nativeFailure = e.message ?: "Unknown load error"
             nativeReady.set(false)
-            com.assistant.diagnostic.LogMirror.mirror("NativeBridge", android.util.Log.ERROR, "CRITICAL: Failed to load $LIBRARY: ${e.message}")
             android.util.Log.e("NativeBridge", "CRITICAL: Failed to load $LIBRARY", e)
         }
     }
@@ -301,6 +377,7 @@ init {
 
 
 
+    @JvmStatic
     external fun nativeBuildUpPressCompute(
         hasBall: Boolean,
         trusted: Boolean,

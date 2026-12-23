@@ -4,6 +4,7 @@ import kotlin.math.*
 import kotlin.math.hypot
 
 object LowBlockContainmentEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "LowBlockContainmentEngine")
 
     /**
      * B4 / QD-3 (Q68-27): RESOLVED by queue item 9 (L2). The axis rework

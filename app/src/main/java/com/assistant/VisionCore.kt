@@ -1,9 +1,47 @@
 package com.assistant
 
+import com.assistant.diagnostic.RuntimeLogger
 import com.assistant.overlay.interceptor.InterceptionRuntimeRegistry
 import java.util.Locale
 
 object VisionCore {
+
+    // LIGHTWEIGHT-2C: per-engine ping parameter (Splendor's design — no
+    // separate latency/net engine). NetProbeEngine is deleted in 2C; VisionCore
+    // carries its own RTT value. Default 0f = never measured, so
+    // effectivePingMs() falls back to DEFAULT_PING_MS (15.0f) exactly as
+    // before the first probe.
+    @Volatile var networkRttMs: Float = 0f
+
+    // LIGHTWEIGHT-2E2 (2d): the measured offside line in original frame
+    // coords (last defender x along the attack axis; 0f = unset).
+    // VisionCore sets it every frame in the offside block below;
+    // FrameAssembler copies it onto RuntimeFrame so the through-pass
+    // gate can fire. Written on the vision thread, read on the frame
+    // thread — @Volatile like the other cross-thread params.
+    @Volatile var offsideLineX: Float = 0f
+
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "VisionCore",
+        maxFrameAgeMs = 150L,
+        maxComputeBudgetMs = 20f
+    )
+
+    @Volatile private var hudFrameCounter: Long = 0L
+    @Volatile private var cachedPitchModel: com.assistant.vision.PitchColorModel.PitchModel? = null
+    @Volatile private var cachedRadarState: com.assistant.vision.RadarDetector.RadarState? = null
+    @Volatile private var goalFrameCounter: Long = 0L
+    @Volatile private var lastGoalReaderMs: Long = 0L
+    @Volatile private var cachedReaderGoal: GoalDetectionResult? = null
+
+    fun resetCaches() {
+        hudFrameCounter = 0L
+        cachedPitchModel = null
+        cachedRadarState = null
+        goalFrameCounter = 0L
+        lastGoalReaderMs = 0L
+        cachedReaderGoal = null
+    }
 
     fun process(
         frame: FrameNormalizer.NormalizedFrame
@@ -15,52 +53,72 @@ object VisionCore {
         // never derive from FPS). Reported on both exits below.
         val processStartedNanos = System.nanoTime()
 
+        // Pure-heuristic scene understanding (<0.2ms, zero ML/TFLite, zero OCR):
+        // adaptive pitch colour model, bottom-center radar, and live-match screen state.
+        // At 60 FPS capture, once LIVE_MATCH is locked, run every 2nd frame (30 Hz)
+        // and immediately on frame 0 or any non-LIVE_MATCH frame to trim CPU contention.
+        val tPitchHud = System.nanoTime()
+        val hudTick = hudFrameCounter++
+        val lockedLive = try { com.assistant.vision.MatchScreenClassifier.isLiveMatch() } catch (_: Throwable) { false }
+        val prevPitch = cachedPitchModel
+        val pitchModel = if (lockedLive && prevPitch != null && (hudTick and 1L) == 1L) {
+            prevPitch
+        } else {
+            val analyzed = try {
+                com.assistant.vision.PitchColorModel.analyze(
+                    frame.buffer, frame.width, frame.height, frame.rowStride, frame.pixelStride
+                )
+            } catch (_: Throwable) { com.assistant.vision.PitchColorModel.PitchModel() }
+            val radar = try {
+                com.assistant.vision.RadarDetector.detect(
+                    frame.buffer, frame.width, frame.height, frame.rowStride, frame.pixelStride, analyzed
+                )
+            } catch (_: Throwable) { com.assistant.vision.RadarDetector.RadarState() }
+            try {
+                com.assistant.vision.MatchScreenClassifier.classify(
+                    frame.buffer, frame.width, frame.height, frame.rowStride, frame.pixelStride, analyzed, radar
+                )
+            } catch (_: Throwable) { }
+            cachedPitchModel = analyzed
+            cachedRadarState = radar
+            analyzed
+        }
+        recordReader("pitchHud", tPitchHud)
+
+        // Phase 0 (all-round upgrade plan): per-reader timing. Each
+        // reader/engine group below is timed into VisionStageProfiler
+        // (recordReader, beside reportVisionLatency) — no new logging
+        // system, no behaviour change.
+        val tPreprocess = System.nanoTime()
         val blobs =
             VisionPreprocessor.process(frame)
+        recordReader("preprocess", tPreprocess)
 
+        val tFilter = System.nanoTime()
         val filteredBlobs =
             NoiseFilter.filter(blobs)
+        recordReader("filter", tFilter)
 
+val tBallCandidate = System.nanoTime()
+val lastPred = try { BallTrajectoryPredictor.current() } catch (_: Throwable) { null }
+val lastVel = if (lastPred != null && lastPred.valid) Pair(lastPred.velocityX, lastPred.velocityY) else null
 val heuristicCandidate =
     BallCandidateEngine.select(
         filteredBlobs,
-        // Batch 6b: temporal prior from the detector's last lock-on.
-        // Null until the first lock-on — select() is unchanged then.
-        BallDetector.lastKnownPosition()
+        // Batch 6b: temporal prior from the detector's last lock-on + velocity extrapolation.
+        BallDetector.lastKnownPosition(),
+        lastVel
     )
+recordReader("ballCandidate", tBallCandidate)
 
-/*
- * Task C (queue item 21, v3 TFLite detector): trained detector joins,
- * never replaces. The inference runs ASYNC on a dedicated loop — never
- * inside process() — so the frame below only (a) offers its snapshot
- * to that loop and (b) reads the latest result through the fusion
- * gates. The heuristic candidate above is still computed every frame
- * as the always-on fallback and cross-check reference, and it owns the
- * frame whenever the trained result is absent, stale, weak, or
- * divergent. With no model file placed the engine is MISSING_MODEL and
- * behaviour is IDENTICAL to the pure-heuristic pipeline - nothing is
- * faked in either direction. The gate is VisionConfiguration.
- * trainedDetectionEnabled (default true — file presence is the real
- * opt-in); the CRITICAL-memory ball-only branch below still benefits,
- * because the ball was fused before the branch.
- */
-val trainedDetectionEnabled = VisionConfigurationEngine.current().trainedDetectionEnabled
-if (trainedDetectionEnabled) {
-    TrainedDetectionEngine.submitFrame(frame)
-}
-val ballCandidate =
-    if (trainedDetectionEnabled) {
-        TrainedDetectionEngine.fusedBall(
-            heuristicCandidate, frame.width, frame.height, frame.metadata.timestampNanos
-        ) ?: heuristicCandidate
-    } else {
-        heuristicCandidate
-    }
+val ballCandidate = heuristicCandidate
 
+val tBallDetect = System.nanoTime()
 val ball =
     BallDetector.detect(
         ballCandidate
     )
+recordReader("ballDetect", tBallDetect)
 
 // Batch 6e (carried from 6d File 438): ConfidenceHeatmap.update() had
 // zero callers, so the `confidence` field in the heatmap state was
@@ -81,15 +139,16 @@ ConfidenceHeatmap.update(ball.confidence)
 // better than dropping vision entirely). D1: capture is NOT slowed;
 // this path is strictly cheaper than full vision.
 if (MemoryCaptureGateEngine.shouldSkipFullVision()) {
-    val ballOnlyState = processBallOnly(filteredBlobs, ball, frame.width.toFloat(), frame.height.toFloat())
+    val tBallOnly = System.nanoTime()
+    val ballOnlyState = processBallOnly(filteredBlobs, ball, frame.width.toFloat(), frame.height.toFloat(), frame)
+    recordReader("ballOnly", tBallOnly)
     reportVisionLatency(processStartedNanos)
     return ballOnlyState
 }
 
-val goal =
-    GoalDetector.detect(
-        filteredBlobs
-    )
+val tGoal = System.nanoTime()
+val goal = detectGoal(frame, filteredBlobs, ball)
+recordReader("goal", tGoal)
 
 // L2 (batch 1): anchor the detected goal to its posts. The calibration
 // is stored in GoalPostCalibrationEngine.latest() for the keeper router.
@@ -102,53 +161,69 @@ GoalPostCalibrationEngine.calibrate(
     frame.height.toFloat()
 )
 
+val tField = System.nanoTime()
 val field =
     FieldLineDetector.detect(
         filteredBlobs
     )
+recordReader("field", tField)
 
+val tMotion = System.nanoTime()
 val motion =
     MotionTracker.update(
         ball
     )
+recordReader("motion", tMotion)
 
-// Single writer of ball telemetry: publishes only on a real detection so
-// FrameAssembler can mark the frame trusted and all contributors activate.
-BallTelemetryBridge.publish(ball)
+// LIGHTWEIGHT-2E3: bridge deleted — the trust stamps live here now,
+// beside MotionTracker.update, guarded by the same detection check
+// publish() used to do. Without the stamp, ballTrust() decays to zero
+// and the trusted gate locks the contributor stack out.
+if (ball.detected && ball.observed) {
+    try { VisionTrust.stampBall(ball.confidence.coerceIn(0f, 1f)) } catch (_: Throwable) {}
+    try { VisionTrust.pushMotion(motion.velocityX, motion.velocityY) } catch (_: Throwable) {}
+}
 
+// Read controlled-player ring BEFORE PlayerDetector so JerseyColorSegmentation
+// can anchor USER kit colour directly from the controlled player's torso blob
+// on any strip (white, red, black, yellow, navy, etc.) with zero ML/TFLite.
+val tRing = System.nanoTime()
+val ringRead: ControlledRingReader.RingRead? = try {
+    ControlledRingReader.read(frame.buffer, frame.width, frame.height, frame.rowStride, frame.pixelStride)
+} catch (_: Throwable) { null }
+recordReader("ring", tRing)
+try {
+    JerseyColorSegmentation.observePitchFrameBlobs(
+        filteredBlobs, ringRead, frame.width, frame.height, pitchModel
+    )
+} catch (_: Throwable) { }
+
+val tPlayers = System.nanoTime()
 val heuristicPlayers =
     PlayerDetector.detect(filteredBlobs)
+recordReader("players", tPlayers)
 
-// Queue item 21: trained players MERGE, never replace — a trained
-// player with no heuristic match within 40 px is added; matched pairs
-// confirm the heuristic one. Full-vision path only; the CRITICAL-memory
-// ball-only path below stays heuristic-only by design (degraded path).
-val players =
-    if (trainedDetectionEnabled) {
-        TrainedDetectionEngine.mergedPlayers(
-            heuristicPlayers, frame.width, frame.height, frame.metadata.timestampNanos
-        )
-    } else {
-        heuristicPlayers
-    }
+val isDashing = ringRead?.state == ControlledRingReader.RingState.CYAN
+val heuristicPlayersWithRing = try {
+    ControlledRingReader.mergeInto(
+        heuristicPlayers,
+        ringRead,
+        frame.height.toFloat()
+    )
+} catch (_: Throwable) { heuristicPlayers }
 
+val players = heuristicPlayersWithRing
+
+val tKeeper = System.nanoTime()
 val heuristicGoalkeeper =
     GoalkeeperDetector.detect(
         filteredBlobs
     )
+recordReader("keeper", tKeeper)
 
-// Queue item 21: trained keeper wins when fresh + confident (>= 0.50),
-// via the fusion seam — GoalkeeperDetector.detect stays blob-only by
-// design and is untouched. Full-vision path only (same reason as above).
-val goalkeeper =
-    if (trainedDetectionEnabled) {
-        TrainedDetectionEngine.fusedKeeper(
-            frame.width, frame.height, frame.metadata.timestampNanos
-        ) ?: heuristicGoalkeeper
-    } else {
-        heuristicGoalkeeper
-    }
+val goalkeeper = heuristicGoalkeeper
 
+val tFusion = System.nanoTime()
 val state =
     GameStateFusion.fuse(
         ball,
@@ -158,31 +233,20 @@ val state =
         goal,
         field
     )
+recordReader("fusion", tFusion)
 
+val tSceneTracker = System.nanoTime()
 SceneTracker.update(
     state,
     players
 )
+recordReader("sceneTracker", tSceneTracker)
 
   val scene =
       SceneTracker.current()
 
-  // Keep the telemetry repository goalkeeper slot live. SceneTracker is the
-  // only component that actually tracks the keeper, but its result was never
-  // copied into TelemetryRepository, so goalkeeperX/Y stayed 0 for every
-  // consumer. Publish the real tracked position; when the keeper is not
-  // visible publish 0,0 so confidence collapses instead of holding a stale
-  // position.
-  if (scene.goalkeeperVisible) {
-      TelemetryCoordinator.updateGoalkeeperPosition(
-          scene.goalkeeperX,
-          scene.goalkeeperY,
-          scene.goalkeeperConfidence
-      )
-  } else {
-      TelemetryCoordinator.updateGoalkeeperPosition(0f, 0f, 0f)
-  }
 
+  val tEnginesDef = System.nanoTime()
   val ownership =
       BallOwnershipEngine.compute(
           ball,
@@ -309,7 +373,9 @@ SceneTracker.update(
               )
           } else HomePosition(false)
       }
+  recordReader("enginesDef", tEnginesDef)
 
+  val tEnginesLanes = System.nanoTime()
   val offensiveLine =
       OffensiveLineEngine.compute(
           scene
@@ -467,7 +533,9 @@ SceneTracker.update(
       CounterPressRecognitionEngine.analyze(
           scene,
           possession,
-          pressure
+          pressure,
+          frameWidth = frame.width.toFloat(),
+          frameHeight = frame.height.toFloat()
       )
 
   val buildUpRecognitionResult =
@@ -483,9 +551,14 @@ SceneTracker.update(
           passingGraph,
           pressure
       )
+  recordReader("enginesLanes", tEnginesLanes)
 
+  val tEnginesTactical = System.nanoTime()
+  val pulseProfile = try { RuntimePulseEngine.snapshot() } catch (_: Throwable) { EngineLatencyProfile() }
+  val runAnalytics = GameCoexistenceGovernor.shouldRunAnalytics() && !pulseProfile.shedNonGameplay
+  val prevWorld = Phase3WorldStateStore.current()
   val tacticalAnalyticsResult =
-      if (GameCoexistenceGovernor.shouldRunAnalytics()) {
+      if (runAnalytics) {
           TacticalAnalyticsEngine.analyze(
               tacticalMapResult,
               defensiveCompactnessResult,
@@ -497,105 +570,110 @@ SceneTracker.update(
               possessionStyleRecognitionResult
           )
       } else {
-          // Letter G: under RED pressure the non-critical analytics pass is
-          // skipped; the default zero-confidence result keeps the downstream
-          // behaviour/tactics chain (and the world-state store) well-formed.
+          // Under RED / CPU / memory pressure skip non-critical analytics pass;
+          // retain previous learning snapshot cleanly so eFootball keeps the cores.
           TacticalAnalyticsResult()
       }
 
   val tacticalBehaviorRecognitionResult =
-      TacticalBehaviorRecognitionEngine.analyze(
-          tacticalAnalyticsResult,
-          formation,
-          teamShape
-      )
+      if (runAnalytics) {
+          TacticalBehaviorRecognitionEngine.analyze(
+              tacticalAnalyticsResult,
+              formation,
+              teamShape
+          )
+      } else TacticalBehaviorRecognitionResult()
 
-      val previousTemporalMemory =
-          Phase3WorldStateStore.current().temporalMemoryState
+      val previousTemporalMemory = prevWorld.temporalMemoryState
 
       val temporalMemoryState =
-          TemporalMemoryEngine.update(
-              previousTemporalMemory,
-              tacticalBehaviorRecognitionResult.confidence
-          )
+          if (runAnalytics) {
+              TemporalMemoryEngine.update(
+                  previousTemporalMemory,
+                  tacticalBehaviorRecognitionResult.confidence
+              )
+          } else previousTemporalMemory
 
   val tacticalIntelligenceResult =
-      TacticalIntelligenceEngine.analyze(
-          tacticalAnalyticsResult,
-          tacticalBehaviorRecognitionResult,
-          state,
-          temporalMemoryState,
-          tacticalMapResult
-      )
+      if (runAnalytics) {
+          TacticalIntelligenceEngine.analyze(
+              tacticalAnalyticsResult,
+              tacticalBehaviorRecognitionResult,
+              state,
+              temporalMemoryState,
+              tacticalMapResult
+          )
+      } else prevWorld.tacticalIntelligenceResult
 
       val opponentBehaviourLearningResult =
-          OpponentBehaviourLearningEngine.analyze(
-              tacticalIntelligenceResult,
-              state,
-              temporalMemoryState
-          )
+          if (runAnalytics) {
+              OpponentBehaviourLearningEngine.analyze(
+                  tacticalIntelligenceResult,
+                  state,
+                  temporalMemoryState
+              )
+          } else prevWorld.opponentBehaviourLearningResult
 
       val playerTendencyLearningResult =
-          PlayerTendencyLearningEngine.analyze(
-              tacticalIntelligenceResult,
-              state,
-              temporalMemoryState
-          )
+          if (runAnalytics) {
+              PlayerTendencyLearningEngine.analyze(
+                  tacticalIntelligenceResult,
+                  state,
+                  temporalMemoryState
+              )
+          } else prevWorld.playerTendencyLearningResult
 
       val preferredPassingLaneLearningResult =
-          PreferredPassingLaneLearningEngine.analyze(
-              passingGraph,
-              tacticalIntelligenceResult,
-              temporalMemoryState
-          )
+          if (runAnalytics) {
+              PreferredPassingLaneLearningEngine.analyze(
+                  passingGraph,
+                  tacticalIntelligenceResult,
+                  temporalMemoryState
+              )
+          } else prevWorld.preferredPassingLaneLearningResult
 
       val shootingHabitLearningResult =
-          ShootingHabitLearningEngine.analyze(
-              shootingLaneAnalysis,
-              tacticalIntelligenceResult,
-              temporalMemoryState
-          )
+          if (runAnalytics) {
+              ShootingHabitLearningEngine.analyze(
+                  shootingLaneAnalysis,
+                  tacticalIntelligenceResult,
+                  temporalMemoryState
+              )
+          } else prevWorld.shootingHabitLearningResult
 
       val formationAdaptationResult =
-          FormationAdaptationEngine.analyze(
-              tacticalIntelligenceResult,
-              opponentBehaviourLearningResult,
-              playerTendencyLearningResult,
-              temporalMemoryState
-          )
+          if (runAnalytics) {
+              FormationAdaptationEngine.analyze(
+                  tacticalIntelligenceResult,
+                  opponentBehaviourLearningResult,
+                  playerTendencyLearningResult,
+                  temporalMemoryState
+              )
+          } else prevWorld.formationAdaptationResult
 
       val runtimeConfidenceCalibrationResult =
-          RuntimeConfidenceCalibrationEngine.analyze(
-              tacticalIntelligenceResult,
-              formationAdaptationResult,
-              preferredPassingLaneLearningResult,
-              shootingHabitLearningResult,
-              temporalMemoryState
-          )
+          if (runAnalytics) {
+              RuntimeConfidenceCalibrationEngine.analyze(
+                  tacticalIntelligenceResult,
+                  formationAdaptationResult,
+                  preferredPassingLaneLearningResult,
+                  shootingHabitLearningResult,
+                  temporalMemoryState
+              )
+          } else prevWorld.runtimeConfidenceCalibrationResult
 
+      // Embedded per-engine congestion feed (no separate performance engine):
+      // prefer explicit networkRttMs when measured, else live RuntimePulseEngine
+      // observed effect-delay excess (holdStretchMs).
+      val effectiveCongestionMs = if (networkRttMs > 0f) networkRttMs else pulseProfile.holdStretchMs
       val onlineParameterAdaptationResult =
           OnlineParameterAdaptationEngine.analyze(
               runtimeConfidenceCalibrationResult,
               state,
               temporalMemoryState,
-              // Queue item 8 (Gap 2): feed NetProbeEngine's MEASURED RTT
-              // (EMA of TCP-connect medians, 2-5 s cadence) instead of the
-              // 15.0f default the engine used every frame until now.
-              // effectivePingMs() keeps the default only while rtt is 0f
-              // (never measured yet / just wiped on link change).
-              // Mode-blind on purpose (Ed's decision 1): no mode input.
-              networkPingMs = OnlineParameterAdaptationEngine.effectivePingMs(NetProbeEngine.rtt)
+              networkPingMs = OnlineParameterAdaptationEngine.effectivePingMs(effectiveCongestionMs)
           )
 
-      // Offside line (DecoyRun TRACE §1): VisionCore used to call analyze()
-      // with NO lastDefenderX, so the stored result used the fixed 1200f
-      // default and could not discriminate lanes. Pass the REAL measured
-      // line — the deepest outfield opponent along the attack axis — so the
-      // stored result discriminates for every consumer. analyze() assumes
-      // attack +x, so a -x attack mirrors the lane geometry into a +x frame
-      // (same transform as DecoyRunEngine.analyzeWithRealLine) and maps the
-      // verdicts back onto the original lanes by receiver id. No opponents
-      // or no confident attack direction → the default call (unchanged).
 val offsideRiskEstimationResult = run {
     val attackSign = AttackAxisModel.directionIfConfident().toFloat()
     val opponents = scene.trackedPlayers.filter { p ->
@@ -605,21 +683,32 @@ val offsideRiskEstimationResult = run {
     }
     val lastDefender = opponents.maxByOrNull { it.x * attackSign }
     if (attackSign == 0f || lastDefender == null) {
+        offsideLineX = 0f
         OffsideRiskEstimationEngine.analyze(passingGraph)
     } else if (attackSign > 0f) {
+        offsideLineX = lastDefender.x
         OffsideRiskEstimationEngine.analyze(passingGraph, lastDefender.x)
     } else {
         val w = frame.width.toFloat()
         val mirrored = passingGraph.lanes.map { lane ->
             PassingLane(
-                passer = lane.passer.copy(x = w - lane.passer.x, velocityX = -lane.passer.velocityX),
-                receiver = lane.receiver.copy(x = w - lane.receiver.x, velocityX = -lane.receiver.velocityX),
+                passer = lane.passer.copy(
+                    x = w - lane.passer.x,
+                    velocityX = -lane.passer.velocityX,
+                    velocityXPerSecond = -lane.passer.velocityXPerSecond
+                ),
+                receiver = lane.receiver.copy(
+                    x = w - lane.receiver.x,
+                    velocityX = -lane.receiver.velocityX,
+                    velocityXPerSecond = -lane.receiver.velocityXPerSecond
+                ),
                 distance = lane.distance,
                 pressure = lane.pressure,
                 blocked = lane.blocked,
                 score = lane.score
             )
         }
+        offsideLineX = lastDefender.x // original coords; the mirror is analysis-only
         val scored = OffsideRiskEstimationEngine.analyze(
             PassingLaneGraph(mirrored), w - lastDefender.x
         )
@@ -632,13 +721,17 @@ val offsideRiskEstimationResult = run {
         )
     }
 }
+recordReader("enginesTactical", tEnginesTactical)
 
+    val tWorldStore = System.nanoTime()
     Phase3WorldStateStore.update(
         Phase3WorldState(
             ownership = ownership,
             possession = possession,
             defender = defender,
             defensiveStance = defensiveStance,
+            // RING STATE -> DASH PROXY (#45): from the ring read above.
+            isDashing = isDashing,
             // B5: the user line itself, as a store field (first publish).
             userLine = userLine,
             // B4: the low-block movement list (computed above) + its
@@ -679,18 +772,46 @@ val offsideRiskEstimationResult = run {
             temporalMemoryState = temporalMemoryState
 )
     )
+    recordReader("worldStore", tWorldStore)
 
 reportVisionLatency(processStartedNanos)
 return state
+    }
+
+    // Phase 0 (all-round upgrade plan): per-reader timing. Records one
+    // reader/engine-group span into VisionStageProfiler, whose
+    // VISION_STAGE summary lines (every 30 s) are the existing output
+    // path — no new logging system. Stage names carry the "reader:"
+    // prefix so they can never collide with the OverlayService
+    // coroutine stages (dedup, normalize, visionCore, assemble, ...).
+    // Always on: there is no diagnostics flag in the repo, and the
+    // cost is one nanoTime pair + one profiler record per group per
+    // frame (~2-4 us total). Fail-open: a profiler throw can never
+    // break a frame.
+    private fun recordReader(stage: String, startNanos: Long) {
+        val dtMs = (System.nanoTime() - startNanos) / 1_000_000L
+        try { VisionStageProfiler.record("reader:$stage", dtMs) } catch (_: Throwable) { }
+        // #115: the vision-cost feed — the goal reader is the proven cost
+        // driver (max 859 ms/frame in v300) and its timings lived only in
+        // the field log, read by nobody. Publish the latest goal-reader
+        // ms through the registry file channel (same pattern as F47FPS)
+        // so the :survival governor can grade the choke from vision cost.
+        // The file write is throttled to 1/s inside publishVisionCost;
+        // this call itself is one volatile write per frame, never blocking.
+        // LIGHTWEIGHT-2C: publishVisionCost removed — the :survival governor
+        // it fed (LagVerdictEngine) is deleted in 2A; the write is dead.
     }
 
     // B7: the vision-latency producer — reports this process() call's
     // measured wall time (ms) to VisionLatencyMonitor. A non-positive
     // or absurd reading is never reported (the monitor guards anyway).
     private fun reportVisionLatency(processStartedNanos: Long) {
-        val elapsedMs = (System.nanoTime() - processStartedNanos) / 1_000_000f
+        val elapsedNs = (System.nanoTime() - processStartedNanos).coerceAtLeast(0L)
+        val elapsedMs = elapsedNs / 1_000_000f
         if (elapsedMs.isFinite() && elapsedMs >= 0f) {
             try { VisionLatencyMonitor.update(elapsedMs) } catch (_: Throwable) { }
+            try { com.assistant.latency.AntiLatencyHub.recordVisionDuration(elapsedMs) } catch (_: Throwable) { }
+            antiLatency.recordWork(elapsedNs)
         }
     }
 
@@ -707,6 +828,129 @@ return state
     // instead of holding a stale keeper position.
     @Volatile private var lastBallOnlyLogMs: Long = 0L
 
+    /**
+     * Reader-first goal detection, shared by the full-vision and
+     * ball-only paths (single derivation site): the direct post-pair
+     * reader measures the posts off this frame's pixels; the blob box
+     * is the fallback. Fail-open: a null pair or a throw falls through
+     * to GoalDetector.detect — never a guessed post. On the
+     * CRITICAL-memory ball-only path the reader runs only in BALL_GOAL
+     * mode, not on every ball-only frame.
+     */
+    private fun detectGoal(
+        frame: FrameNormalizer.NormalizedFrame,
+        filteredBlobs: List<ConnectedComponentEngine.Blob>,
+        ball: BallDetectionResult? = null
+    ): GoalDetectionResult {
+        // #115: the goal-reader degrade (gap 1) — under brake, skip the
+        // full-frame PostPairReader pixel scan (BooleanArray(w*h), every
+        // pixel tested; the proven cost driver at up to 859 ms/frame) and
+        // take the blob fallback below, which iterates only the
+        // already-computed blob list. Goal detection stays live at blob
+        // grade; the caller's calibrate() still runs on the result, so
+        // the 500 ms calibration coast stays honest. Fail-open: any read
+        // failure, or a stale brake snapshot, runs the full reader (see
+        // isVisionDegraded). Gesture shortening is untouched — the shed
+        // cuts vision work, never gameplay execution.
+        if (isVisionDegraded()) return GoalDetector.detect(filteredBlobs)
+        // At 60 FPS capture (vs 20 FPS game rendering), run full PostPairReader
+        // immediately whenever the ball is in either final third (x < 30% or > 70%),
+        // on every 3rd frame (20 Hz), or when the cached read is >= 120ms old.
+        // Between scheduled scans, reuse the fresh reader goal or blob fallback
+        // so reader:goal tail spikes do not stall the 60 FPS pipeline.
+        val nowMs = System.currentTimeMillis()
+        val tick = goalFrameCounter++
+        val ballInFinalThird = ball != null && ball.detected &&
+            (ball.x < frame.width * 0.30f || ball.x > frame.width * 0.70f)
+        val cacheAgeMs = nowMs - lastGoalReaderMs
+        val shouldScanReader = ballInFinalThird || (tick % 3L == 0L) || lastGoalReaderMs == 0L || cacheAgeMs >= 120L
+        if (!shouldScanReader) {
+            val cached = cachedReaderGoal
+            if (cached != null && cacheAgeMs in 0L..180L) return cached
+            return GoalDetector.detect(filteredBlobs)
+        }
+        try {
+            val pair = PostPairReader.read(
+                frame.buffer, frame.width, frame.height,
+                frame.rowStride, frame.pixelStride
+            )
+            lastGoalReaderMs = nowMs
+            if (pair != null) {
+                // LIGHTWEIGHT-2E3: calibrate the px->m scale from the
+                // detected goal span (real goal width 7.32 m). Only a real
+                // reader detection calibrates; the span is the reader's
+                // own measurement in frame px.
+                val spanPx = pair.span
+                if (spanPx in 25f..520f) {
+                    BallTrajectoryPredictor.pxToMetreScale = 7.32f / spanPx
+                }
+                val res = GoalDetectionResult(
+                    detected = true,
+                    leftX = pair.left.centreX,
+                    rightX = pair.right.centreX,
+                    topY = minOf(pair.left.top, pair.right.top).toFloat(),
+                    bottomY = maxOf(pair.left.bottom, pair.right.bottom).toFloat(),
+                    confidence = pair.confidence,
+                    source = GoalDetectionSource.READER,
+                    barWidthLeftPx = pair.left.thickness,
+                    barWidthRightPx = pair.right.thickness
+                )
+                cachedReaderGoal = res
+                return res
+            } else {
+                cachedReaderGoal = null
+            }
+        } catch (_: Throwable) {
+            cachedReaderGoal = null
+        }
+        return GoalDetector.detect(filteredBlobs)
+    }
+
+    /**
+     * #115: true when the shed brake is live (executionBrake >= 1) on a
+     * FRESH device snapshot. The brake engine (:survival) publishes every
+     * 500 ms into the registry device snapshot; a snapshot older than
+     * 15 s means the shed is dead, and the degrade stays off (fail-open
+     * to full vision — a dead shed must never permanently degrade
+     * vision). Ungated: no touch, gate, or shell-bound precondition —
+     * VisionCore.process runs every admitted frame, so the degrade
+     * engages within one frame of the brake. Brake >= 1 covers LIGHT
+     * (1) and HEAVY (2); governor HEAVY always implies brake 2, so no
+     * separate HEAVY check is needed.
+     *
+     * #160 (manual boost): also true while the user-armed boost is
+     * active (ManualBoost.isBoostActive()). The boost is a manual brake
+     * — the user said the game is choking — so it drives the same #115
+     * degrade instead of building a second skip: the PostPairReader
+     * pixel scan (the proven 859 ms/frame cost driver) is skipped and
+     * the blob fallback runs. No second degrade exists anywhere; the
+     * transition is logged once, naming the driver.
+     */
+    @Volatile private var boostDegradeLogged = false
+
+    private fun isVisionDegraded(): Boolean {
+        // LIGHTWEIGHT-2C: no execution brake exists anymore
+        // (LoadShedCaptureBrakeEngine deleted in 2A) — never brake-degraded.
+        val brakeDegraded = false
+        // LIGHTWEIGHT-2D: ManualBoost rewired — the boost degraded the
+        // goal reader to the blob fallback; the goal reader stays on the
+        // full PostPairReader scan always (KEEP decision).
+        val boostDegraded = false
+        if (boostDegraded != boostDegradeLogged) {
+            boostDegradeLogged = boostDegraded
+            try {
+                RuntimeLogger.log(
+                    "MANUAL_BOOST goal-reader degrade " +
+                        (if (boostDegraded) "ON — PostPairReader pixel scan skipped, blob fallback live"
+                        else "OFF — full PostPairReader scan restored") +
+                        " (brakeDegraded=$brakeDegraded)",
+                    "MANUAL_BOOST"
+                )
+            } catch (_: Throwable) { }
+        }
+        return brakeDegraded || boostDegraded
+    }
+
     private fun processBallOnly(
         filteredBlobs: List<ConnectedComponentEngine.Blob>,
         ball: BallDetectionResult,
@@ -714,7 +958,11 @@ return state
         // the 1650x720 fallbacks, so the ball mode and the goal
         // calibration were computed against a frame that does not exist.
         frameWidth: Float,
-        frameHeight: Float
+        frameHeight: Float,
+        // Post-pair reader (v3): the ball-only path had no frame buffer,
+        // so it could only run the blob detect. The frame is threaded
+        // through (single caller) so BALL_GOAL mode reads the posts too.
+        frame: FrameNormalizer.NormalizedFrame
     ): GameStateSnapshot {
         val width = frameWidth
         val height = frameHeight
@@ -722,7 +970,7 @@ return state
             ball.x, width, AttackAxisModel.directionIfConfident()
         )
         val goal = if (mode == BallOnlyMode.BALL_GOAL) {
-            val detected = GoalDetector.detect(filteredBlobs)
+            val detected = detectGoal(frame, filteredBlobs, ball)
             GoalPostCalibrationEngine.calibrate(detected, width, height)
             detected
         } else {
@@ -742,7 +990,12 @@ return state
             PlayerDetectionResult(false, 0f, emptyList())
         }
         val motion = MotionTracker.update(ball)
-        BallTelemetryBridge.publish(ball)
+        // LIGHTWEIGHT-2E3: bridge deleted — trust stamps re-homed here
+        // (same detection guard publish() used to do).
+        if (ball.detected && ball.observed) {
+            try { VisionTrust.stampBall(ball.confidence.coerceIn(0f, 1f)) } catch (_: Throwable) {}
+            try { VisionTrust.pushMotion(motion.velocityX, motion.velocityY) } catch (_: Throwable) {}
+        }
         val state = GameStateFusion.fuse(
             ball,
             motion,
@@ -752,7 +1005,6 @@ return state
             FieldLineDetectionResult(false, false, false, false, 0f)
         )
         SceneTracker.update(state, players)
-        TelemetryCoordinator.updateGoalkeeperPosition(0f, 0f, 0f)
         try {
             val now = System.currentTimeMillis()
             if (now - lastBallOnlyLogMs >= 1000L) {

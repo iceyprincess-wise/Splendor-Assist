@@ -21,6 +21,9 @@ class SmartAssistRepository(context: Context) {
         private var staticState: SmartAssistState = SmartAssistState()
         
         fun enabled(): Boolean = staticState.enabled
+        internal fun setEnabledForTest(enabled: Boolean) {
+            staticState = staticState.copy(enabled = enabled)
+        }
         fun panicActive(): Boolean = staticState.panicMode
         // AUTO-PANIC GATE: the user's Panic switch choice. True only when
         // the user turned Panic on in the mod menu or the Smart Assist

@@ -60,6 +60,7 @@ data class BodyWeightWindow(
 )
 
 object BodyWeightPressEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "BodyWeightPressEngine")
 
     /** Duration hint: the most RuntimeDecisionLoop honours ([15, 85] ms). */
     const val LEAN_DURATION_HINT_MS = 85L

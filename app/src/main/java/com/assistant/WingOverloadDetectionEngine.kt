@@ -1,6 +1,7 @@
 package com.assistant
 
 object WingOverloadDetectionEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "WingOverloadDetectionEngine")
     // Item 13: occupancy/pressure params REMOVED (were UNUSED_PARAMETER,
     // positions-alone by design per No68-G-D29/D30 — no weighting rule
     // exists for them, and the advantage semantics WingBlockContributor

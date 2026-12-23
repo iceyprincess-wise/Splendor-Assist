@@ -67,6 +67,7 @@ import com.assistant.diagnostic.RuntimeLogger
 
 
 object InputPriorityEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "InputPriorityEngine")
 
     @Volatile private var running = false
     @Volatile var reapplyCount = 0; private set

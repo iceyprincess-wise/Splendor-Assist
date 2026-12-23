@@ -5,6 +5,7 @@ import com.assistant.runtime.GameplayEngineRegistry
 import java.util.concurrent.atomic.AtomicLong
 
 object RuntimeHealthMonitor {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "RuntimeHealthMonitor")
 
     private const val FRAME_STALE_MS = 3000L
     private const val DECISION_STALE_MS = 3000L
@@ -38,7 +39,8 @@ object RuntimeHealthMonitor {
         val gameplayAlive: Boolean,
         val boosterAlive: Boolean,
         val degradedReasons: List<String>,
-        val lastEvaluatedMs: Long
+        val lastEvaluatedMs: Long,
+        val systemView: DiagnosticsAuthority.SystemView? = null
     )
 
     // No68-E1-D36: snapshot() reads and writes prevFrames/framesProgressMs
@@ -148,7 +150,8 @@ object RuntimeHealthMonitor {
                 )
 
         // ---- booster: cross-process heartbeats, fresh ones only ----
-        val boosterAlive = try { com.assistant.BoosterIgnition.isFleetReady() } catch (_: Throwable) { false }
+        // LIGHTWEIGHT-2C: no booster fleet anymore — nothing to be not-ready.
+        val boosterAlive = true
 
         val degraded = mutableListOf<String>()
 
@@ -159,8 +162,20 @@ object RuntimeHealthMonitor {
         if (!busAlive) degraded += "bus-idle"
         if (!dispatchAlive) degraded += "dispatch-stale"
         if (!gameplayAlive) degraded += "gameplay-idle"
-        if (!boosterAlive) degraded += "booster-not-ready"
         if (emergencyRejected > 0L) degraded += "emergency-rejected"
+
+        // Phase 2 (DiagnosticsAuthority): SYSTEM VIEW is cached only —
+        // snapshot() never runs dumpsys (100ms–seconds); collection is
+        // throttled and async, triggered here by staleness. The trigger
+        // call only spawns a thread; the cached read is a volatile read.
+        val sysView = DiagnosticsAuthority.cachedSystemView()
+        if (degraded.isNotEmpty() && !VisionTrust.isGameForeground() &&
+            (degraded.contains("accessibility-not-ready") ||
+                degraded.contains("capture-not-ready") ||
+                degraded.contains("frame-stale"))
+        ) {
+            DiagnosticsAuthority.requestCollection("snapshot:" + degraded.joinToString(","))
+        }
 
         return HealthState(
             accessibilityAlive = accessibilityAlive,
@@ -172,7 +187,8 @@ object RuntimeHealthMonitor {
             gameplayAlive = gameplayAlive,
             boosterAlive = boosterAlive,
             degradedReasons = degraded,
-            lastEvaluatedMs = lastEvaluatedMs
+            lastEvaluatedMs = lastEvaluatedMs,
+            systemView = sysView
         )
     }
 
@@ -189,6 +205,7 @@ object RuntimeHealthMonitor {
             "boosterAlive" to state.boosterAlive,
             "degradedReasons" to state.degradedReasons.joinToString(","),
             "lastEvaluatedMs" to state.lastEvaluatedMs,
+            "systemView" to (state.systemView?.summary() ?: "none"),
             "evaluations" to evaluations.get()
         )
     }

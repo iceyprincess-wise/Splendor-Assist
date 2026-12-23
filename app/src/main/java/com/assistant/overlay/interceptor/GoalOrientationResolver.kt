@@ -71,6 +71,7 @@ data class GoalOrientation(
 )
 
 object GoalOrientationResolver {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "GoalOrientationResolver")
 
     val UNRESOLVED_ORIENTATION = GoalOrientation(GoalSide.UNKNOWN, OrientationSource.UNRESOLVED)
 

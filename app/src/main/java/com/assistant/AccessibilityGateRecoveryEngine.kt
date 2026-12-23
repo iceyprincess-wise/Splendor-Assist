@@ -33,6 +33,7 @@ package com.assistant
  * hiccup) does not trigger a thread rebuild mid-match.
  */
 object AccessibilityGateRecoveryEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "AccessibilityGateRecoveryEngine")
 
     /** G1 must be lost at least this long before recovery is attempted. */
     const val GATE_LOST_GRACE_MS = 10_000L

@@ -123,6 +123,29 @@ object OverlaySelfMask {
         return isSelfDrawnCapture(box.centerX(), box.centerY())
     }
 
+    /**
+     * Packs active self-mask rectangles into [dst] as [left, top, right, bottom]
+     * in capture-image coordinates for native C/NEON deduplication. Returns the
+     * number of rects written, or -1 if [dst] cannot fit all active rects.
+     */
+    @JvmStatic
+    fun exportCaptureRects(dst: IntArray): Int {
+        val sx = scaleX
+        val sy = scaleY
+        val cap = dst.size / 4
+        var n = 0
+        for (r in rects.values) {
+            if (n >= cap) return -1
+            val off = n * 4
+            dst[off] = if (sx > 0f) kotlin.math.floor(r.left * sx).toInt() else r.left
+            dst[off + 1] = if (sy > 0f) kotlin.math.floor(r.top * sy).toInt() else r.top
+            dst[off + 2] = if (sx > 0f) kotlin.math.ceil(r.right * sx).toInt() else r.right
+            dst[off + 3] = if (sy > 0f) kotlin.math.ceil(r.bottom * sy).toInt() else r.bottom
+            n++
+        }
+        return n
+    }
+
     // ============ GAP1B: publish only painted LEAF views ============
 
     /**

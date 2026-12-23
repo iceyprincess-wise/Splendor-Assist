@@ -16,9 +16,8 @@ package com.assistant.vision
  * ever selects a camera profile — so the switching API was dead and
  * not wireable without inventing a settings UI. It was removed
  * (queue-clearing decision: PROVEN totally dead, confirmed not
- * wireable). activeProfileId() stays: TrainedDetectionEngine passes
- * it to native code, and it is the seam if a second profile ever
- * exists. Do not re-add a setter without a real caller.
+ * wireable). activeProfileId() stays as the seam if a second profile
+ * ever exists. Do not re-add a setter without a real caller.
  * Q68-5 (batch 5b): PIXEL/TIME CONSTANTS ASSUME 288x640 CAPTURE.
  * Several engines hard-code pixel and frame constants that are only
  * correct at the 288x640 capture the pipeline forces (OverlayService's
@@ -52,6 +51,16 @@ object CameraProfile {
     @Volatile
     var sourceHeight: Int = 0
         private set
+
+    /** Live Surface.ROTATION_* (0=0deg, 1=90deg CCW, 2=180deg, 3=270deg CW). Pure int, no Android import. */
+    @Volatile
+    var displayRotation: Int = 0
+        private set
+
+    @JvmStatic
+    fun setDisplayRotation(rotation: Int) {
+        displayRotation = rotation and 3
+    }
 
     @JvmStatic
     fun setCaptureScale(

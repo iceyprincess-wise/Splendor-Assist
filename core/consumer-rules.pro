@@ -40,13 +40,10 @@
 # back with it — ViewModelProvider instantiates by reflection and R8
 # cannot see the constructor.
 
-# 4. ML Kit / TensorFlow Lite (Vision/SmartAssist)
-# Justified: the APP module uses both — TrainedDetectionEngine imports
-# org.tensorflow.lite.Interpreter and app/build.gradle.kts declares
-# ML Kit text-recognition + LiteRT. The app's own proguard-rules.pro
-# already keeps org.tensorflow.lite.** too; the overlap is harmless
-# (No50-D5).
--keep class org.tensorflow.** { *; }
+# 4. ML Kit (Vision/SmartAssist)
+# Justified: app/build.gradle.kts declares ML Kit text-recognition
+# (OCR — score/clock text). That is the only ML runtime in the app,
+# so the ML Kit keep below is the only one needed here.
 -keep class com.google.mlkit.** { *; }
 -keepattributes *Annotation*
 

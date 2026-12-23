@@ -116,44 +116,49 @@ object OmnipotentDashPressureMatrix {
         // No68-H-D24: fixed 40ms cooldown — the old comment claimed it
         // "was 40ms +/- 4ms random jitter feeding a live request", but no
         // jitter exists in the code; the value is a plain constant.
-        val adaptiveCooldownMs = 40L // Fixed 40ms, no jitter.
+        val adaptiveCooldownMs = 90L
 
         // No64-D30 (F9): the Interception switch gates this INT emergency
-        // offer — it used to offer unconditionally while the switch was off.
+        // offer — paced and gated on no physical finger down to prevent over-finger flooding.
         if (
             offerEmergency &&
             com.assistant.overlay.interceptor.InterceptionRuntimeRegistry.enabled &&
             com.assistant.overlay.interceptor.InterceptionRuntimeRegistry.autoIntercept &&
             isPlayerHoldingPressure &&
+            !PhysicalTouchState.isDown(now) &&
             now - lastMatrixTimestamp >= adaptiveCooldownMs
         ) {
-            // No68-H-D24: fixed 42ms duration — the old comment claimed
-            // "+/- 2ms humanisation", but no jitter exists in the code.
-            val adaptiveDuration = 42L
-
-            val request = ExecutionRequest(
-                source = ExecutionSource.INTERCEPTION,
-                phase = 8,
-                actionClass = com.assistant.runtime.ActionClass.DEFEND,
-                // no59 ITEM 1: carry the engine name to the dispatch log.
-                engine = "OmnipotentDashPressureMatrix",
-                startX = joystickX,
-                startY = joystickY,
-                endX = targetX,
-                endY = targetY,
-                duration = adaptiveDuration
-            )
-
-            if (ContributionRegistry.offer(request)) {
-                lastMatrixTimestamp = now
-                // No68-I-D32: the press dispatched on the emergency lane —
-                // the contributor must not also offer it through ConAI.
-                lastDirectOfferAccepted = true
-
-                RuntimeLogger.log(
-                    "DASH_PRESSURE matrix executed target=($targetX, $targetY) duration=${adaptiveDuration}ms",
-                    "DEFENSE"
+            val adaptiveDuration = antiLatency.cleanseDuration(115L, isDiscreteTap = false)
+            val ddx = targetX - defX
+            val ddy = targetY - defY
+            val ddist = hypot(ddx.toDouble(), ddy.toDouble()).toFloat()
+            if (ddist.isFinite() && ddist > 1f) {
+                val maxDrag = com.assistant.execution.DispatchBounds.maxDragPx
+                    ?: (minOf(safeWidth, safeHeight) * 0.11f)
+                val radius = ddist.coerceIn(0f, maxDrag)
+                val endX = (joystickX + (ddx / ddist) * radius).coerceIn(0f, safeWidth - 1f)
+                val endY = (joystickY + (ddy / ddist) * radius).coerceIn(0f, safeHeight - 1f)
+                val request = ExecutionRequest(
+                    source = ExecutionSource.INTERCEPTION,
+                    phase = 8,
+                    actionClass = com.assistant.runtime.ActionClass.DEFEND,
+                    engine = "OmnipotentDashPressureMatrix",
+                    startX = joystickX,
+                    startY = joystickY,
+                    endX = endX,
+                    endY = endY,
+                    duration = adaptiveDuration
                 )
+
+                if (ContributionRegistry.offer(request)) {
+                    lastMatrixTimestamp = now
+                    lastDirectOfferAccepted = true
+
+                    RuntimeLogger.log(
+                        "DASH_PRESSURE matrix executed target=($targetX, $targetY) end=($endX, $endY) duration=${adaptiveDuration}ms",
+                        "DEFENSE"
+                    )
+                }
             }
         }
 
@@ -162,6 +167,13 @@ object OmnipotentDashPressureMatrix {
 
         return (packedX shl 32) or (packedY and 0xFFFFFFFFL)
     }
+
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "OmnipotentDashPressureMatrix",
+        maxFrameAgeMs = 110L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = true
+    )
 
     fun unpackX(packed: Long): Float =
         Float.fromBits((packed shr 32).toInt())

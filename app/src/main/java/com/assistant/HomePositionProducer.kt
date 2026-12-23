@@ -31,6 +31,7 @@ data class HomePosition(
 )
 
 object HomePositionProducer {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "HomePositionProducer")
 
     fun homePosition(
         defenderY: Float,

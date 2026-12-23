@@ -1,6 +1,7 @@
 package com.assistant
 
 object TrackingConfigurationEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "TrackingConfigurationEngine")
 
     @Volatile
     private var configuration = TrackingConfiguration()

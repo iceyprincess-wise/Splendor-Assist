@@ -28,6 +28,7 @@ data class ClearanceDecision(
 )
 
 object ClearanceEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ClearanceEngine")
 
     /** Inside this, the carrier is under pressure. */
     const val PRESSURE_RADIUS_FRACTION_OF_HEIGHT = 0.18f

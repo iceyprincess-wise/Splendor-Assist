@@ -1,11 +1,14 @@
 package com.assistant.adapter.watchdog
 
+import com.assistant.DiagnosticsAuthority
+import com.assistant.ShizukuShellExecutor
 import com.assistant.diagnostic.RuntimeLogger
 import com.assistant.diagnostic.notification.NodeNotificationHub
 import com.assistant.diagnostic.registry.AdapterHealthRegistry
 import com.assistant.diagnostic.registry.AdapterHealthSnapshot
 import com.assistant.diagnostic.AdapterSignalBus
 import com.assistant.survival.AdapterStatusRegistry
+import rikka.shizuku.ShizukuProvider
 
 import android.app.Service
 import android.content.Context
@@ -52,7 +55,6 @@ class WatchdogAdapterService : Service() {
 
     // Map from adapter registry name to its service class name
     private val adapterMap = mapOf(
-        "performance_engine" to "com.assistant.PerformanceEngineService",
         "gameplay_engine"    to "com.assistant.GameplayEngineService"
     )
 
@@ -149,18 +151,9 @@ class WatchdogAdapterService : Service() {
             // active whenever the fleet held more than the 2 restartable
             // adapters (offline/degraded already counted fleet-wide).
             com.assistant.survival.AdapterHealthCounts.update(active, degraded, offline)
-            // L16 (batch 1): mirror the fleet into the file-backed
-            // registry so the main process can read it (the in-memory
-            // AdapterHealthCounts / AdapterStatusRegistry copies are
-            // per-process — the dashboard's copy never updated).
-            try {
-                val fleetSummary = liveSnapshots.values.joinToString(",") { snapshot ->
-                    "${snapshot.adapterName}=${AdapterHealthRegistry.effectiveStatus(snapshot)}"
-                }
-                com.assistant.diagnostic.registry.PerformanceTelemetryRegistry.publishFleet(
-                    active, degraded, offline, fleetSummary
-                )
-            } catch (_: Throwable) { }
+            // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted — the
+            // publishFleet mirror is gone with it. The in-memory
+            // AdapterHealthCounts update above is the live channel now.
             // SPLENDOR_P11_D5: cross-process marker watchdog (see
             // checkMainProcessMarker below).
             markerCheckExecutor.execute {
@@ -178,14 +171,14 @@ class WatchdogAdapterService : Service() {
 
     private val watchdogHandler = Handler(Looper.getMainLooper())
 
-    // SPLENDOR_P11_D5: cross-process watchdog. DeathWatch can only report a
-    // death on the NEXT main-process start, so a death with no restart was
-    // never reported. This service runs in :survival with a wake lock and
-    // outlives the main process: if the heartbeat marker is stale > 60s
-    // while the main process is not running, record one throttled watchdog
-    // entry (one per pid/startedMs). Fail-closed: an unreadable process list
-    // or unreadable storage reports nothing (a false death report would be
-    // worse than a missed one).
+    private fun pollSystemViewFromSurvival() {
+        try {
+            try { ShizukuShellExecutor.ensureShellBound() } catch (_: Throwable) { }
+            DiagnosticsAuthority.requestCollection("fatal-survival-watch")
+        } catch (_: Throwable) { }
+    }
+
+    // SPLENDOR_P11_D5: cross-process watchdog.
     private fun checkMainProcessMarker() {
         try {
             if (!com.assistant.storage.SplendorStorageRoot.isReady()) return
@@ -194,6 +187,8 @@ class WatchdogAdapterService : Service() {
             val am = getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager ?: return
             val procs = am.runningAppProcesses ?: return
             if (procs.any { it.processName == packageName }) return
+            // Main process is gone: safe to collect post-mortem system view without stalling eFootball mid-match.
+            pollSystemViewFromSurvival()
             val now = System.currentTimeMillis()
             val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
             for (marker in markers) {
@@ -243,6 +238,25 @@ class WatchdogAdapterService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // #162: :survival shell bind — the ShizukuProvider exists only in
+        // the main process (manifest multiprocess=false, verbatim from the
+        // Shizuku-API README). A non-main process must call
+        // ShizukuProvider.enableMultiProcessSupport(true) before any
+        // Shizuku API use (README: "For multi-process applications, you
+        // need to call ShizukuProvider.enableMultiProcessSupport() in
+        // every process which needs to use Shizuku API"; the pinned
+        // provider 13.1.5 signature takes the boolean). Without it
+        // Shizuku.pingBinder() is dead here, ensureShellBound() never
+        // binds, and every survival-watch poll skips — proven by the
+        // v341 logs ("DIAG_SYSTEM_VIEW skipped: shell service not bound
+        // (trigger=survival-watch)" every ~60 s). Guarded, never throws;
+        // the bind attempt itself stays bounded by ensureShellBound().
+        // On-device proof (a survival-watch collection in Ed's logs)
+        // still waits on Ed's next match.
+        try {
+            ShizukuProvider.enableMultiProcessSupport(true)
+            RuntimeLogger.log("SHIZUKU_MULTIPROCESS_SUPPORT enabled in :survival (pid=" + android.os.Process.myPid() + ")", "WATCHDOG")
+        } catch (_: Throwable) { }
         RuntimeLogger.log("WatchdogAdapterService started - ACTIVE GUARDIAN", "ADAPTER")
         AdapterHealthRegistry.initialize(this)
         NodeNotificationHub.attach(this, "adapter_watchdog")

@@ -11,8 +11,8 @@ object GameplayEngineRegistry {
     private val contributors = CopyOnWriteArrayList<GameplayContributor>()
     private val registeredNames = ConcurrentHashMap<String, Boolean>()
     private val lastContribution = ConcurrentHashMap<String, EngineContribution>()
-    private val contributed = ConcurrentHashMap<String, Long>()
-    private val failures = ConcurrentHashMap<String, Long>()
+    private val contributed = ConcurrentHashMap<String, AtomicLong>()
+    private val failures = ConcurrentHashMap<String, AtomicLong>()
     private val collectCycles = AtomicLong(0L)
     // SPLENDOR_F31_TRUST_VISIBILITY: count frames rejected before contributors ever run.
     private val untrustedSkipped = AtomicLong(0L)
@@ -25,11 +25,25 @@ object GameplayEngineRegistry {
 
     fun getRegisteredNames(): Set<String> = registeredNames.keys.toSet()
 
+    /**
+     * Records a live emission from a contributor that routes directly to the
+     * emergency lane (ContributionRegistry.offer) without returning a duplicate
+     * ConAI EngineContribution. Keeps registry health metrics AND lastContribution
+     * accurate so engine.log reports direct contributors as ACTIVE.
+     */
+    fun recordDirectContribution(engineName: String, contribution: EngineContribution? = null) {
+        if (!registeredNames.containsKey(engineName)) return
+        contributed.computeIfAbsent(engineName) { AtomicLong(0L) }.incrementAndGet()
+        if (contribution != null) {
+            lastContribution[engineName] = contribution
+        }
+    }
+
     // GER-D6 (batch 5): lastContribution was write-only — collect() stored
     // the latest accepted contribution per engine and nothing ever read it.
     // Read-only snapshot for the dashboard (DashboardInjector renders it);
     // a copy, so callers can never mutate the registry's live map.
-    fun lastContributionSnapshot(): Map<String, EngineContribution> = lastContribution.toMap()
+    fun lastContributionSnapshot(): Map<String, EngineContribution> = HashMap(lastContribution)
 
     fun register(contributor: GameplayContributor): Boolean {
         synchronized(registrationLock) {
@@ -85,18 +99,8 @@ object GameplayEngineRegistry {
 
     fun collect(frame: RuntimeFrame): List<EngineContribution> {
         collectCycles.incrementAndGet()
-        // GER-D7: same epoch guard as warmAll (GER-D4). resetAll() clears the
-        // bookkeeping maps under registrationLock while collect() runs
-        // lock-free; a reset landing mid-collect must not let the writes below
-        // resurrect entries for engines that are no longer registered.
         val epochAtStart = sessionEpoch.get()
-        // SPLENDOR_V43_FAST_GATE: Instant exit on untrusted frames (saves 57 engine calls)
-        // GER-D2: was 37; 57 contributors are registered
-        // (AppContributorRegistration.EXPECTED_CONTRIBUTOR_COUNT).
         if (!frame.trusted) {
-            // SPLENDOR_F31_TRUST_VISIBILITY: trust-blocked frames are now counted and logged
-            // instead of vanishing. The empty return is unchanged on purpose: an untrusted
-            // frame must still yield no contributions, but the starvation becomes observable.
             val skipped = untrustedSkipped.incrementAndGet()
             if (skipped == 1L || skipped % 100L == 0L) {
                 RuntimeLogger.log(
@@ -107,15 +111,21 @@ object GameplayEngineRegistry {
             }
             return emptyList()
         }
+        val collectStartNanos = System.nanoTime()
         val results = ArrayList<EngineContribution>(contributors.size)
         for (c in contributors) {
             try {
-                // SPLENDOR_V43_FAST_GATE: O(1) capability culling before heavy math.
-                // Inside the try so a throwing gate counts as that contributor's
-                // failure instead of killing the whole collect loop.
+                // O(1) capability culling + per-engine AntiLatency stale-frame cleansing.
                 if (!c.fastGate(frame)) continue
+                val al = c.antiLatency
+                if (frame.capturedAtNanos > 0L && al.shouldSkipForLatency(frame.capturedAtNanos, collectStartNanos)) {
+                    continue
+                }
+                val t0 = System.nanoTime()
                 c.update(frame)
-                val contribution = c.contribute(frame) ?: continue
+                val rawContribution = c.contribute(frame)
+                al.recordWork(System.nanoTime() - t0, skipped = false)
+                val contribution = rawContribution ?: continue
                 if (contribution.engine != c.engineName ||
                     contribution.actionClass == ActionClass.NONE ||
                     !contribution.targetX.isFinite() || !contribution.targetY.isFinite() ||
@@ -127,16 +137,62 @@ object GameplayEngineRegistry {
                     contribution.aimOriginY?.isFinite() == false) continue
                 if (sessionEpoch.get() == epochAtStart) {
                     lastContribution[c.engineName] = contribution
-                    contributed.compute(c.engineName) { _, v -> (v ?: 0L) + 1L }
+                    contributed.computeIfAbsent(c.engineName) { AtomicLong(0L) }.incrementAndGet()
                 }
                 results.add(contribution)
             } catch (t: Throwable) {
-                var currentFailures = 1L
-                failures.compute(c.engineName) { _, v ->
-                    val next = (v ?: 0L) + 1L
-                    currentFailures = next
-                    next
+                val currentFailures = failures.computeIfAbsent(c.engineName) { AtomicLong(0L) }.incrementAndGet()
+                if (currentFailures == 1L || currentFailures % 50L == 0L) {
+                    RuntimeLogger.log("ENGINE FAILURE ${c.engineName} x$currentFailures: ${t.message ?: t.javaClass.simpleName}", "RUNTIME")
                 }
+            }
+        }
+        return results
+    }
+
+    /**
+     * Button-Hub targeted collection: evaluates ONLY contributors belonging to [allowedEngineNames]
+     * for the exact button the user just touched, avoiding background polling of unrelated engines.
+     */
+    fun collectForEngines(frame: RuntimeFrame, allowedEngineNames: Set<String>): List<EngineContribution> {
+        if (allowedEngineNames.isEmpty()) return emptyList()
+        collectCycles.incrementAndGet()
+        val epochAtStart = sessionEpoch.get()
+        if (!frame.trusted) {
+            untrustedSkipped.incrementAndGet()
+            return emptyList()
+        }
+        val collectStartNanos = System.nanoTime()
+        val results = ArrayList<EngineContribution>(allowedEngineNames.size)
+        for (c in contributors) {
+            if (c.engineName !in allowedEngineNames) continue
+            try {
+                if (!c.fastGate(frame)) continue
+                val al = c.antiLatency
+                if (frame.capturedAtNanos > 0L && al.shouldSkipForLatency(frame.capturedAtNanos, collectStartNanos)) {
+                    continue
+                }
+                val t0 = System.nanoTime()
+                c.update(frame)
+                val rawContribution = c.contribute(frame)
+                al.recordWork(System.nanoTime() - t0, skipped = false)
+                val contribution = rawContribution ?: continue
+                if (contribution.engine != c.engineName ||
+                    contribution.actionClass == ActionClass.NONE ||
+                    !contribution.targetX.isFinite() || !contribution.targetY.isFinite() ||
+                    !contribution.authority.isFinite() || !contribution.confidence.isFinite() ||
+                    contribution.weight <= 0f || contribution.durationHintMs <= 0L ||
+                    contribution.controlSlot !in 0..4 ||
+                    (contribution.aimOriginX == null) != (contribution.aimOriginY == null) ||
+                    contribution.aimOriginX?.isFinite() == false ||
+                    contribution.aimOriginY?.isFinite() == false) continue
+                if (sessionEpoch.get() == epochAtStart) {
+                    lastContribution[c.engineName] = contribution
+                    contributed.computeIfAbsent(c.engineName) { AtomicLong(0L) }.incrementAndGet()
+                }
+                results.add(contribution)
+            } catch (t: Throwable) {
+                val currentFailures = failures.computeIfAbsent(c.engineName) { AtomicLong(0L) }.incrementAndGet()
                 if (currentFailures == 1L || currentFailures % 50L == 0L) {
                     RuntimeLogger.log("ENGINE FAILURE ${c.engineName} x$currentFailures: ${t.message ?: t.javaClass.simpleName}", "RUNTIME")
                 }
@@ -173,6 +229,38 @@ object GameplayEngineRegistry {
     fun isExpectedRegistered(expected: Int): Boolean = contributors.size == expected
     // SPLENDOR_V18_REGISTRY_HEALTH_END
 
+    // AGENT PROMOTION (piece 1): per-name diagnostics + repair for
+    // InAppAgentCore.RepairContributor. The snapshots are isolated copies
+    // (backed by HashMap, never Collections.EmptyMap, so callers never hit
+    // UnsupportedOperationException / ClassCastException and can never mutate
+    // the live registry maps). reset(name) calls only that contributor's own
+    // reset(); it does NOT clear the contributed / failures history (the
+    // verifier reads before/after deltas) and does NOT bump the session epoch
+    // (no registry-wide wipe). Returns false when the name is not registered.
+    fun contributedSnapshot(): Map<String, Long> {
+        val out = HashMap<String, Long>(contributed.size)
+        for ((k, v) in contributed) out[k] = v.get()
+        return out
+    }
+
+    fun failuresSnapshot(): Map<String, Long> {
+        val out = HashMap<String, Long>(failures.size)
+        for ((k, v) in failures) out[k] = v.get()
+        return out
+    }
+
+    fun reset(name: String): Boolean {
+        val target = contributors.firstOrNull { it.engineName == name } ?: return false
+        return try {
+            target.reset()
+            RuntimeLogger.log("REGISTRY RESET name=$name: contributor reset() completed", "RUNTIME")
+            true
+        } catch (t: Throwable) {
+            RuntimeLogger.log("REGISTRY RESET name=$name failed: ${t.message ?: t.javaClass.simpleName}", "RUNTIME")
+            false
+        }
+    }
+
     fun registryRuntimeSnapshot(): Map<String, Any> = mapOf(
         "engines" to contributors.size,
         "collectCycles" to collectCycles.get(),
@@ -180,7 +268,7 @@ object GameplayEngineRegistry {
         // GlobalCrashHandler and SmartAssistControlRoomActivity both read
         // snap["contributed"] and printed null. Total accepted contributions
         // since the last reset.
-        "contributed" to contributed.values.sum(),
+        "contributed" to contributed.values.sumOf { it.get() },
         "names" to contributors.joinToString(",") { it.engineName },
         "generation" to registrationGeneration.get(),
         "collisions" to collisions.get(),

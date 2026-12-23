@@ -1,6 +1,7 @@
 package com.assistant
 
 object TacticalBehaviorRecognitionEngine{
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "TacticalBehaviorRecognitionEngine")
     private val outBuffer = FloatArray(1)
     fun analyze(analytics:TacticalAnalyticsResult, formation:FormationResult, teamShape:TeamShapeResult):TacticalBehaviorRecognitionResult {
         // Phase 1 NativeReadinessGuard (part-1 pattern, AuthorityArbitrationEngine.kt:25):

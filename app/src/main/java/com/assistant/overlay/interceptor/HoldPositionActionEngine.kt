@@ -1,6 +1,7 @@
 package com.assistant.overlay.interceptor
 
 object HoldPositionActionEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "HoldPositionActionEngine")
 
     fun vector(
         width: Float,

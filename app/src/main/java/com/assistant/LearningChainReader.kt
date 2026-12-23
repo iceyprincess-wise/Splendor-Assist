@@ -50,6 +50,7 @@ data class LearningReadout(
 )
 
 object LearningChainReader {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "LearningChainReader")
 
     /**
      * Offside summary: the worst risk across lanes + how many lanes are

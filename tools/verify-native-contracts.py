@@ -21,7 +21,13 @@ import re, subprocess, os, tempfile, shutil
 r = Path(__file__).resolve().parents[1]
 scratch = tempfile.TemporaryDirectory(prefix='splendor-jni-')
 t = Path(scratch.name)
-files = ['native_agility_physics.c', 'native_critical_vector.c', 'native_kicking_posture.c', 'native_dominance_matrix.c', 'native_stopper_matrix.c', 'native_true_shot.c', 'native_sa_corrector.c', 'native_tactical_engines.c', 'native_direct_input_hook.c', 'native_predictive_frame_interp.c', 'native_optical_variance.c', 'native_vision_preprocessor.c', 'native_frame_analyzer.c', 'native_arbitration.c', 'native_gameplay_compute.c', 'native_vision_blob.c']
+files = [
+    'native_agility_physics.c', 'native_critical_vector.c', 'native_kicking_posture.c',
+    'native_stopper_matrix.c', 'native_true_shot.c', 'native_sa_corrector.c',
+    'native_tactical_engines.c', 'native_direct_input_hook.c', 'native_optical_variance.c',
+    'native_vision_preprocessor.c', 'native_arbitration.c', 'native_gameplay_compute.c',
+    'native_vision_blob.c', 'native_post_mask.c', 'native_ring_scan.c', 'native_shot_scan.c'
+]
 methods = []
 for file in files:
     s = (r / 'app/src/main/cpp' / file).read_text()
@@ -31,13 +37,25 @@ for file in files:
         ret, name, ps = m.groups()
         params = [p.strip().split() for p in ps.split(',')][2:]
         methods.append((name, ret, params))
-maptype = {'jfloat': 'float', 'jboolean': 'boolean', 'jfloatArray': 'float[]', 'jint': 'int', 'jintArray': 'int[]', 'jlong': 'long', 'jstring': 'String', 'jobject': 'java.nio.ByteBuffer'}
+maptype = {
+    'jfloat': 'float', 'jboolean': 'boolean', 'jfloatArray': 'float[]',
+    'jbooleanArray': 'boolean[]', 'jint': 'int', 'jintArray': 'int[]',
+    'jlong': 'long', 'jstring': 'String', 'jobject': 'java.nio.ByteBuffer'
+}
 retmap = {'void': 'void', 'jfloat': 'float', 'jint': 'int', 'jlong': 'long', 'jstring': 'String', 'jboolean': 'boolean'}
 text = 'package com.assistant;\npublic class NativeBridge { static { System.load(System.getProperty("proof.lib")); }\n'
 for name, ret, ps in methods:
     text += 'static native ' + retmap[ret] + ' ' + name + '(' + ','.join(maptype[typ] + ' ' + n for typ, n in ps) + ');\n'
 text += 'static int checks=0; static void require(boolean b){if(!b)throw new AssertionError("check "+checks); checks++;}\nstatic void bad(Runnable f){try{f.run();throw new AssertionError("invalid JNI contract accepted");}catch(IllegalArgumentException expected){checks++;}}\npublic static void main(String[] args) throws Exception {\n'
-lengths = {'nativeAgilityPhysicsImpl': 6, 'nativeCriticalScoringVector': 2, 'nativeCriticalTrueTargetPass': 2, 'nativeKickingPostureImpl': 4, 'nativeComputeDominanceVectors': 4, 'nativeExecuteStopperMatrix': 4, 'nativeTrueShotCompute': 5, 'nativeSACorrectPass': 3, 'nativeSACorrectShot': 4, 'nativeSACorrectCross': 4, 'nativeSACorrectKeeper': 3, 'nativeTacticalAnalytics': 1, 'nativeTacticalBehavior': 1, 'nativeRuntimeConfidenceCalibration': 1, 'nativeDefensiveCompactness': 4}
+lengths = {
+    'nativeAgilityPhysicsImpl': 10, 'nativeCriticalScoringVector': 2,
+    'nativeCriticalTrueTargetPass': 2, 'nativeKickingPostureImpl': 4,
+    'nativeExecuteStopperMatrix': 4, 'nativeTrueShotCompute': 5,
+    'nativeSACorrectPass': 3, 'nativeSACorrectShot': 4, 'nativeSACorrectCross': 4,
+    'nativeSACorrectKeeper': 3, 'nativeTacticalAnalytics': 1,
+    'nativeTacticalBehavior': 1, 'nativeRuntimeConfidenceCalibration': 1,
+    'nativeDefensiveCompactness': 4
+}
 # Drift guard: every lengths entry must equal the C code's own
 # splendor_array requirement for that method's output buffer.
 for name, size in lengths.items():
@@ -62,10 +80,7 @@ for name, ret, ps in methods:
         return ','.join(a)
     text += '{float[] out=new float[' + str(size) + '];' + name + '(' + args() + ');for(float v:out)require(Float.isFinite(v));\n'
     text += 'bad(()->' + name + '(' + args('null') + '));bad(()->' + name + '(' + args('new float[' + str(size - 1) + ']') + '));bad(()->' + name + '(' + args(nan=True) + '));}\n'
-text += '''float[] one={2}, prev={1}, ox={-1}, oy={-1};
-nativePredictiveFrameInterpImpl(prev,prev,one,one,.05f,1,ox,oy);require(ox[0]==3&&oy[0]==3);
-bad(()->nativePredictiveFrameInterpImpl(prev,prev,one,one,0,1,ox,oy));
-bad(()->nativePredictiveFrameInterpImpl(new float[0],prev,one,one,.05f,1,ox,oy));
+text += '''float[] one={2};
 float[] stroke=new float[3];nativeDirectInputHookImpl(new float[]{-2},new float[]{200},new float[]{2.75f},1,100,100,stroke);require(stroke[0]==0&&stroke[1]==100&&stroke[2]==2);
 bad(()->nativeDirectInputHookImpl(one,one,one,1,100,100,new float[2]));
 bad(()->nativeDirectInputHookImpl(one,one,new float[]{Float.NaN},1,100,100,stroke));
@@ -75,35 +90,53 @@ require(nativeComputeOpticalVariance(a,b,2,2,16,0,0,2,2)==1f);
 require(nativeComputeOpticalVariance(a,b,2,2,4,0,0,2,2)==0f);
 require(nativeComputeOpticalVariance(a,java.nio.ByteBuffer.allocateDirect(1),2,2,16,0,0,2,2)==0f);
 require(nativeComputeOpticalVariance(a,b,2,2,16,Integer.MAX_VALUE,0,Integer.MAX_VALUE,2)==0f);
+require(nativeFrameSame(a,a,2,2,16,4,null,0)==1);
+require(nativeFrameSame(a,b,2,2,16,4,null,0)==0);
+require(nativeFrameSame(a,b,2,2,16,4,new int[]{0,0,2,2},1)==1);
+require(nativeFrameSame(null,b,2,2,16,4,null,0)==-1);
+require(nativeFrameSame(a,java.nio.ByteBuffer.allocateDirect(1),2,2,16,4,null,0)==-4);
 require(nativePreprocessFrame(a,java.nio.ByteBuffer.allocateDirect(48),2,2,4,2,0)<0);
 require(nativePreprocessFrame(a,java.nio.ByteBuffer.allocateDirect(48),2,2,16,Integer.MAX_VALUE,0)<0);
-bad(()->nativeAnalyzeFrame(a,2,2,16,4,new float[66]));
-bad(()->nativeAnalyzeFrame(java.nio.ByteBuffer.allocateDirect(1),2,2,16,4,new float[67]));
-float[] frame=new float[67];nativeAnalyzeFrame(a,2,2,16,4,frame);require(frame[0]==0);
+boolean[] mask=new boolean[4];
+require(nativePostMask(b,2,2,16,4,mask)==4);
+require(nativePostMask(null,2,2,16,4,mask)==-1);
+require(nativePostMask(b,2,2,16,4,new boolean[1])==-5);
+float[] pairOut=new float[16];
+require(nativePostPairRead(b,2,2,16,4,pairOut)==0);
+require(nativePostPairRead(null,2,2,16,4,pairOut)==-1);
+require(nativePostPairRead(b,2,2,16,4,new float[4])==-5);
+int[] rMin=new int[1], rMax=new int[1], rCyan=new int[1], rPale=new int[1];
+boolean[] rCnt=new boolean[1];
+require(nativeRingScan(a,2,2,16,4,rMin,rMax,rCyan,rPale,rCnt)==0);
+require(nativeRingScan(null,2,2,16,4,rMin,rMax,rCyan,rPale,rCnt)==-1);
+float[] shotOut=new float[6];
+float[] gaugeModel=new float[]{200f,255f,200f,255f,200f,255f,1.0f};
+require(nativeShotScan(b,2,2,16,4,gaugeModel,1,shotOut)>=0);
+require(shotOut[0]==1.0f);
+require(nativeShotScan(null,2,2,16,4,gaugeModel,1,shotOut)==-1);
 java.util.concurrent.atomic.AtomicReference<Throwable> error=new java.util.concurrent.atomic.AtomicReference<>();
 Thread[] threads=new Thread[2];for(int k=0;k<2;k++){final int tag=k+1;threads[k]=new Thread(()->{try{for(int i=0;i<1000;i++){float[] values={tag},out=new float[3];nativeDirectInputHookImpl(values,values,values,1,100,100,out);if(out[0]!=tag||out[1]!=tag)throw new AssertionError("race");
-java.nio.ByteBuffer pixels=java.nio.ByteBuffer.allocateDirect(256);if(tag==2)for(int j=0;j<64;j++)pixels.put(j*4+1,(byte)255);
-float[] found=new float[67];nativeAnalyzeFrame(pixels,8,8,32,4,found);if(found[0]!=(tag==2?22:0))throw new AssertionError("frame race");}}catch(Throwable e){error.set(e);}});threads[k].start();}for(Thread thread:threads)thread.join();require(error.get()==null);
+java.nio.ByteBuffer pixels=java.nio.ByteBuffer.allocateDirect(256);if(tag==2)for(int j=0;j<64;j++){pixels.put(j*4,(byte)255);pixels.put(j*4+1,(byte)255);pixels.put(j*4+2,(byte)255);}
+boolean[] pmask=new boolean[64];int cnt=nativePostMask(pixels,8,8,32,4,pmask);if(cnt!=(tag==2?64:0))throw new AssertionError("postmask race");}}catch(Throwable e){error.set(e);}});threads[k].start();}for(Thread thread:threads)thread.join();require(error.get()==null);
 '''
-text += '''// Valid-input-only methods (no splendor_reject contract in C: they return
-// silently / -1 on bad input, so bad() does not apply -- C-side gap, Task 5).
+text += '''// Valid-input-only methods (silent / error-code returns).
 long packed=nativeAuthorityArbitrate(1,100f,200f,0f,0f,0f,0f,1f,1f,0f,1f,1f);
 require(Float.intBitsToFloat((int)(packed>>>32))==200f&&Float.intBitsToFloat((int)packed)==256f);
 float[] shield=new float[5];
 nativeBallRetentionShieldCompute(true,true,1f,100f,200f,1,200f,300f,0,0,0,0.1f,2,1650f,720f,shield);
 require(shield[0]==1f&&shield[1]==160f&&shield[2]==260f&&shield[3]==0.8f&&shield[4]==0.5f);
 float[] icept=new float[5];
-nativeInstantInterceptCompute(false,true,1f,true,10f,20f,5f,5f,false,100f,100f,icept);
+nativeInstantInterceptCompute(false,true,1f,true,10f,20f,5f,5f,false,100f,100f,1650f,720f,icept);
 require(icept[0]==1f&&icept[1]==20f&&icept[2]==30f&&icept[3]==1f&&Math.abs(icept[4]-(float)Math.sqrt(11300.0))<0.001f);
 float[] press=new float[4];
-nativeBuildUpPressCompute(false,true,1f,true,50f,60f,false,100f,100f,press);
+nativeBuildUpPressCompute(false,true,1f,true,50f,60f,false,100f,100f,1650f,720f,press);
 require(press[0]==1f&&press[1]==50f&&press[2]==60f&&press[3]==1f);
 java.nio.ByteBuffer px=java.nio.ByteBuffer.allocateDirect(256);
 require(nativeExtractBlobs(px,8,8,32,4,0.5f,new int[8])>=0);
 require(nativeExtractBlobs(null,8,8,32,4,0.5f,new int[8])==-1);
-require(nativeExtractBlobs(px,8,8,32,4,Float.NaN,new int[8])==-1);
-require(nativeExtractBlobs(px,8,8,32,4,0.5f,new int[0])==-1);
-System.out.println("PASS JNI checks="+checks+"; concurrent distinct-input calls=4000 (stroke + frame); static contracts=1 (breadcrumb dump)");
+require(nativeExtractBlobs(px,8,8,32,4,Float.NaN,new int[8])==-3);
+require(nativeExtractBlobs(px,8,8,32,4,0.5f,new int[0])==-5);
+System.out.println("PASS JNI checks="+checks+"; concurrent distinct-input calls=4000 (stroke + postmask); static contracts=1 (breadcrumb dump)");
 }}'''
 (t / 'NativeBridge.java').write_text(text)
 
@@ -130,7 +163,7 @@ java = find_jdk()
 cc = shutil.which('cc') or shutil.which('gcc')
 if not cc:
     raise SystemExit('FAIL: no C compiler (cc/gcc) on PATH.')
-cmd = [cc, '-shared', '-fPIC', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-I' + str(java / 'include'), '-I' + str(java / 'include' / 'linux'), '-I' + str(r / 'app/src/main/cpp'), *[str(r / 'app/src/main/cpp' / f) for f in files], '-lm', '-o', str(t / 'proof.so')]
+cmd = [cc, '-shared', '-fPIC', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-I' + str(java / 'include'), '-I' + str(java / 'include' / 'linux'), '-I' + str(r / 'app/src/main/cpp'), *[str(r / 'app/src/main/cpp' / f) for f in files], '-lm', '-lpthread', '-o', str(t / 'proof.so')]
 subprocess.run(cmd, check=True)
 subprocess.run(['javac', '-d', str(t), str(t / 'NativeBridge.java')], check=True)
 subprocess.run(['java', '-Xcheck:jni', '-Dproof.lib=' + str(t / 'proof.so'), '-cp', str(t), 'com.assistant.NativeBridge'], check=True)

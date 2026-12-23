@@ -32,6 +32,10 @@ android {
 
     buildFeatures {
         viewBinding = true
+        // Phase 1 foundation: the shell UserService is declared in AIDL
+        // (app/src/main/aidl/com/assistant/IShellService.aidl); AGP 8
+        // ships aidl=false by default.
+        aidl = true
     }
 
     namespace = "com.assistant.overlay"
@@ -43,7 +47,7 @@ android {
         applicationId = "com.assistant.overlay"
         minSdk = 26
         targetSdk = 36
-        versionCode = 395
+        versionCode = 394
         versionName = "1.0-SECURE-LOCKED"
         
         externalNativeBuild {
@@ -120,9 +124,14 @@ dependencies {
     implementation("com.google.mlkit:text-recognition:16.0.1") {
         exclude(group = "org.tensorflow", module = "tensorflow-lite-api")
     }
-    implementation("com.google.ai.edge.litert:litert:1.4.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+    // Phase 1 foundation: Shizuku shell executor (api 13.1.5 — latest on
+    // Maven Central, verified 2026-11-28; server v13.6.0 embeds the same
+    // API). `api` is the binder client; `provider` registers
+    // ShizukuProvider in the manifest. No newer client artifact exists.
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
 }
 
 

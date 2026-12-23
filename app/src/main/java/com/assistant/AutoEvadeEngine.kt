@@ -94,6 +94,7 @@ import kotlin.math.sin
 
 
 class AutoEvadeEngine() {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "AutoEvadeEngine")
 
     companion object {
         @Volatile
@@ -173,14 +174,17 @@ class AutoEvadeEngine() {
         val evadeTargetY = (joystickY + (sin(escapeAngle) * evadeRadius)).coerceIn(0f, screenHeight)
 
         // [SERVER-TICK SYNC & FRAME-RATE OPTIMIZATION]
-        // Base target: ~38-44ms gesture sweep.
-        val rawDuration = 38f 
+        // Authoritative evade drag spanning 2+ frames at 20 FPS (50ms/frame).
+        val rawDuration = 105f
         
         // Snap duration to the nearest integer ms to a 120 Hz boundary (exact snap is impossible in integer ms)
         val frameAlignedDuration = (ceil((rawDuration / FRAME_120HZ_MS).toDouble()) * FRAME_120HZ_MS).roundToLong()
         
         // Ensure duration structurally bridges at least one server packet boundary to guarantee registration
-        val authoritativeDuration = frameAlignedDuration.coerceAtLeast(SERVER_TICK_MS.toLong() + 2L)
+        val authoritativeDuration = antiLatency.cleanseDuration(
+            frameAlignedDuration.coerceAtLeast(SERVER_TICK_MS.toLong() + 2L),
+            isDiscreteTap = false
+        )
 
         val evadeRequest = ExecutionRequest(
             source = ExecutionSource.SMART_ASSIST,

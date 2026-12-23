@@ -94,6 +94,7 @@ import kotlin.math.hypot
 
 
 object ActiveAttackerEngine{
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "ActiveAttackerEngine")
 
   // Letter A item 8: getAttackerDiagnostics() and its
   // AttackerActivationDiagnostics surface deleted — zero callers, so

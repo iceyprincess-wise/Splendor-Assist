@@ -263,7 +263,6 @@ class DiagnosisRoomActivity : AppCompatActivity() {
                 runtimeBool("permissionsVerified", "Permissions", null),
                 runtimeBool("accessibilityReady", "Accessibility", "accessibility-not-ready"),
                 runtimeBool("captureReady", "Capture", "capture-not-ready"),
-                runtimeBool("boosterReady", "Booster", "booster-not-ready"),
                 runtimeBool("enginesWarm", "Engines warm", null),
                 runtimeBool("busEnabled", "Bus", "bus-idle"),
                 runtimeBool("runtimeReady", "Runtime ready", null)
@@ -293,7 +292,6 @@ class DiagnosisRoomActivity : AppCompatActivity() {
                 aliveBool("busAlive", "Bus", "bus-idle"),
                 aliveBool("dispatchAlive", "Dispatch", "dispatch-stale"),
                 aliveBool("gameplayAlive", "Gameplay", "gameplay-idle"),
-                aliveBool("boosterAlive", "Booster", "booster-not-ready")
             ).forEach { box(it) }
             val evaluations = (health["evaluations"] as? Number)?.toLong() ?: 0L
             val evalStatus = if (evaluations > 0) DiagStatus.LIVE else DiagStatus.WIRED

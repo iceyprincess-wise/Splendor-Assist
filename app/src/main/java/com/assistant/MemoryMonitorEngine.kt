@@ -5,6 +5,7 @@ import android.app.ActivityManager
 import android.content.Context
 
 object MemoryMonitorEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "MemoryMonitorEngine")
     @Volatile private var running = false
     @Volatile private var pollThread: Thread? = null
     private var appContext: android.content.Context? = null

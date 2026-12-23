@@ -52,12 +52,14 @@ object ShotTargetMath {
     ): ShotTarget {
         val gkDistToLeft = hypot(goalLeftPostX - gkX, goalLeftPostY - gkY)
         val gkDistToRight = hypot(goalRightPostX - gkX, goalRightPostY - gkY)
+        val mouthSpan = kotlin.math.abs(goalRightPostX - goalLeftPostX)
+        val postInset = if (mouthSpan > 0f) minOf(35f, mouthSpan * 0.45f) else 35f
         return if (gkDistToLeft >= gkDistToRight) {
             // Keeper is at least as far from the left post: left is the far
             // post (tie included — deterministic left).
-            ShotTarget(goalLeftPostX + 35f, aimY)
+            ShotTarget(goalLeftPostX + postInset, aimY)
         } else {
-            ShotTarget(goalRightPostX - 35f, aimY)
+            ShotTarget(goalRightPostX - postInset, aimY)
         }
     }
 

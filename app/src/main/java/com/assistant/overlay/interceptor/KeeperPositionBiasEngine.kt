@@ -14,6 +14,7 @@ enum class KeeperBias {
 }
 
 object KeeperPositionBiasEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "KeeperPositionBiasEngine")
 
     fun evaluate(
         decision: ThreatDecision

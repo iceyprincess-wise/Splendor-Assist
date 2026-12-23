@@ -7,6 +7,7 @@ import java.io.BufferedReader
 import java.io.FileReader
 
 object TouchQualityEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "TouchQualityEngine")
 
     private const val POLL_MS = 500L
     private const val STALL_THRESHOLD_CYCLES = 2 // 2 cycles * 500ms = 1000ms max touch unresponsiveness
@@ -74,11 +75,8 @@ object TouchQualityEngine {
                                         // log line below already prints:
                                         // cycles x poll interval in ms.
                                         AdapterSignalBus.publishInput("TOUCH_IRQ_STALL", emptyIrqCycles * POLL_MS)
-                                        // L-F02 (item 26 lead): mirror to the registry DeviceState
-                                        // so MainProcessBusMirror can copy TOUCH_IRQ_STALL to the
-                                        // main process (0.7x revival). Same pattern as
-                                        // InputVsyncEliminatorEngine's VSYNC_STARVATION publish.
-                                        try { com.assistant.diagnostic.registry.PerformanceTelemetryRegistry.publishDeviceInput("TOUCH_IRQ_STALL") } catch (_: Throwable) {}
+                                        // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted —
+                                        // the publishDeviceInput mirror is gone with it.
 
                                         // Force boost priority to fight HyperOS cgroup throttling
                                         try {
@@ -97,9 +95,8 @@ object TouchQualityEngine {
                                 irqDropDetected = false
                                 // Signal Queen Bee to restore full performance
                                 AdapterSignalBus.publishInput("TOUCH_IRQ_RECOVERED", 0L)
-                                // L-F02 (item 26 lead): mirror the recovery too, so the
-                                // main-process copy clears when the stall clears.
-                                try { com.assistant.diagnostic.registry.PerformanceTelemetryRegistry.publishDeviceInput("TOUCH_IRQ_RECOVERED") } catch (_: Throwable) {}
+                                // LIGHTWEIGHT-2D: PerformanceTelemetryRegistry deleted —
+                                // the publishDeviceInput mirror is gone with it.
                                 RuntimeLogger.log("TouchQuality: TOUCH IRQ RECOVERED — kernel events restored.", "INPUT")
                             }
                         }

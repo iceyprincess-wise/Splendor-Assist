@@ -36,22 +36,16 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object TouchSourceDiscriminator {
 
-    // Guard margin after a gesture ends, to cover the event-delivery lag
-    // between the OS finishing our gesture and the accessibility event
-    // arriving. Small on purpose: 50 ms is ~1 frame at the 20 fps
-    // processed rate.
-    private const val GESTURE_END_GUARD_MS = 50L
+    // Physical-touch / general guard margin (20 ms) so hardware evdev resyncs
+    // rapidly after a stroke completes.
+    private const val GESTURE_END_GUARD_MS = 20L
 
-    // Max age for a dispatch window with no completion callback. A gesture
-    // whose callback is lost must not claim "app gesture active" forever.
-    // 5000 ms is far beyond any real stroke (tens of ms), so a window
-    // this old is a lost callback, not a live gesture.
+    // Accessibility TYPE_TOUCH_INTERACTION_START echo guard (65 ms): HyperOS 4
+    // delivers accessibility echoes of our own injected gestures 30-80 ms after
+    // completion, so a11y events use this wider guard to kill self-sustaining ghost loops.
+    private const val A11Y_ECHO_GUARD_MS = 65L
+
     private const val STALE_WINDOW_MS = 5000L
-
-    // Bound on the registry size. Windows are evicted on read (completed +
-    // guard elapsed, or stale); the cap is a backstop against a leak if
-    // completions stop arriving entirely. Dispatch is serial (one stroke
-    // at a time, latch), so the live count is 1-2 in practice.
     private const val MAX_WINDOWS = 64
 
     private data class DispatchWindow(
@@ -62,18 +56,9 @@ object TouchSourceDiscriminator {
 
     private val windows = ConcurrentHashMap<String, DispatchWindow>()
 
-    /**
-     * Register a dispatch window when GestureExecutionAuthority's
-     * dispatchGesture returns true. startMs is captured just before the
-     * dispatch call so the window covers the whole live gesture.
-     */
     fun registerDispatch(actionId: String, startMs: Long) {
         prune(startMs)
         if (windows.size >= MAX_WINDOWS) {
-            // Backstop: drop the oldest window so a new dispatch can always
-            // register. Unreachable in practice (dispatch is serial, windows
-            // expire 50 ms after completion); the cap only guards against a
-            // leak if completions stop arriving.
             windows.entries.minByOrNull { it.value.startMs }?.let { windows.remove(it.key) }
         }
         windows[actionId] = DispatchWindow(actionId, startMs)
@@ -81,19 +66,36 @@ object TouchSourceDiscriminator {
 
     /**
      * Close a dispatch window when the gesture completes or is cancelled.
-     * The window is NOT removed here — the guard margin after end still
-     * counts as "our gesture live" for events in flight. prune() removes
-     * it once the guard has elapsed.
+     * Never shortens an already-scheduled timer endMs (Backend 2/3 fire
+     * onCompleted synchronously right after registerDispatchWithTimer).
      */
     fun completeDispatch(actionId: String, endMs: Long) {
-        windows[actionId]?.let { it.endMs = endMs }
+        windows[actionId]?.let { w ->
+            val existing = w.endMs
+            w.endMs = if (existing < 0L) endMs else maxOf(existing, endMs)
+        }
     }
 
-    /**
-     * True while any registered dispatch window is live at `now` — from
-     * its start until its end plus the guard margin. A window with no end
-     * (callback lost) counts as live until the stale timeout evicts it.
-     */
+    private val timerExecutor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "TouchSourceDiscriminator-Timer").apply { isDaemon = true }
+    }
+
+    fun registerDispatchWithTimer(actionId: String, startMs: Long, durationMs: Long) {
+        registerDispatch(actionId, startMs)
+        val endMs = startMs + durationMs.coerceAtLeast(0L)
+        windows[actionId]?.let { it.endMs = endMs }
+        val delayMs = (durationMs + A11Y_ECHO_GUARD_MS).coerceAtLeast(0L)
+        try {
+            timerExecutor.schedule(
+                { try { completeDispatch(actionId, endMs) } catch (_: Throwable) {} },
+                delayMs,
+                java.util.concurrent.TimeUnit.MILLISECONDS
+            )
+        } catch (_: Throwable) {
+            completeDispatch(actionId, endMs)
+        }
+    }
+
     fun isAppGestureActive(now: Long): Boolean {
         prune(now)
         return windows.values.any { w ->
@@ -101,12 +103,19 @@ object TouchSourceDiscriminator {
         }
     }
 
-    /** Evict windows whose guard has elapsed, and uncompleted windows older than the stale timeout. */
+    /** Wider 65 ms guard specifically for Accessibility touch-interaction echo filtering. */
+    fun isA11yEchoActive(now: Long): Boolean {
+        prune(now)
+        return windows.values.any { w ->
+            now >= w.startMs && (w.endMs < 0 || now <= w.endMs + A11Y_ECHO_GUARD_MS)
+        }
+    }
+
     private fun prune(now: Long) {
         val it = windows.entries.iterator()
         while (it.hasNext()) {
             val w = it.next().value
-            val expired = (w.endMs >= 0 && now > w.endMs + GESTURE_END_GUARD_MS) ||
+            val expired = (w.endMs >= 0 && now > w.endMs + A11Y_ECHO_GUARD_MS) ||
                 (w.endMs < 0 && now - w.startMs > STALE_WINDOW_MS)
             if (expired) it.remove()
         }

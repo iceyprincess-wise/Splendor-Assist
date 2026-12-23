@@ -3,6 +3,7 @@ package com.assistant.survival
 import com.assistant.audit.SelfAuditRegistry
 
 object OverlaySurvivalEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "OverlaySurvivalEngine")
 
     // No62-D18: these two calls seed OverlaySurvivalRegistry, which
     // was dead (zero callers) until this round. attached() marks the

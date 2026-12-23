@@ -78,7 +78,7 @@ class GameplayRegressionTest {
         assertEquals(0.9f, third.confidence, 0f)
     }
     @Test fun allNewEnginesRejectPanicAndUntrustedFrames() {
-        val engines = listOf(DreadnoughtBumperEngine(), FormationsAnchorEngine(),
+        val engines = listOf(DreadnoughtBumperEngine(),
             AbsoluteMagneticFeetEngine(), LaserPassDirectorEngine(), ApexFinisherEngine())
         engines.forEach { assertNull(it.contribute(frame().copy(panic = true)))
             assertNull(it.contribute(frame().copy(enabled = false))) }
@@ -132,9 +132,9 @@ class GameplayRegressionTest {
         // snapshots: the first must still read 333 after the second update
         // moved the live track to 338.
         val first = SceneTracker.update(GameStateSnapshot(),
-            PlayerDetectionResult(true, 1, 0.9f, listOf(PlayerDetection(333f, 50f, 0.9f, true))))
+            PlayerDetectionResult(true, 0.9f, listOf(PlayerDetection(333f, 50f, 0.9f, true))))
         val second = SceneTracker.update(GameStateSnapshot(),
-            PlayerDetectionResult(true, 1, 0.9f, listOf(PlayerDetection(338f, 50f, 0.9f, true))))
+            PlayerDetectionResult(true, 0.9f, listOf(PlayerDetection(338f, 50f, 0.9f, true))))
         assertEquals(333f, first.trackedPlayers.first { it.isUserTeam }.x, 0f)
         assertEquals(338f, second.trackedPlayers.first { it.isUserTeam }.x, 0f)
     }
@@ -145,7 +145,7 @@ class GameplayRegressionTest {
         val f = frame().copy(hasBall = true, ownerId = 1, entities = listOf(passer, receiver, opponent))
         assertNull(LaserPassDirectorEngine().contribute(f))
         val c = LaserPassDirectorEngine().contribute(f.copy(entities = listOf(passer, receiver, opponent.copy(y = 120f))))!!
-        assertEquals(200f, c.targetX); assertEquals(1, c.controlSlot)
+        assertEquals(200f, c.targetX); assertEquals(3, c.controlSlot)
     }
     @Test fun finisherAimsAwayFromObservedKeeperAndRequiresVisibleGoal() {
         val f = frame().copy(hasBall = true, ownerId = 1, goalDetected = true,
@@ -159,14 +159,6 @@ class GameplayRegressionTest {
         // below the 0.45 floor must reject even with a detected goal.
         assertEquals(134f, ApexFinisherEngine().contribute(f.copy(goalkeeperX = 165f))!!.targetX)
         assertNull(ApexFinisherEngine().contribute(f.copy(goalConfidence = 0.4f)))
-    }
-    @Test fun anchorUsesAttackAxisInEitherDirection() {
-        val teammates = listOf(RuntimeEntity(id = 3, x = 30f, y = 30f, velocityX = 0f, velocityY = 0f, confidence = 0.9f, teammate = true),
-            RuntimeEntity(id = 4, x = 40f, y = 90f, velocityX = 0f, velocityY = 0f, confidence = 0.9f, teammate = true), RuntimeEntity(id = 5, x = 50f, y = 120f, velocityX = 0f, velocityY = 0f, confidence = 0.9f, teammate = true))
-        val f = frame().copy(entities = frame().entities + teammates)
-        assertEquals(40f, FormationsAnchorEngine().contribute(f)!!.targetX)
-        val mirrored = f.copy(attackDirection = -1, entities = f.entities.map { it.copy(x = 640f - it.x) })
-        assertEquals(600f, FormationsAnchorEngine().contribute(mirrored)!!.targetX)
     }
     @Test fun panicRemainsTrustedForExistingEmergencyContributors() {
         assertTrue(frame().copy(panic = true).trusted)

@@ -93,6 +93,7 @@ import kotlin.math.roundToLong
 
 
 object FrameDropCompensationEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "FrameDropCompensationEngine")
 
     // --- 1. CORE ENGINE CONSTANTS (Frame-Rate & Netcode) ---
     private const val FRAME_TIME_60HZ = 16.6667f

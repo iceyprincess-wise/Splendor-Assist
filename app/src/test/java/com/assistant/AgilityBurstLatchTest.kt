@@ -88,4 +88,30 @@ class AgilityBurstLatchTest {
         assertFalse(latch.isLatched)
         assertFalse(latch.wasLatchedBeforeUpdate)
     }
+
+    @Test
+    fun infiniteIntensityLeavesStateUnchanged() {
+        // Live HEAD only guards isNaN(); +Infinity falsely latches a burst and
+        // -Infinity falsely kills an active burst.
+        val latch = AgilityBurstLatch()
+        assertFalse("Positive infinity must not latch burst", latch.update(Float.POSITIVE_INFINITY))
+        assertFalse(latch.isLatched)
+        latch.update(0.9f)
+        assertTrue("Negative infinity must not drop latched burst", latch.update(Float.NEGATIVE_INFINITY))
+        assertTrue(latch.isLatched)
+    }
+
+    @Test
+    fun releasesStuckBurstAfterMaxHoldFramesInHysteresisBand() {
+        // At 30 fps (33.33 ms/frame), a burst that pops above BURST_ON (0.75) and
+        // then lingers inside the [0.50, 0.75] hysteresis band must release after
+        // MAX_BURST_HOLD_FRAMES (9 frames ~ 300 ms) instead of locking escape forever.
+        val latch = AgilityBurstLatch()
+        assertTrue(latch.update(0.9f))
+        repeat(8) {
+            assertTrue("Expected burst to hold during 30 fps exit window", latch.update(0.6f))
+        }
+        assertFalse("Expected burst to auto-release after 9 frames (~300 ms at 30 fps) inside hysteresis band", latch.update(0.6f))
+        assertFalse(latch.isLatched)
+    }
 }

@@ -11,6 +11,7 @@ import com.assistant.compliance.ComplianceState
 import com.assistant.diagnostic.RuntimeLogger
 
 object IgnitionEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "IgnitionEngine")
 
     private val ipcThread =
         HandlerThread(
@@ -35,7 +36,6 @@ object IgnitionEngine {
         }
 
         val adapters = listOf(
-            "com.assistant.PerformanceEngineService",
             "com.assistant.GameplayEngineService",
             "com.assistant.adapter.watchdog.WatchdogAdapterService"
         )

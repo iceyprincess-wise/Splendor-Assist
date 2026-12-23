@@ -26,6 +26,8 @@ import androidx.core.graphics.toColorInt
 import androidx.core.net.toUri
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import com.assistant.ShizukuConnectionState
+import com.assistant.ShizukuShellExecutor
 import com.assistant.compliance.ComplianceState
 
 /**
@@ -35,8 +37,8 @@ import com.assistant.compliance.ComplianceState
  * own settings page.
  *
  * Why this screen exists: the system's App info → App permissions page
- * only ever lists runtime permissions, and this app declares only two
- * (Notifications, Phone). The other permissions are SPECIAL permissions
+ * only ever lists runtime permissions, and this app declares only one
+ * (Notifications). The other permissions are SPECIAL permissions
  * (All files access, Display over other apps, Battery optimisation,
  * Install unknown apps, Alarms & reminders) plus the Accessibility
  * service — Android puts those under "Special permissions" / the
@@ -72,9 +74,9 @@ class PermissionsRoomActivity : AppCompatActivity() {
     private var listContainer: LinearLayout? = null
     private var summaryView: TextView? = null
 
-    // F-PERMS3: runtime permissions (Notifications, Phone) are asked
+    // F-PERMS3: runtime permissions (Notifications) are asked
     // with this launcher, self-contained in this screen — MainActivity's
-    // onRequestPermissionsResult (9001/9002) belongs to the pipeline
+    // onRequestPermissionsResult (9001) belongs to the pipeline
     // and is not touched. Any result re-reads the live state.
     private val runtimePermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -125,7 +127,7 @@ class PermissionsRoomActivity : AppCompatActivity() {
         root.addView(titleTv)
 
         val subTv = TextView(this).apply {
-            text = "Every permission the app needs · tap a missing one to open its settings page · the system's App info page only lists Notifications and Phone, the rest are here"
+            text = "Every permission the app needs · tap a missing one to open its settings page · the system's App info page only lists Notifications, the rest are here"
             textSize = 10f; setTextColor(ThemeTokens.TEXT_MUTED)
             setPadding(0, 0, 0, dp(8))
         }
@@ -250,6 +252,112 @@ class PermissionsRoomActivity : AppCompatActivity() {
         container.addView(row)
     }
 
+    // ── Shizuku (Ed, 29 Nov 2026): the shell channel is not a
+    // permission, so it is NOT counted in the Granted / Missing tally
+    // above — it gets its own section with its own live status. The
+    // row reads ShizukuShellExecutor.state() live on every refresh,
+    // never a hardcoded claim. Tapping it always opens the Rooms page
+    // (FutureRoomsActivity), because that page IS Shizuku's settings
+    // page in this app: the full setup guide and every live Shizuku
+    // row live there. That matches how the other rows open their own
+    // settings page — Shizuku's settings page is the Rooms page, not
+    // a system screen — and the tap works whether the channel is
+    // READY or not, so Ed can always check the section. ────────────
+
+    /**
+     * The Shizuku status line, from the live state — the same wording
+     * as FutureRoomsActivity.shizukuStatusLine (kept in sync by hand;
+     * both read the same state). "Active" appears ONLY in the READY
+     * branch.
+     */
+    private fun shizukuStateLine(state: ShizukuConnectionState): String {
+        return when (state) {
+            ShizukuConnectionState.READY -> {
+                val uid = ShizukuShellExecutor.serverUid()
+                val version = ShizukuShellExecutor.serverVersion()
+                val extra = listOfNotNull(
+                    uid?.let { "uid $it" },
+                    version?.let { "server v$it" }
+                ).joinToString(", ")
+                if (extra.isEmpty()) "Active — shell channel ready"
+                else "Active — shell channel ready ($extra)"
+            }
+            ShizukuConnectionState.NOT_INSTALLED ->
+                "Not installed — install the Shizuku app first"
+            ShizukuConnectionState.SERVER_STOPPED ->
+                "Installed, server stopped — start it, and re-start it after every reboot"
+            ShizukuConnectionState.PERMISSION_DENIED ->
+                "Server running, permission not granted yet"
+            ShizukuConnectionState.PERMISSION_RATIONALE ->
+                "Permission denied — re-enable it inside the Shizuku app"
+        }
+    }
+
+    /** The pill text for the live Shizuku state — one branch per state. */
+    private fun shizukuPill(state: ShizukuConnectionState): String {
+        return when (state) {
+            ShizukuConnectionState.READY -> "READY"
+            ShizukuConnectionState.NOT_INSTALLED -> "NOT INSTALLED"
+            ShizukuConnectionState.SERVER_STOPPED -> "STOPPED"
+            ShizukuConnectionState.PERMISSION_DENIED -> "NO PERMISSION"
+            ShizukuConnectionState.PERMISSION_RATIONALE -> "DENIED"
+        }
+    }
+
+    private fun shizukuBox() {
+        val container = listContainer ?: return
+        val state = try {
+            ShizukuShellExecutor.state(this)
+        } catch (_: Throwable) {
+            ShizukuConnectionState.SERVER_STOPPED
+        }
+        val ready = state == ShizukuConnectionState.READY
+        val color = if (ready) ThemeTokens.SUCCESS else "#FFC107".toColorInt()
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(ThemeTokens.SURFACE)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.setMargins(0, 0, 0, dp(6)); layoutParams = lp
+            isClickable = true
+            isFocusable = true
+            // Always opens the Rooms page — READY or not.
+            setOnClickListener {
+                startActivity(Intent(this@PermissionsRoomActivity, FutureRoomsActivity::class.java))
+            }
+        }
+        row.addView(TextView(this).apply {
+            text = "●"; textSize = 14f
+            setTextColor(color)
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.marginEnd = dp(8); layoutParams = lp
+        })
+        val mid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = lp
+        }
+        mid.addView(TextView(this).apply {
+            text = "Shizuku"; textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(ThemeTokens.TEXT)
+        })
+        mid.addView(TextView(this).apply {
+            text = shizukuStateLine(state) + " · tap to open its settings in SPLENDOR ROOMS"; textSize = 11f
+            setTextColor(ThemeTokens.TEXT_MUTED)
+        })
+        row.addView(mid)
+        row.addView(TextView(this).apply {
+            text = shizukuPill(state); textSize = 11f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(color)
+        })
+        container.addView(row)
+    }
+
     // ── Real-state checks (one per row; a failing check reads MISSING,
     // never crashes the screen) ──────────────────────────────────────
 
@@ -301,11 +409,6 @@ class PermissionsRoomActivity : AppCompatActivity() {
         }
     } catch (_: Throwable) { false }
 
-    private fun phoneGranted(): Boolean = try {
-        ContextCompat.checkSelfPermission(
-            this, Manifest.permission.READ_PHONE_STATE
-        ) == PackageManager.PERMISSION_GRANTED
-    } catch (_: Throwable) { false }
 
     // ── Tap-to-fix: the same intents the pipeline already uses ──────
 
@@ -355,9 +458,6 @@ class PermissionsRoomActivity : AppCompatActivity() {
         }
     }
 
-    private fun fixPhone() {
-        runtimePermissionLauncher.launch(Manifest.permission.READ_PHONE_STATE)
-    }
 
     private fun refreshNow() {
         val container = listContainer ?: return
@@ -399,9 +499,14 @@ class PermissionsRoomActivity : AppCompatActivity() {
                 entry("Alarms & reminders", "Exact alarms for update reminders", alarmsGranted(), ::fixAlarms),
                 entry("Accessibility service", "Reads the screen so the engines can see the game", accessibilityGranted(), ::fixAccessibility),
                 entry("Notifications", "Shows engine and update notices", notificationsGranted(), ::fixNotifications),
-                entry("Phone", "Reads signal level for the booster", phoneGranted(), ::fixPhone)
             )
             rows.forEach { tally(it.status == PermStatus.GRANTED); box(it) }
+
+            // SHIZUKU — its own section, not a permission row: the
+            // channel state is read live and it is NOT tallied in the
+            // Granted / Missing counts above.
+            section("SHIZUKU")
+            shizukuBox()
 
             summaryView?.text = "Granted $grantedCount · Missing $missingCount"
             summaryView?.setTextColor(

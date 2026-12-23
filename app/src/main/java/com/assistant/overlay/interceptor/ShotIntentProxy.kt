@@ -10,10 +10,10 @@ import kotlin.math.hypot
  * Phase 4, step 1 — ShotIntentProxy (pure Kotlin, no Android, no native).
  *
  * The pose-blocked #8 SUBSTITUTE. Engine #8 (AttackerShotIntentEngine)
- * as originally specified is BLOCKED: TrainedDetectionEngine outputs
- * boxes + class scores only (Ball/Keeper/MyPlayer/OpponentPlayer/
- * Buttons) and NO pose/keypoint/skeleton data exists anywhere in the
- * repo (Adaeze's correction, verified). This proxy produces the
+ * as originally specified is BLOCKED: only boxes + class scores are
+ * available (Ball/Keeper/MyPlayer/OpponentPlayer/Buttons) and NO
+ * pose/keypoint/skeleton data exists anywhere in the repo (Adaeze's
+ * correction, verified). This proxy produces the
  * DetectionFusionEngine.IntentHint that fuse() already accepts
  * (nullable, never required) from ONLY data that already exists:
  * the ball prediction, the frame entities, and the goal mouth.
@@ -217,7 +217,12 @@ object ShotIntentProxy {
                 carrier = entity
             }
         }
-        val ballAtFeet = carrier != null &&
+        // Snapshot the carrier into a val: carrier is a var, and
+        // Kotlin cannot smart-cast a var. The snapshot is what the
+        // signal (b) guard below smart-casts. Taken BEFORE
+        // ballAtFeet so ballAtFeet reads the same snapshot.
+        val c = carrier
+        val ballAtFeet = c != null &&
             carrierDistance <= BallOwnershipEngine.MAX_OWNERSHIP_DISTANCE
 
         // Signal (b): the SAME carrier drives at the mouth. Three
@@ -227,15 +232,14 @@ object ShotIntentProxy {
         // floor), (iii) the velocity extrapolated to the goal line
         // lands inside the mouth span.
         var attackerTowardGoal = false
-        // v266 warning fix: `carrier != null` here is always true —
-        // ballAtFeet is only true when a carrier was found
-        // (ballAtFeet = carrier != null && distance <= ownership).
-        // The check is load-bearing for the SMART CAST, not for logic:
-        // snapshot the carrier into a val so the null check the
-        // compiler can see still guards the reads. Behaviour identical:
-        // 3/3 -> 0.85 strong, 2/3 -> 0.60 under the bar.
-        val c = carrier
-        if (ballAtFeet && c != null) {
+        // Warning fix: the guard checks `c != null` FIRST. The old
+        // order (`ballAtFeet && c != null`) made `c != null` always
+        // true — ballAtFeet is only true when a carrier was found —
+        // so the compiler warned "Condition is always 'true'".
+        // Checked first, the null test is genuine (c may be null)
+        // and it smart-casts c for the reads below. Behaviour
+        // identical: 3/3 -> 0.85 strong, 2/3 -> 0.60 under the bar.
+        if (c != null && ballAtFeet) {
             val vx = c.velocityXPerSecond
             val vy = c.velocityYPerSecond
             if (vx.isFinite() && vy.isFinite() &&

@@ -11,7 +11,6 @@ import androidx.appcompat.app.AppCompatActivity
 import com.assistant.overlay.R
 import com.assistant.SmartAssistRepository
 import com.assistant.overlay.bridge.SmartAssistControlRoomBridge
-import com.assistant.RuntimePerformanceCoordinator
 import com.assistant.RuntimeVisualizationRegistry
 
 class SmartAssistControlRoomActivity : AppCompatActivity() {
@@ -27,9 +26,6 @@ setContentView(R.layout.activity_smartassist_control_room)
         // now owns its write path through it (save/thresholds/authority).
         val bridge = SmartAssistControlRoomBridge(repo)
 
-        RuntimePerformanceCoordinator.updateAuthority(
-            SmartAssistRepository.configuration().authority
-        )
 
         val config = SmartAssistRepository.configuration()
 
@@ -51,27 +47,6 @@ setContentView(R.layout.activity_smartassist_control_room)
         // every slider tick (No66-D26/D27 behaviour kept).
         refreshLiveCounters()
 
-        val authoritySlider =
-            findViewById<com.google.android.material.slider.Slider>(R.id.authoritySeek)
-
-        val authorityLabel =
-            findViewById<TextView>(R.id.tvAuthorityValue)
-
-        authoritySlider.value=config.authority.toFloat()
-
-        authorityLabel.text =
-            "${config.authority}% (${RuntimePerformanceCoordinator.runtimeAuthority()} Runtime)"
-
-        authoritySlider.addOnChangeListener { _, value, _ ->
-
-            // No66-D34: the bridge owns the pair-write (repo + coordinator).
-            bridge.updateAuthority(value.toInt())
-
-            authorityLabel.text =
-                "${value.toInt()}% (${RuntimePerformanceCoordinator.runtimeAuthority()} Runtime)"
-
-            refreshEngineStatus()
-        }
 
         findViewById<Button>(R.id.btnSave).setOnClickListener {
 
@@ -124,10 +99,6 @@ setContentView(R.layout.activity_smartassist_control_room)
             config.shotThreshold.toFloat()
         findViewById<Slider>(R.id.crossSeek).value =
             config.crossThreshold.toFloat()
-        findViewById<Slider>(R.id.authoritySeek).value =
-            config.authority.toFloat()
-        findViewById<TextView>(R.id.tvAuthorityValue).text =
-            "${config.authority}% (${RuntimePerformanceCoordinator.runtimeAuthority()} Runtime)"
 
         refreshLiveCounters()
     }
@@ -169,7 +140,6 @@ setContentView(R.layout.activity_smartassist_control_room)
                 boolBulb(runtime, "permissionsVerified", "Permissions"),
                 boolBulb(runtime, "accessibilityReady", "Accessibility"),
                 boolBulb(runtime, "captureReady", "Capture"),
-                boolBulb(runtime, "boosterReady", "Booster"),
                 countBulb(runtime, "busPending", "Bus pending")
             ))
             grid.addView(sectionHeader(this@SmartAssistControlRoomActivity, "HEALTH"))
@@ -181,7 +151,6 @@ setContentView(R.layout.activity_smartassist_control_room)
                 boolBulb(health, "busAlive", "Bus", "Alive", "Dead"),
                 boolBulb(health, "dispatchAlive", "Dispatch", "Alive", "Dead"),
                 boolBulb(health, "gameplayAlive", "Gameplay", "Alive", "Dead"),
-                boolBulb(health, "boosterAlive", "Booster", "Alive", "Dead"),
                 issuesBulb(health),
                 countBulb(health, "evaluations", "Health checks")
             ))
@@ -231,21 +200,5 @@ setContentView(R.layout.activity_smartassist_control_room)
         }
     }
 
-    private fun refreshEngineStatus() {
-        // No66-D29: was six calls doing three idempotent jobs —
-        // synchronizeExistingPerformanceEngines() just delegates to
-        // synchronizeRuntimePipeline(), and enableVisualization()
-        // already enables diagnostics. Same end state, one call per job.
-        // Item 13 (half-effect): the enableDiagnostics() call is gone —
-        // the overlay toggles it enabled were deleted (no draw code ever
-        // read them), so there is nothing left to enable.
-        runCatching {
-            RuntimePerformanceCoordinator.synchronizeRuntimePipeline()
-        }
-
-        runCatching {
-            RuntimeVisualizationRegistry.enableVisualization()
-        }
-    }
 
 }

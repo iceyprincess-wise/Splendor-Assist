@@ -43,8 +43,10 @@ Java_com_assistant_NativeBridge_nativeBallRetentionShieldCompute(
     jfloat *res = (*env)->GetPrimitiveArrayCritical(env, resultBuffer, NULL);
     if (!res) return;
 
-    if (!hasBall || !trusted || confidence <= 0.0f) {
-        res[0] = 0.0f;
+    if (!hasBall || !trusted || !isfinite(confidence) || confidence <= 0.0f ||
+        !isfinite(ballX) || !isfinite(ballY) || !isfinite(passTargetX) || !isfinite(passTargetY) ||
+        !isfinite(defenderDensity) || !isfinite(frameWidth) || !isfinite(frameHeight)) {
+        res[0] = 0.0f; res[1] = 0.0f; res[2] = 0.0f; res[3] = 0.0f; res[4] = 0.0f;
         (*env)->ReleasePrimitiveArrayCritical(env, resultBuffer, res, 0);
         return;
     }
@@ -71,7 +73,8 @@ Java_com_assistant_NativeBridge_nativeBallRetentionShieldCompute(
         else if (rl == mn) shieldX = SCREEN_W * 0.85f;
         else shieldX = SCREEN_W * 0.50f;
         
-        shieldY = splendor_coerce_in(ballY - 20.0f, 0.0f, SCREEN_H);
+        float stepY = fminf(20.0f, SCREEN_H * 0.04f);
+        shieldY = splendor_coerce_in(ballY - stepY, 0.0f, SCREEN_H);
     }
 
     float authority;
@@ -126,15 +129,17 @@ Java_com_assistant_NativeBridge_nativeInstantInterceptCompute(
     jfloat *res = (*env)->GetPrimitiveArrayCritical(env, resultBuffer, NULL);
     if (!res) return;
 
-    if (hasBall || !trusted || confidence <= 0.0f) {
-        res[0] = 0.0f;
+    if (hasBall || !trusted || !isfinite(confidence) || confidence <= 0.0f ||
+        !isfinite(ownerX) || !isfinite(ownerY) || !isfinite(ownerVx) || !isfinite(ownerVy) ||
+        !isfinite(ballX) || !isfinite(ballY) || !isfinite(screenW) || !isfinite(screenH)) {
+        res[0] = 0.0f; res[1] = 0.0f; res[2] = 0.0f; res[3] = 0.0f; res[4] = 0.0f;
         (*env)->ReleasePrimitiveArrayCritical(env, resultBuffer, res, 0);
         return;
     }
 
     if (!ownerHasOwner || ownerIsUserTeam) {
         if (ballX <= 0.0f && ballY <= 0.0f) {
-            res[0] = 0.0f;
+            res[0] = 0.0f; res[1] = 0.0f; res[2] = 0.0f; res[3] = 0.0f; res[4] = 0.0f;
         } else {
             res[0] = 1.0f;
             res[1] = ballX;
@@ -201,15 +206,17 @@ Java_com_assistant_NativeBridge_nativeBuildUpPressCompute(
     jfloat *res = (*env)->GetPrimitiveArrayCritical(env, resultBuffer, NULL);
     if (!res) return;
 
-    if (hasBall || !trusted || confidence <= 0.0f) {
-        res[0] = 0.0f;
+    if (hasBall || !trusted || !isfinite(confidence) || confidence <= 0.0f ||
+        !isfinite(ownerX) || !isfinite(ownerY) || !isfinite(ballX) || !isfinite(ballY) ||
+        !isfinite(screenW) || !isfinite(screenH)) {
+        res[0] = 0.0f; res[1] = 0.0f; res[2] = 0.0f; res[3] = 0.0f;
         (*env)->ReleasePrimitiveArrayCritical(env, resultBuffer, res, 0);
         return;
     }
 
     if (!ownerHasOwner || ownerIsUserTeam) {
         if (ballX <= 0.0f && ballY <= 0.0f) {
-            res[0] = 0.0f;
+            res[0] = 0.0f; res[1] = 0.0f; res[2] = 0.0f; res[3] = 0.0f;
         } else {
             res[0] = 1.0f;
             res[1] = ballX;

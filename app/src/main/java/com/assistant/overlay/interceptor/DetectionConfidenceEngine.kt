@@ -88,6 +88,7 @@ package com.assistant.overlay.interceptor
  * caller's PanicSave path owns the panic decision.
  */
 object DetectionConfidenceEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "DetectionConfidenceEngine")
 
     /** Outcome of the adaptive SAVE/TRACK decision. */
     enum class SaveDecision { SAVE, TRACK, NO_SAVE }

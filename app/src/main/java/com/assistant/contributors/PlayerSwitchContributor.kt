@@ -63,6 +63,13 @@ import com.assistant.runtime.*
  * touching — the engine, the channel and the cursor are all built,
  * and the hands-off half waits on that one decision.
  *
+ * DEFECT 23 — drag-out awareness: never switch the cursor ONTO the
+ * dragged-out man (frame.draggedOutDefenderId). When choosing the
+ * desired engager, that id is skipped and the next-nearest teammate
+ * to the ball — the cover man — is preferred instead. The touch
+ * gating above is untouched by this: hands-off switch stays dead
+ * until the policy decision lands.
+ *
  * FAIL-OPEN: no cursorId → no request; no target → no request;
  * any fault → no request (whole body try/catch). The engine never
  * emits a switch it cannot aim. fastGate is deliberately permissive
@@ -79,8 +86,9 @@ object PlayerSwitchContributor : GameplayContributor {
     // :134/:148, AggressiveMemoryHoarding :174 "50ms gate, 20fps").
     private const val SWITCH_COOLDOWN_FRAMES = 10L // 500 ms between dispatches
     private const val VERIFY_WINDOW_FRAMES = 6L // 300 ms to see the cursor move
-    private const val MAX_SWITCH_ATTEMPTS = 3 // per target, then suppress
-    private const val AUTHORITY = 0.60f // CHOSEN: above Marking 0.55f
+    private const val MAX_SWITCH_ATTEMPTS = 3 // per target, then suppress briefly
+    private const val SUPPRESS_RESET_FRAMES = 60L // 3 s cooldown before retrying a suppressed target
+    private const val AUTHORITY = 0.78f // Competitive with off-ball DEFEND when cursor cannot engage
     private const val DURATION_HINT_MS = 40L // Marking precedent
 
     // Engagement range, referenced from the repo's own possession rule.
@@ -95,6 +103,7 @@ object PlayerSwitchContributor : GameplayContributor {
     @Volatile private var attemptsTargetId: Int? = null
     @Volatile private var attempts: Int = 0
     @Volatile private var suppressedTargetId: Int? = null
+    @Volatile private var suppressedAtFrameId: Long = -1L
     @Volatile private var lastDispatchFrameId: Long = -1L
 
     override fun fastGate(frame: RuntimeFrame): Boolean =
@@ -102,6 +111,12 @@ object PlayerSwitchContributor : GameplayContributor {
 
     override fun update(frame: RuntimeFrame) {
         try {
+            if (suppressedTargetId != null &&
+                (frame.frameId < suppressedAtFrameId || frame.frameId - suppressedAtFrameId >= SUPPRESS_RESET_FRAMES)
+            ) {
+                suppressedTargetId = null
+                suppressedAtFrameId = -1L
+            }
             val pending = pendingTargetId ?: return
             val cursor = frame.cursorId
             if (cursor == pending) {
@@ -125,6 +140,7 @@ object PlayerSwitchContributor : GameplayContributor {
                 attempts++
                 if (attempts >= MAX_SWITCH_ATTEMPTS) {
                     suppressedTargetId = pending
+                    suppressedAtFrameId = frame.frameId
                     RuntimeLogger.log(
                         "PLAYERSWITCH suppressed target=$pending " +
                             "after $attempts failed attempts",
@@ -148,8 +164,13 @@ object PlayerSwitchContributor : GameplayContributor {
             // Desired engager: the teammate nearest the ball, keeper
             // excluded (the keeper never carries the cursor flag, and
             // switching TO the keeper is not a defensive switch).
+            // DEFECT 23: the dragged-out man is skipped outright —
+            // never switch ONTO him; the next-nearest teammate to the
+            // ball is the cover man. draggedOutDefenderId < 0 means
+            // "undetermined" and excludes nobody.
+            val draggedOutId = frame.draggedOutDefenderId
             val desired = frame.entities
-                .filter { it.teammate && !it.isGoalkeeper }
+                .filter { it.teammate && !it.isGoalkeeper && it.id != draggedOutId }
                 .minByOrNull { distSq(it.x, it.y, frame.ballX, frame.ballY) }
                 ?: return null
             if (desired.id == cursor.id) return null
@@ -158,7 +179,7 @@ object PlayerSwitchContributor : GameplayContributor {
             val cursorSq = distSq(cursor.x, cursor.y, frame.ballX, frame.ballY)
             if (nearSq > engageSq) return null // Best defender cannot engage yet.
             if (cursorSq <= engageSq) return null // Cursor can engage — no switch.
-            if (desired.id == suppressedTargetId) return null // 3 failures: silent.
+            if (desired.id == suppressedTargetId) return null // Cooldown suppression active.
             if (pendingTargetId != null) return null // One switch at a time.
             if (lastDispatchFrameId >= 0L && frame.frameId >= lastDispatchFrameId &&
                 frame.frameId - lastDispatchFrameId < SWITCH_COOLDOWN_FRAMES
@@ -172,9 +193,11 @@ object PlayerSwitchContributor : GameplayContributor {
             pendingTargetId = desired.id
             pendingSinceFrameId = frame.frameId
             lastDispatchFrameId = frame.frameId
+            val durationMs = antiLatency.cleanseDuration(DURATION_HINT_MS, isDiscreteTap = true)
             RuntimeLogger.log(
                 "PLAYERSWITCH cursor=$cursorId -> target=${desired.id} " +
-                    "attempt=${attempts + 1}",
+                    "attempt=${attempts + 1}" +
+                    if (draggedOutId >= 0) " draggedOut=$draggedOutId skipped" else "",
                 "PLAYERSWITCH"
             )
             return EngineContribution(
@@ -184,7 +207,7 @@ object PlayerSwitchContributor : GameplayContributor {
                 targetY = desired.y.coerceIn(0f, frame.captureHeight),
                 authority = AUTHORITY,
                 confidence = frame.confidence,
-                durationHintMs = DURATION_HINT_MS,
+                durationHintMs = durationMs,
                 controlSlot = 3,
                 aimOriginX = cursor.x,
                 aimOriginY = cursor.y,
@@ -195,6 +218,13 @@ object PlayerSwitchContributor : GameplayContributor {
             return null
         }
     }
+
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "PlayerSwitch",
+        maxFrameAgeMs = 110L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = false
+    )
 
     private fun distSq(x1: Float, y1: Float, x2: Float, y2: Float): Float {
         val dx = x1 - x2

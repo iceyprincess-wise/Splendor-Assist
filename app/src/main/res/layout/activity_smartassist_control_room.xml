@@ -94,17 +94,6 @@
             android:id="@+id/crossSeek" android:layout_width="match_parent" android:layout_height="wrap_content"
             style="@style/Widget.SplendorAssist.Slider"
             android:valueFrom="0" android:valueTo="100" android:stepSize="1" />
-        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:text="@string/splendor_authority" android:textColor="?attr/colorOnSurfaceVariant"
-            android:textAppearance="@style/TextAppearance.SplendorAssist.BodySmall"
-            android:layout_marginBottom="6dp" />
-        <com.google.android.material.slider.Slider
-            android:id="@+id/authoritySeek" android:layout_width="match_parent" android:layout_height="wrap_content"
-            style="@style/Widget.SplendorAssist.Slider"
-            android:valueFrom="0" android:valueTo="100" android:stepSize="1" />
-        <TextView android:id="@+id/tvAuthorityValue" android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="@string/auto_extracted_56" android:textColor="?attr/colorOnSurfaceVariant"
-            android:textAppearance="@style/TextAppearance.SplendorAssist.Mono" android:layout_marginBottom="8dp" />
     <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
         android:text="@string/control_room_live_counters"
         android:textAppearance="@style/TextAppearance.SplendorAssist.SectionLabel"

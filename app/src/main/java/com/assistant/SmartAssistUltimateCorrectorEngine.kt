@@ -1,6 +1,7 @@
 package com.assistant
 
 object SmartAssistUltimateCorrectorEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "SmartAssistUltimateCorrectorEngine")
     private val outPass = FloatArray(3)
     private val outShot = FloatArray(4)
     private val outCross = FloatArray(4)

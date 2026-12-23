@@ -28,6 +28,7 @@ import com.assistant.diagnostic.RuntimeLogger
  * logs it.
  */
 object TeardownAttributionEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "TeardownAttributionEngine")
 
     /** Correlation window: an external event older than this cannot have caused this shutdown. */
     const val CORRELATION_WINDOW_MS = 10_000L

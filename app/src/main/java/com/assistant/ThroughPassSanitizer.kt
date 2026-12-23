@@ -64,6 +64,12 @@ class ThroughPassSanitizer(
      * The trigger is a candidate, not a confirmed hardware press —
      * see the gateway's KDoc for what remains blocked.
      */
+    val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "ThroughPassSanitizer",
+        maxFrameAgeMs = 115L,
+        maxComputeBudgetMs = 2f
+    )
+
     fun sanitizeAndInjectThroughPass(
         passButtonX:Float,
         passButtonY:Float,
@@ -72,7 +78,14 @@ class ThroughPassSanitizer(
         receiverX:Float,
         receiverY:Float,
         nearestDefenderX:Float,
-        nearestDefenderY:Float
+        nearestDefenderY:Float,
+        // Hybrid PassMode (slice B): direction-aware lead (px, B9) from
+        // the through-lane analysis — aim at receiver + lead so the ball
+        // is delivered INTO_SPACE ahead of a running receiver.
+        leadX: Float = 0f,
+        leadY: Float = 0f,
+        carrierX: Float = Float.NaN,
+        carrierY: Float = Float.NaN
     ): Boolean {
 
         // No68-A-D11: a NaN anywhere would ride straight through
@@ -85,8 +98,21 @@ class ThroughPassSanitizer(
             !nearestDefenderX.isFinite() || !nearestDefenderY.isFinite()
         ) return false
 
-        val dx = receiverX - passButtonX
-        val dy = receiverY - passButtonY
+        // Hybrid PassMode (slice B): aim at receiver + lead. A zero
+        // (0,0) lead or a non-finite lead falls back to the receiver
+        // himself — never aim at a NaN or a degenerate lead.
+        val aimX = if (leadX.isFinite() && leadY.isFinite() && (leadX != 0f || leadY != 0f))
+            receiverX + leadX else receiverX
+        val aimY = if (leadX.isFinite() && leadY.isFinite() && (leadX != 0f || leadY != 0f))
+            receiverY + leadY else receiverY
+
+        // Use real pitch carrier origin when supplied so receiver & defender
+        // bearings are computed in pitch coordinates rather than HUD button space.
+        val originX = if (carrierX.isFinite() && carrierY.isFinite()) carrierX else passButtonX
+        val originY = if (carrierX.isFinite() && carrierY.isFinite()) carrierY else passButtonY
+
+        val dx = aimX - originX
+        val dy = aimY - originY
 
         val primaryAngle =
             atan2(
@@ -95,10 +121,10 @@ class ThroughPassSanitizer(
             )
 
         val defDx =
-            nearestDefenderX - passButtonX
+            nearestDefenderX - originX
 
         val defDy =
-            nearestDefenderY - passButtonY
+            nearestDefenderY - originY
 
         val defenderAngle =
             atan2(
@@ -108,28 +134,28 @@ class ThroughPassSanitizer(
 
         val sanitizedAngle = dodgedAngle(primaryAngle, defenderAngle)
 
-        // No68-A-D11: the old end point was joystick + 80 px in the
-        // dodged direction with no upper clamp — near an edge it left
-        // the capture (the input engine only coerces >= 0). Clamp into
-        // the capture so the bus never receives an off-screen end.
+        // Compact directional flick anchored at the Through button (passButtonX/Y)
+        // — NEVER drag across the whole screen from the right-side button to the
+        // left-side joystick (which caused massive ghost cross-screen swipes).
         val captureWidth = com.assistant.vision.CameraProfile.captureWidthOrFallback()
         val captureHeight = com.assistant.vision.CameraProfile.captureHeightOrFallback()
-        val targetJoystickX =
-            (joystickX +
-            (cos(sanitizedAngle) * 80).toFloat())
+        val flickRadius = (minOf(captureWidth, captureHeight) * 0.09f).coerceIn(20f, 30f)
+        val endX =
+            (passButtonX + (cos(sanitizedAngle) * flickRadius).toFloat())
                 .coerceIn(0f, captureWidth)
 
-        val targetJoystickY =
-            (joystickY +
-            (sin(sanitizedAngle) * 80).toFloat())
+        val endY =
+            (passButtonY + (sin(sanitizedAngle) * flickRadius).toFloat())
                 .coerceIn(0f, captureHeight)
+
+        val cleanDuration = antiLatency.cleanseDuration(85L, isDiscreteTap = true)
 
         return inputEngine.injectZeroLatencySwipe(
             passButtonX,
             passButtonY,
-            targetJoystickX,
-            targetJoystickY,
-            75L
+            endX,
+            endY,
+            cleanDuration
         )
     }
 }

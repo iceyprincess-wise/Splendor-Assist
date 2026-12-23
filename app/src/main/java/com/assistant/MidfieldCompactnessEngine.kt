@@ -29,6 +29,7 @@ import com.assistant.runtime.*
  * engine — that would change pressing behaviour; out of scope.
  */
 object MidfieldCompactnessEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "MidfieldCompactnessEngine")
 
     fun compute(
         scene: SceneSnapshot,

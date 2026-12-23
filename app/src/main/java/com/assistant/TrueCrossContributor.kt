@@ -12,6 +12,16 @@ import kotlin.math.hypot
 object TrueCrossContributor : GameplayContributor {
     override val engineName = "TrueCross"
     override val capabilities = setOf(EngineCapability.ATTACK, EngineCapability.PASSING)
+    override val antiLatency = com.assistant.latency.EngineAntiLatency(
+        engineName = "TrueCross",
+        maxFrameAgeMs = 115L,
+        maxComputeBudgetMs = 2f,
+        allowDurationStretch = false
+    )
+
+    override fun fastGate(frame: RuntimeFrame): Boolean =
+        frame.trusted && frame.hasBall && frame.goalDetected &&
+            (frame.viableLaneCount > 0 || frame.bestLaneConfidence > 0f)
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || !frame.hasBall) return null
@@ -49,7 +59,13 @@ object TrueCrossContributor : GameplayContributor {
             targetY = result.targetY,
             authority = (result.confidence + boost).coerceIn(0f, 1f),
             confidence = frame.confidence,
-            durationHintMs = 42L
+            durationHintMs = 42L,
+            // Hybrid PassMode (slice B): mode comes from the engine
+            // (DIRECT_TO_TARGET when the predicted point is used as-is,
+            // INTO_SPACE when blended toward goal); receiver id tags the
+            // contribution for the consumer.
+            targetEntityId = receiver?.id,
+            mode = result.mode
         )
     }
 }

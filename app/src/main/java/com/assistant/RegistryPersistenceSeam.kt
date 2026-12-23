@@ -29,13 +29,11 @@ object RegistryPersistenceSeam {
 
     private const val KEY_ENABLED = "enabled"
     private const val KEY_BLOB_THRESHOLD = "blobThreshold"
-    private const val KEY_TRAINED_DETECTION = "trainedDetectionEnabled"
 
     /** Pure conversion: config -> flat map (one entry per toggle). */
     fun toMap(config: VisionConfiguration): Map<String, Any> = mapOf(
         KEY_ENABLED to config.enabled,
         KEY_BLOB_THRESHOLD to config.blobThreshold,
-        KEY_TRAINED_DETECTION to config.trainedDetectionEnabled
     )
 
     private fun asBoolean(value: Any?, fallback: Boolean): Boolean = when (value) {
@@ -56,10 +54,6 @@ object RegistryPersistenceSeam {
         VisionConfiguration(
             enabled = asBoolean(values[KEY_ENABLED], fallback.enabled),
             blobThreshold = asFloat(values[KEY_BLOB_THRESHOLD], fallback.blobThreshold).coerceIn(0f, 1f),
-            // Queue item 21: a saved profile from before this field
-            // keeps the fallback's value (default true — file presence
-            // is the real opt-in; see VisionConfiguration).
-            trainedDetectionEnabled = asBoolean(values[KEY_TRAINED_DETECTION], fallback.trainedDetectionEnabled)
         )
 
     /** Persists the config. Async apply: never blocks the caller. */

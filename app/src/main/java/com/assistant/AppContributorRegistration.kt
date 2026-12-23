@@ -13,53 +13,28 @@ enum class RegistrationState { IDLE, REGISTERING, READY, PARTIAL, FAILED }
 
 object AppContributorRegistration {
 
-    // N1 (f58): 43 after the f57 deletion in no68 —
-    // keep this count and EXPECTED_CONTRIBUTOR_NAMES in sync with the
-    // listOf below; a stale count throws in check() and leaves the
-    // registry EMPTY (proven by Ed's 2026-11-18 logs: 43 != 44, Gens 1-13).
-    const val EXPECTED_CONTRIBUTOR_COUNT = 60
+    // Button-Hub Architecture (v394): strictly 36 button-wired contributors
+    // mapped to the 4 Attacking/Defending hubs + Manual Overlay GK button.
+    // All 29 autonomous/unwired engines (AutoEngage, Agility, Evade, Formations,
+    // Marking, Transition, Overload, MidfieldHold, etc.) have been deleted.
+    const val EXPECTED_CONTRIBUTOR_COUNT = 36
 
     // HIGH: Completeness invariant - explicit set of expected names
     private val EXPECTED_CONTRIBUTOR_NAMES = setOf(
-        "ThreatPriority", "CrossClaim", "KeeperBias", "PanicSave", "BallPress", "PressEvade", "Shot", "CrossDelivery",
-        "MagneticFeet", "Passing", "Support", "Defense", "Evade", "AttackingVector", "Cross", "Agility", "WingBlock",
-        "DashPressure", "InterceptMatrix", "TouchRecovery", "OverloadPlaystyle", "TruePass", "ReceiverEngagement", "ForwardRun",
-        "ShotOpportunity", "DefenseAuthority", "ShotAnticipation", "KeeperFeedback", "DashAnchor", "SpeedCompensation",
-        "InstantIntercept", "BuildUpPress", "BallRetentionShield", "TrueShot", "TrueCross", "SAUltimateCorrector",
-        "SharpTouchTiming", "KickingPosture",
-        "DREADNOUGHT_BUMPER", "FORMATIONS_ANCHOR", "MAGNETIC_FEET", "LASER_PASS_DIRECTOR", "APEX_FINISHER",
-        // Batch 4 (§4 G-A/G-D/G-E/G-F/G-I/G-J/G-L/G-M + §7 G-N):
-        // SetPiece, Restart, Dribble, Marking, Clearance,
-        // KeeperDistribution, CombinationPlay, PhysicalBarge, BeastTackle.
-        "SetPiece", "Restart", "Dribble", "Marking", "Clearance",
-        "KeeperDistribution", "CombinationPlay", "PhysicalBarge", "BeastTackle",
-        // Batch 6b: LegGapBlocker (leg-gap stance), BodyWeightPress
-        // (sustained lean/shoulder). Count 52 -> 54 with them.
-        "LegGapBlocker", "BodyWeightPress",
-        // Batch decoy-run (queue item 3): DecoyRun (false run with the
-        // offside engine). Count 54 -> 55 with it.
-        "DecoyRun",
-        // Batch midfield (queue item 5): MidfieldHold (hold the
-        // controlled player on the midfield line when the midfield is
-        // broken). Count 55 -> 56 with it.
-        "MidfieldHold",
-        // Queue item 11 (anticipation): Anticipation (pre-move to the
-        // predicted pass destination + cutback cover). Count 56 -> 57
-        // with it.
-        "Anticipation",
-        // Phase 5 (cursor switch): PlayerSwitch (press the switch
-        // flick toward the best defender when the cursor is wrong).
-        // Count 57 -> 58 with it.
-        "PlayerSwitch",
-        // AutoEngage (aggressive auto-intercept + silent cursor
-        // switch for outfield players). Count 58 -> 59 with it.
-        "AutoEngage",
-        // Defender turn/push/long-ball hold: RecoveryTurnPush
-        // (defender-side only — keeper recovery already exists, Item
-        // 12 A9; this is the long-ball -> defensive-line link Ed
-        // ordered + the post-press return / step-out). Count 59 -> 60
-        // with it.
-        "RecoveryTurnPush"
+        // Pass / Switch Hub (Slot 3)
+        "Passing", "TruePass", "LASER_PASS_DIRECTOR", "Cross", "TrueCross",
+        "CrossDelivery", "CombinationPlay", "PlayerSwitch",
+        // Through / Match-up Hub (Slot 1)
+        "TrueThroughPass", "WingBlock", "LegGapBlocker", "OurInterception",
+        "InstantIntercept", "Anticipation",
+        // Shoot / Tackle Hub (Slot 2)
+        "Shot", "TrueShot", "TrueShotPass", "APEX_FINISHER", "ShotOpportunity",
+        "KickingPosture", "Clearance", "BeastTackle", "PhysicalBarge",
+        // Dash / Dash & Pressure Hub (Slot 4; MagneticFeet also wired under Pass Hub)
+        "SharpTouchTiming", "DashPressure", "BallPress", "MagneticFeet",
+        "MAGNETIC_FEET", "BodyWeightPress", "DREADNOUGHT_BUMPER", "SecondBall",
+        // Manual Overlay GK Trigger Button Hub (strict zero auto-fire)
+        "ThreatPriority", "PanicSave", "CrossClaim", "KeeperBias", "KeeperDistribution"
     )
 
     private val state = AtomicReference(RegistrationState.IDLE)
@@ -120,72 +95,51 @@ object AppContributorRegistration {
                 if (generation.get() != myGeneration) return@submit
                 
                 try {
-                    // Batch 4 (§4 + §7 new gameplay contributors).
-                val allContributors = listOf<GameplayContributor>(
+                    val allContributors = listOf<GameplayContributor>(
+                        // Pass / Switch Hub (Slot 3)
+                        com.assistant.PassingContributor,
+                        com.assistant.TruePassContributor,
+                        com.assistant.gameplay.LaserPassDirectorEngine(),
+                        com.assistant.CrossContributor,
+                        com.assistant.TrueCrossContributor,
+                        com.assistant.contributors.CrossDeliveryContributor,
+                        com.assistant.contributors.CombinationPlayContributor,
+                        com.assistant.contributors.PlayerSwitchContributor,
+                        // Through / Match-up Hub (Slot 1)
+                        com.assistant.TrueThroughPassContributor,
+                        com.assistant.WingBlockContributor,
+                        com.assistant.contributors.LegGapBlockerContributor,
+                        com.assistant.contributors.OurInterceptionContributor,
+                        com.assistant.InstantInterceptContributor,
+                        com.assistant.contributors.AnticipationContributor,
+                        // Shoot / Tackle Hub (Slot 2)
+                        com.assistant.contributors.ShotContributor,
+                        com.assistant.TrueShotContributor,
+                        com.assistant.TrueShotPassContributor,
+                        com.assistant.gameplay.ApexFinisherEngine(),
+                        com.assistant.ShotOpportunityContributor,
+                        com.assistant.KickingPostureContributor,
+                        com.assistant.contributors.ClearanceContributor,
+                        com.assistant.contributors.BeastTackleContributor,
+                        com.assistant.contributors.PhysicalBargeContributor,
+                        // Dash / Dash & Pressure Hub (Slot 4; MagneticFeet also wired under Pass Hub)
+                        com.assistant.SharpTouchTimingContributor,
+                        com.assistant.DashPressureContributor,
+                        com.assistant.contributors.BallPressContributor,
+                        com.assistant.MagneticFeetContributor,
+                        com.assistant.gameplay.AbsoluteMagneticFeetEngine(),
+                        com.assistant.contributors.BodyWeightPressContributor,
+                        com.assistant.gameplay.DreadnoughtBumperEngine(),
+                        com.assistant.contributors.SecondBallContributor,
+                        // Manual Overlay GK Trigger Button Hub (strict zero auto-fire)
                         com.assistant.contributors.ThreatPriorityContributor,
+                        com.assistant.contributors.PanicSaveContributor,
                         com.assistant.contributors.CrossClaimContributor,
                         com.assistant.contributors.KeeperBiasContributor,
-                        com.assistant.contributors.PanicSaveContributor,
-                        com.assistant.contributors.BallPressContributor,
-                        com.assistant.contributors.PressEvadeContributor,
-                        com.assistant.contributors.ShotContributor,
-                        com.assistant.contributors.CrossDeliveryContributor,
-                        
-                        com.assistant.MagneticFeetContributor,
-                        com.assistant.PassingContributor,
-                        com.assistant.SupportContributor,
-                        com.assistant.DefenseContributor,
-                        com.assistant.EvadeContributor,
-                        com.assistant.AttackingVectorContributor,
-                        com.assistant.CrossContributor,
-                        com.assistant.AgilityContributor,
-                        com.assistant.WingBlockContributor,
-                        com.assistant.DashPressureContributor,
-                        com.assistant.InterceptMatrixContributor,
-                        com.assistant.TouchRecoveryContributor,
-                        com.assistant.OverloadPlaystyleContributor,
-                        com.assistant.TruePassContributor,
-                        com.assistant.ReceiverEngagementContributor,
-                        com.assistant.ForwardRunContributor,
-                        com.assistant.ShotOpportunityContributor,
-                        com.assistant.DefenseAuthorityContributor,
-                        com.assistant.ShotAnticipationContributor,
-                        com.assistant.KeeperFeedbackContributor,
-                        com.assistant.DashAnchorContributor,
-                        com.assistant.SpeedCompensationContributor,
-                        com.assistant.InstantInterceptContributor,
-                        com.assistant.BuildUpPressContributor,
-                        com.assistant.BallRetentionShieldContributor,
-                        com.assistant.TrueShotContributor,
-                        com.assistant.TrueCrossContributor,
-                        com.assistant.SmartAssistUltimateCorrectorContributor,
-                        com.assistant.SharpTouchTimingContributor,
-                        com.assistant.KickingPostureContributor,
-                        com.assistant.gameplay.DreadnoughtBumperEngine(),
-                        com.assistant.gameplay.FormationsAnchorEngine(),
-                        com.assistant.gameplay.AbsoluteMagneticFeetEngine(),
-                        com.assistant.gameplay.LaserPassDirectorEngine(),
-                        com.assistant.gameplay.ApexFinisherEngine(),
-                        com.assistant.contributors.SetPieceContributor,
-                        com.assistant.contributors.RestartContributor,
-                        com.assistant.contributors.DribbleContributor,
-                        com.assistant.contributors.MarkingContributor,
-                        com.assistant.contributors.ClearanceContributor,
-                        com.assistant.contributors.KeeperDistributionContributor,
-                        com.assistant.contributors.CombinationPlayContributor,
-                        com.assistant.contributors.PhysicalBargeContributor,
-                        com.assistant.contributors.BeastTackleContributor,
-                        com.assistant.contributors.LegGapBlockerContributor,
-                        com.assistant.contributors.BodyWeightPressContributor,
-                        com.assistant.contributors.DecoyRunContributor,
-                        com.assistant.contributors.MidfieldHoldContributor,
-                        com.assistant.contributors.AnticipationContributor,
-                        com.assistant.contributors.PlayerSwitchContributor,
-                        com.assistant.contributors.AutoEngageContributor,
-                        com.assistant.contributors.RecoveryTurnPushContributor
+                        com.assistant.contributors.KeeperDistributionContributor
                     )
 
-                    // MEDIUM: Runtime assertion for 60-contributor contract
+                    // MEDIUM: Runtime assertion for 36-contributor Button-Hub contract
                     check(allContributors.size == EXPECTED_CONTRIBUTOR_COUNT) {
                         "CRITICAL: Hardcoded contributor list size (${allContributors.size}) != expected ($EXPECTED_CONTRIBUTOR_COUNT)"
                     }

@@ -3,6 +3,7 @@ package com.assistant.overlay.interceptor
 import com.assistant.GoalPostCalibration
 
 object NearPostCoverageEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "NearPostCoverageEngine")
 
     /**
      * L2 (batch 1): the anchored overload — same rule as

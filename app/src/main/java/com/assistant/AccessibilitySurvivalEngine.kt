@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class AccessibilitySurvivalEngine private constructor(
     contextParam: Context?
 ) {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "AccessibilitySurvivalEngine")
     private var applicationContext: Context? = contextParam?.applicationContext
     companion object {
         private const val TAG = "SurvivalEngine"
@@ -66,14 +67,13 @@ class AccessibilitySurvivalEngine private constructor(
     private var watchdogThread: HandlerThread? = null
     private var watchdogHandler: Handler? = null
 
-    // One 30fps frame is about 33ms; retains watchdog priority with less needless polling.
-    private val watchdogIntervalMs = 33L
+    // WakeLock lifetime is 10 minutes (600,000 ms); checking every 30 s is 20x
+    // safer than expiry and eliminates 30 Hz URGENT_DISPLAY wakeups across 2 processes.
+    private val watchdogIntervalMs = 30_000L
 
     private val watchdogTask = object : Runnable {
         override fun run() {
             if (active()) {
-                // Micro-Variance Adaptive Noise Generator hook
-                // Buffers dynamic latency signatures to mimic human variance within frame boundaries
                 maintainTickSync()
             }
             watchdogHandler?.postDelayed(this, watchdogIntervalMs)
@@ -86,10 +86,10 @@ class AccessibilitySurvivalEngine private constructor(
 
     private fun initializeWatchdog() {
         if (watchdogThread == null) {
-            watchdogThread = HandlerThread("SmartAssist_Watchdog", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply {
+            watchdogThread = HandlerThread("SmartAssist_Watchdog", Process.THREAD_PRIORITY_BACKGROUND).apply {
                 start()
                 watchdogHandler = Handler(looper)
-                watchdogHandler?.post(watchdogTask)
+                watchdogHandler?.postDelayed(watchdogTask, watchdogIntervalMs)
             }
         }
     }
@@ -97,10 +97,10 @@ class AccessibilitySurvivalEngine private constructor(
     fun ensureWatchdogPriority() {
         try {
             watchdogThread?.getThreadId()?.let { tid ->
-                Process.setThreadPriority(tid, Process.THREAD_PRIORITY_URGENT_DISPLAY)
+                Process.setThreadPriority(tid, Process.THREAD_PRIORITY_BACKGROUND)
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Watchdog priority elevation failed", e)
+            Log.e(TAG, "Watchdog priority adjustment failed", e)
         }
     }
 

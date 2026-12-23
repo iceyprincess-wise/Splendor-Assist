@@ -94,6 +94,7 @@ import kotlin.math.*
 
 
 object DefensiveCompactnessEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "DefensiveCompactnessEngine")
     // No68-D-D17: the old code wrote into a shared singleton outBuffer
     // and returned it unconditionally. The native early-returns WITHOUT
     // writing when any input is non-finite or the screen is not positive

@@ -2,6 +2,7 @@ package com.assistant.overlay.interceptor
 
 
 object RecoveryPositionEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "RecoveryPositionEngine")
 
     // Q65-6 (batch 5b): the flag + state transition are ONE atomic step
     // under the GoalkeeperStateMachine monitor. begin/finish used to do

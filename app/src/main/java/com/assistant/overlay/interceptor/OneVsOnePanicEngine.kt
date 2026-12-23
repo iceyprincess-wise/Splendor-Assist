@@ -8,6 +8,7 @@ enum class PanicAction {
 }
 
 object OneVsOnePanicEngine {
+    val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "OneVsOnePanicEngine")
 
     fun evaluate(
         decision: ThreatDecision

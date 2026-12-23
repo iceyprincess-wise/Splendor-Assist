@@ -131,6 +131,11 @@ Java_com_assistant_NativeBridge_nativeShotScan(
     float model[SHOT_SCAN_MAX_RULES * SHOT_SCAN_FLOATS_PER_RULE];
     (*env)->GetFloatArrayRegion(env, gaugeModel, 0, modelLen, model);
     if ((*env)->ExceptionCheck(env)) {
+        /* AI Studio report finding 1 (2026-12-08): returning with a
+         * pending JNI exception leaves it to land in the Kotlin caller
+         * instead of the -5 code being honoured. Clear it so the -5
+         * return is what the caller sees (it falls back to Kotlin). */
+        (*env)->ExceptionClear(env);
         return -5;
     }
     const int ruleCount = modelLen / SHOT_SCAN_FLOATS_PER_RULE;
