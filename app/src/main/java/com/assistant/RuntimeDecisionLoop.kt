@@ -142,6 +142,15 @@ object RuntimeDecisionLoop {
     @Volatile private var lastUpdatedMs: Long = 0L
     private val gestureIntentIds = AtomicLong(0L)
     @Volatile private var activeGestureEnvelope: com.assistant.execution.GestureIntentEnvelope? = null
+    private val reactiveLastRoutedMs = LongArray(actionValues.size)
+
+    private fun reactiveClassCooldownMs(actionClass: ActionClass?): Long = when (actionClass) {
+        ActionClass.PASS, ActionClass.THROUGH, ActionClass.CROSS -> 420L
+        ActionClass.SHOT -> 550L
+        ActionClass.SWITCH -> 400L
+        ActionClass.DEFEND -> 110L
+        else -> 0L
+    }
 
     private fun mintOrRefreshGestureEnvelope(now: Long): com.assistant.execution.GestureIntentEnvelope {
         val current = activeGestureEnvelope
@@ -326,9 +335,18 @@ object RuntimeDecisionLoop {
             // ConAI Meta-Arbiter decision loop
             val best = ConAIEngine.arbitrate(frame, contributions, netHold)
 
-            if (best == null) maybeTriggerParkedLane(frame)
+            if (best == null && !reactiveFiveDomainOnly) maybeTriggerParkedLane(frame)
 
-            val parked = if (best == null) ContributionRegistry.drainBest() else null
+            val parked = if (best == null) {
+                val candidate = ContributionRegistry.drainBest()
+                if (reactiveFiveDomainOnly && candidate != null &&
+                    !(candidate.source == ExecutionSource.GOALKEEPER && candidate.phase == 100)
+                ) {
+                    null
+                } else {
+                    candidate
+                }
+            } else null
 
             val chooseNullBefore = chooseNull.get()
             val rawRequest = chooseRequest(best, parked, frame)
@@ -357,6 +375,20 @@ object RuntimeDecisionLoop {
             val terminalRequest = if (inCrowdedZone && resolvedRequest.duration > 115L) {
                 resolvedRequest.copy(duration = resolvedRequest.duration.coerceAtMost(115L))
             } else resolvedRequest
+
+            if (reactiveFiveDomainOnly) {
+                val ac = terminalRequest.actionClass
+                val cdMs = reactiveClassCooldownMs(ac)
+                if (ac != null && cdMs > 0L) {
+                    val lastMs = reactiveLastRoutedMs[ac.ordinal]
+                    val nowMs = System.currentTimeMillis()
+                    if (lastMs > 0L && nowMs - lastMs < cdMs) {
+                        idleNoContribution.incrementAndGet()
+                        lastAction = "idle-reactive-cooldown"
+                        return false
+                    }
+                }
+            }
 
             if (HybridExecutionTerminal.isMovementHold(terminalRequest) && !PerSourceTouchPolicy.isAuthorizationSatisfied(terminalRequest.source)) {
                 moveHeldNoTouch.incrementAndGet()
@@ -414,6 +446,7 @@ object RuntimeDecisionLoop {
                 }
             }
             if (accepted) {
+                terminalRequest.actionClass?.let { reactiveLastRoutedMs[it.ordinal] = System.currentTimeMillis() }
                 routed.incrementAndGet()
                 SmartAssistMetrics.noteActionTriggered()
                 try {
@@ -711,7 +744,14 @@ object RuntimeDecisionLoop {
                 } else {
                     antiLatency.cleanseDuration(raw + congestionStretchMs, isDiscreteTap = false)
                 }
-                if (best.barge) clean.coerceIn(72L, 100L) else clean
+                when {
+                    best.barge -> clean.coerceIn(72L, 96L)
+                    isDiscrete -> clean.coerceIn(60L, 78L)
+                    best.actionClass == ActionClass.MOVE -> clean.coerceIn(62L, 82L)
+                    best.actionClass == ActionClass.EVADE -> clean.coerceIn(72L, 92L)
+                    best.actionClass == ActionClass.DEFEND -> clean.coerceIn(68L, 88L)
+                    else -> clean
+                }
             }
         )
     }
@@ -804,6 +844,7 @@ object RuntimeDecisionLoop {
     fun reset() {
         lastCaptureId = -1L
         activeGestureEnvelope = null
+        reactiveLastRoutedMs.fill(0L)
         slewPrevDirX = 0f; slewPrevDirY = 0f; slewHasPrev = false
         slewPrevHasBall = false; slewHasPrevBall = false
         ActionOutcomeVerifier.reset()

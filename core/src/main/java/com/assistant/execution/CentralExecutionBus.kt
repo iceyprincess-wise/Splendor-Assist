@@ -307,6 +307,28 @@ object CentralExecutionBus {
         return null
     }
 
+    @Synchronized fun peekActionClass(): com.assistant.runtime.ActionClass? {
+        discardStaleHeads(highRing)
+        discardStaleHeads(medRing)
+        discardStaleHeads(lowRing)
+        val hRead = highRing.readCursor.get()
+        if (hRead < highRing.writeCursor.get()) {
+            val req = highRing.buffer.get((hRead and MASK).toInt())
+            if (req != null && !requestIsStale(req)) return req.actionClass
+        }
+        val mRead = medRing.readCursor.get()
+        if (mRead < medRing.writeCursor.get()) {
+            val req = medRing.buffer.get((mRead and MASK).toInt())
+            if (req != null && !requestIsStale(req)) return req.actionClass
+        }
+        val lRead = lowRing.readCursor.get()
+        if (lRead < lowRing.writeCursor.get()) {
+            val req = lowRing.buffer.get((lRead and MASK).toInt())
+            if (req != null && !requestIsStale(req)) return req.actionClass
+        }
+        return null
+    }
+
     @Synchronized fun start() { running.set(true); RuntimeLogger.log("CentralExecutionBus started", "CentralExecutionBus"); updateStatistics(force = true) }
 
     @Synchronized fun stop(reason: String = "unspecified") {

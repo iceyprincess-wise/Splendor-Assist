@@ -414,7 +414,8 @@ object GoalkeeperActionRouter {
         }
 
         val nowLog = System.currentTimeMillis()
-        if (action != lastLoggedAction || nowLog - lastDecisionLogMs >= 500L) {
+        val logIntervalMs = if (action == GoalkeeperAction.TRACK) 4_000L else 500L
+        if (action != lastLoggedAction || nowLog - lastDecisionLogMs >= logIntervalMs) {
             lastLoggedAction = action
             lastDecisionLogMs = nowLog
             try {

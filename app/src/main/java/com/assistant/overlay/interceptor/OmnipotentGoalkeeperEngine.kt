@@ -49,6 +49,15 @@ object OmnipotentGoalkeeperEngine {
 
     @Volatile private var lastGkLayerTimestamp = 0L
     @Volatile private var lastZoneScanLogMs = 0L
+    @Volatile private var lastRecoveryLogMs = 0L
+
+    internal fun resetCooldownForTest() {
+        lastGkLayerTimestamp = 0L
+        lastDefensiveAction = DefensiveAction.NONE
+    }
+
+    internal const val RUSH_COOLDOWN_MS = 1_800L
+    internal var foregroundProvider: () -> Boolean = { com.assistant.VisionTrust.isGameForeground() }
 
     @Volatile private var lastDefensiveAction = DefensiveAction.NONE
     private enum class DefensiveAction { NONE, RUSH, REFLEX }
@@ -70,10 +79,10 @@ object OmnipotentGoalkeeperEngine {
             !manualOverlayOverride &&
             !com.assistant.hub.ButtonHubCoordinator.isManualGkArmed()
         ) return false
-        if (!com.assistant.VisionTrust.isGameForeground() || !com.assistant.SmartAssistRepository.enabled() || !GoalkeeperRuntimeState.enabled) return false
+        if (!foregroundProvider() || !com.assistant.SmartAssistRepository.enabled() || !GoalkeeperRuntimeState.enabled) return false
         if (!manualOverlayOverride && com.assistant.PhysicalTouchState.isDown()) return false
         val now = System.currentTimeMillis()
-        if (now - lastGkLayerTimestamp < 90L) return false
+        if (now - lastGkLayerTimestamp < RUSH_COOLDOWN_MS) return false
         lastGkLayerTimestamp = now
 
         if (!isBallInDangerZone || !isGkDetected) return false
@@ -124,50 +133,9 @@ object OmnipotentGoalkeeperEngine {
                 }
         }
 
-        // 2. MITIGATING SCENARIO 2: Close-Range Six-Yard Combination Play
-        val isBallInSixYardBox = if (screenWidth > screenHeight) {
-            val nearLeftGoal = ballX < screenWidth * 0.18f && gkX < screenWidth * 0.35f
-            val nearRightGoal = ballX > screenWidth * 0.82f && gkX > screenWidth * 0.65f
-            (nearLeftGoal || nearRightGoal) && ballY in (screenHeight * 0.25f)..(screenHeight * 0.75f)
-        } else {
-            val sixYardTop = screenHeight * 0.75f
-            val goalAreaLeft = screenWidth * 0.32f
-            val goalAreaRight = screenWidth * 0.68f
-            ballY > sixYardTop && ballX in goalAreaLeft..goalAreaRight
-        }
-        if (genuineOneVsOne && isBallInSixYardBox) {
-            val interceptAngle = atan2((ballY - gkY).toDouble(), (ballX - gkX).toDouble())
-            val swipeRadius = (com.assistant.execution.DispatchBounds.maxDragPx ?: (minOf(screenWidth, screenHeight) * 0.08f)).coerceIn(18f, 32f)
-
-            val joyTargetX = (joystickX + (cos(interceptAngle) * swipeRadius)).toFloat().coerceIn(0f, screenWidth - 1f)
-            val joyTargetY = (joystickY + (sin(interceptAngle) * swipeRadius)).toFloat().coerceIn(0f, screenHeight - 1f)
-
-            val reflexRequest = ExecutionRequest(
-                source = ExecutionSource.GOALKEEPER,
-                phase = 101,
-                actionClass = com.assistant.runtime.ActionClass.KEEPER,
-                engine = "OmnipotentGoalkeeperEngine",
-                startX = joystickX,
-                startY = joystickY,
-                endX = joyTargetX,
-                endY = joyTargetY,
-                duration = antiLatency.cleanseDuration(115L, isDiscreteTap = false),
-                buttonHubTriggered = manualOverlayOverride || com.assistant.hub.ButtonHubCoordinator.isManualGkArmed(),
-                bypassOverFinger = manualOverlayOverride
-            )
-
-            if (ContributionRegistry.offer(reflexRequest)) {
-                com.assistant.SmartAssistMetrics.recordGoalkeeperShadow(
-                    reflexRequest,
-                    "phase-101 goalkeeper reflex submitted unchanged as shadow-observed emergency gesture"
-                )
-                lastGkLayerTimestamp = now
-                lastDefensiveAction = DefensiveAction.REFLEX
-                com.assistant.diagnostic.RuntimeLogger.log("GK_LAYER close-range reflex pulse bus-enqueued actionId=${reflexRequest.actionId}", "GOALKEEPER")
-                return true
-            }
-        }
-
+        // Disabled bogus phase=101 left-joystick six-yard swipe: eFootball Mobile's
+        // goalkeeper is AI-controlled except for Slot 4 Rush Out (phase=100 above), so
+        // swiping the left joystick hijacks the outfield defender instead of the keeper.
         return false
     }
 
@@ -379,7 +347,7 @@ object OmnipotentGoalkeeperEngine {
                 }
                 if (bestOppDist == Float.MAX_VALUE) return@run false
                 val dangerZone = if (width > height) {
-                    val nearFrac = if (GoalkeeperRuntimeState.aggressiveMode) 0.45f else 0.30f
+                    val nearFrac = if (GoalkeeperRuntimeState.aggressiveMode) 0.26f else 0.22f
                     sceneNow.trackedBallX < width * nearFrac || sceneNow.trackedBallX > width * (1f - nearFrac)
                 } else {
                     sceneNow.trackedBallY > height * if (GoalkeeperRuntimeState.aggressiveMode) 0.55f else 0.7f
@@ -507,7 +475,7 @@ object OmnipotentGoalkeeperEngine {
             val nowScanLog = System.currentTimeMillis()
             val shouldLogScan = fused.isShot || keeperGoalBoundScan.goalBound ||
                 saveDecision == DetectionConfidenceEngine.SaveDecision.SAVE ||
-                (nowScanLog - lastZoneScanLogMs >= 1_000L)
+                (nowScanLog - lastZoneScanLogMs >= 4_000L)
             if (shouldLogScan) {
                 lastZoneScanLogMs = nowScanLog
                 com.assistant.diagnostic.RuntimeLogger.log(
@@ -728,9 +696,13 @@ object OmnipotentGoalkeeperEngine {
                 }
 
                 if (recoveryTarget != lastRecoveryTarget) {
-                    com.assistant.diagnostic.RuntimeLogger.log(
-                        "GK_RECOVERY target=" + recoveryTarget + "(RecoveryPredictionEngine)",
-                        "GOALKEEPER")
+                    val nowRecLog = System.currentTimeMillis()
+                    if (nowRecLog - lastRecoveryLogMs >= 3_000L) {
+                        lastRecoveryLogMs = nowRecLog
+                        com.assistant.diagnostic.RuntimeLogger.log(
+                            "GK_RECOVERY target=" + recoveryTarget + "(RecoveryPredictionEngine)",
+                            "GOALKEEPER")
+                    }
                 }
 
                 val action = GoalkeeperActionRouter.route(decision)
@@ -852,10 +824,13 @@ object OmnipotentGoalkeeperEngine {
                     GoalkeeperAction.RUSH_OUT -> hasRealGk
                     else -> hasRealGk || strongBlindShot
                 }
-                val strictGkBlocked = com.assistant.hub.ButtonHubCoordinator.strictButtonHubOnly &&
-                    !com.assistant.hub.ButtonHubCoordinator.isManualGkArmed()
+                // eFootball Mobile's goalkeeper is AI-controlled except for Slot 4 Rush Out
+                // (handled cleanly by processGoalkeeperDefensiveLayer phase=100 above).
+                // GoalkeeperExecutionEngine anchors dive/jump/reach/recover strokes to the left
+                // joystick, which hijacks the outfield defender — keep telemetry live, but gate
+                // trajectory joystick dispatch strictly on explicit Manual GK overlay press.
                 val manualGkArmed = com.assistant.hub.ButtonHubCoordinator.isManualGkArmed()
-                val finalAction = if (!strictGkBlocked && gkEvidenceOk && (!fingerDown || manualGkArmed)) rawFinalAction else GoalkeeperAction.TRACK
+                val finalAction = if (manualGkArmed && gkEvidenceOk) rawFinalAction else GoalkeeperAction.TRACK
 
                 when {
                     finalAction == GoalkeeperAction.BLOCK_LEFT || finalAction == GoalkeeperAction.BLOCK_RIGHT ->

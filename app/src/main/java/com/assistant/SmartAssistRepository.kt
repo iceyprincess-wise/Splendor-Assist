@@ -17,6 +17,7 @@ class SmartAssistRepository(context: Context) {
         private const val KEY_AUTHORITY = "authority"
         private const val KEY_ASSIST_MODE = "assist_mode"
         private const val KEY_VISUAL_HUD_OVERLAY = "visual_hud_overlay"
+        private const val KEY_MIGRATED_HUD_OFF_V398 = "migrated_hud_off_v398"
         
         // Static accessor for controllers that need it
         private var instance: SmartAssistRepository? = null
@@ -33,6 +34,10 @@ class SmartAssistRepository(context: Context) {
         internal fun setAssistModeForTest(mode: AssistMode) {
             staticState = staticState.copy(configuration = staticState.configuration.copy(assistMode = mode))
             applyModeSideEffects(mode)
+        }
+
+        internal fun setVisualHudOverlayForTest(enabled: Boolean) {
+            staticState = staticState.copy(configuration = staticState.configuration.copy(visualHudOverlayEnabled = enabled))
         }
 
         private fun applyModeSideEffects(mode: AssistMode) {
@@ -92,6 +97,16 @@ class SmartAssistRepository(context: Context) {
     }
     
     private fun loadState(): SmartAssistState {
+        val migratedHudOff = prefs.getBoolean(KEY_MIGRATED_HUD_OFF_V398, false)
+        val visualHudDefault = if (!migratedHudOff) {
+            prefs.edit()
+                .putBoolean(KEY_VISUAL_HUD_OVERLAY, false)
+                .putBoolean(KEY_MIGRATED_HUD_OFF_V398, true)
+                .apply()
+            false
+        } else {
+            prefs.getBoolean(KEY_VISUAL_HUD_OVERLAY, false)
+        }
         return SmartAssistState(
             enabled = prefs.getBoolean(KEY_ENABLED, true),
             panicMode = false, // Never restore stale panic state across sessions
@@ -106,7 +121,7 @@ class SmartAssistRepository(context: Context) {
                 panicThreshold = prefs.getInt(KEY_PANIC_THRESHOLD, 80).coerceIn(0, 100),
                 authority = prefs.getInt(KEY_AUTHORITY, 100).coerceIn(0, 100),
                 assistMode = AssistMode.fromStored(prefs.getString(KEY_ASSIST_MODE, AssistMode.REACTIVE_ASSIST.name)),
-                visualHudOverlayEnabled = prefs.getBoolean(KEY_VISUAL_HUD_OVERLAY, true)
+                visualHudOverlayEnabled = visualHudDefault
             )
         )
     }

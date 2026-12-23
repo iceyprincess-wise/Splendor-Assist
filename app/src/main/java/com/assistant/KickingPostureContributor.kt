@@ -198,6 +198,9 @@ object KickingPostureContributor : GameplayContributor {
             )
         }
 
+        if (!isShot && SmartAssistRepository.assistMode() == AssistMode.REACTIVE_ASSIST) {
+            return null
+        }
         val action = if (isShot) ActionClass.SHOT else ActionClass.PASS
         val authority = (1f - result.balanceScore).coerceIn(0.3f, 0.85f)
         val outX = if (isShot) result.correctedX.coerceIn(frame.goalLeftX, frame.goalRightX) else result.correctedX

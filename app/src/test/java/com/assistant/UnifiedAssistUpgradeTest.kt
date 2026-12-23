@@ -1,14 +1,19 @@
 package com.assistant
 
 import com.assistant.execution.CentralExecutionBus
+import com.assistant.execution.ContributionRegistry
 import com.assistant.execution.GestureBudgetGate
 import com.assistant.execution.HybridExecutionTerminal
 import com.assistant.execution.UiExecutionGate
 import com.assistant.hub.ButtonHubCoordinator
 import com.assistant.hub.TacticalHudCueBuilder
+import com.assistant.hub.TacticalHudStabilizer
 import com.assistant.hub.VisionSurroundingsAnalyzer
 import com.assistant.overlay.interceptor.GoalMouthGeometry
+import com.assistant.overlay.interceptor.OmnipotentGoalkeeperEngine
+import com.assistant.overlay.repository.GoalkeeperRuntimeState
 import com.assistant.runtime.ActionClass
+import com.assistant.runtime.EngineContribution
 import com.assistant.runtime.GameplayEngineRegistry
 import com.assistant.runtime.RuntimeEntity
 import com.assistant.runtime.RuntimeFrame
@@ -29,7 +34,8 @@ import org.junit.Test
  *  - Phase 2: AssistMode switching, 5-Domain Reactive filter, restored V5 AgilityContributor
  *  - Phase 3: API 26+ ContinuousJoystickStrokeController, API 29+ OS thermal FPS step-down
  *  - Phase 4: Landscape OffsideRiskEstimationEngine (+/-1), Landscape GoalMouthGeometry,
- *             and Read-Only TacticalHudCueBuilder with Radar/Top-HUD exclusion invariants
+ *             Read-Only TacticalHudCueBuilder, and TacticalHudStabilizer
+ *  - v398 Fixes: ConAIEngine MOVE un-starving, GK rush cooldown & zero fake joystick dives
  */
 class UnifiedAssistUpgradeTest {
 
@@ -48,7 +54,12 @@ class UnifiedAssistUpgradeTest {
         MemoryCaptureGateEngine.resetForTest()
         GameCoexistenceGovernor.onOsThermalStatusChanged(0)
         SmartAssistRepository.setEnabledForTest(true)
+        SmartAssistRepository.setVisualHudOverlayForTest(false)
         SmartAssistRepository.setAssistModeForTest(AssistMode.REACTIVE_ASSIST)
+        OmnipotentGoalkeeperEngine.resetCooldownForTest()
+        OmnipotentGoalkeeperEngine.foregroundProvider = { true }
+        GoalkeeperRuntimeState.enabled = true
+        ContributionRegistry.drainBest()
         ButtonHubCoordinator.reset()
         GestureBudgetGate.reset()
         HybridExecutionTerminal.resetDedupForTest()
@@ -66,7 +77,11 @@ class UnifiedAssistUpgradeTest {
         MemoryCaptureGateEngine.resetForTest()
         GameCoexistenceGovernor.onOsThermalStatusChanged(0)
         SmartAssistRepository.setEnabledForTest(true)
+        SmartAssistRepository.setVisualHudOverlayForTest(false)
         SmartAssistRepository.setAssistModeForTest(AssistMode.REACTIVE_ASSIST)
+        OmnipotentGoalkeeperEngine.resetCooldownForTest()
+        OmnipotentGoalkeeperEngine.foregroundProvider = { VisionTrust.isGameForeground() }
+        ContributionRegistry.drainBest()
         ButtonHubCoordinator.reset()
         CentralExecutionBus.clearPending()
         CentralExecutionBus.stop("unified-test-teardown")
@@ -88,10 +103,12 @@ class UnifiedAssistUpgradeTest {
         SmartAssistRepository.setAssistModeForTest(AssistMode.BUTTON_HUB)
         assertTrue(ButtonHubCoordinator.strictButtonHubOnly)
         assertTrue(ButtonHubCoordinator.overlayPadsEnabled)
+        assertFalse(SmartAssistRepository.visualHudOverlayEnabled())
 
         SmartAssistRepository.setAssistModeForTest(AssistMode.REACTIVE_ASSIST)
         assertFalse(ButtonHubCoordinator.strictButtonHubOnly)
         assertFalse(ButtonHubCoordinator.overlayPadsEnabled)
+        assertFalse(SmartAssistRepository.visualHudOverlayEnabled())
 
         SmartAssistRepository.setAssistModeForTest(AssistMode.VISUAL_HUD_ONLY)
         assertFalse(ButtonHubCoordinator.strictButtonHubOnly)
@@ -115,8 +132,13 @@ class UnifiedAssistUpgradeTest {
         assertTrue("MagneticFeet" in core)
         assertTrue("Passing" in core)
         assertTrue("Shot" in core)
+        assertTrue("KickingPosture" in core)
         assertTrue("OurInterception" in core)
-        assertTrue("ThreatPriority" in core)
+        assertTrue("InstantIntercept" in core)
+        assertTrue("LegGapBlocker" in core)
+        assertFalse("ThreatPriority" in core)
+        assertFalse("PanicSave" in core)
+        assertFalse("SharpTouchTiming" in core)
         assertFalse("PhysicalBarge" in core)
         assertFalse("BodyWeightPress" in core)
         assertFalse("DREADNOUGHT_BUMPER" in core)
@@ -382,6 +404,166 @@ class UnifiedAssistUpgradeTest {
         assertNotNull(defendHud.cutbackThreat)
         assertNotNull(defendHud.goalCue)
         assertTrue(defendHud.goalCue!!.isGkRushAlert)
+    }
+
+    // ---- v398: HUD stabilizer, ConAI MOVE un-starving, GK rush cooldown ----
+
+    @Test
+    fun tacticalHudStabilizerPreventsPhaseFlipFlashingAndSmoothsPositions() {
+        val stabilizer = TacticalHudStabilizer(
+            phaseFlipConfirmFrames = 4,
+            cueHoldMs = 450L,
+            emaAlpha = 0.25f,
+            snapThreshold = 0.28f,
+            hideConfirmTicks = 6
+        )
+
+        val atk1 = TacticalHudCueBuilder.TacticalHudFrame(
+            active = true,
+            passLane = TacticalHudCueBuilder.LineCue(0.40f, 0.50f, 0.60f, 0.50f),
+            offsideLineNormX = 0.70f
+        )
+        val defFrame = TacticalHudCueBuilder.TacticalHudFrame(
+            active = true,
+            cutbackThreat = TacticalHudCueBuilder.LineCue(0.20f, 0.45f, 0.12f, 0.50f),
+            goalCue = TacticalHudCueBuilder.GoalCue(0.08f, 0.50f, isGkRushAlert = true)
+        )
+
+        // Lock attacking phase on frame 1
+        val s1 = stabilizer.update(atk1, nowMs = 1000L)
+        assertNotNull(s1.passLane)
+        assertNull(s1.cutbackThreat)
+
+        // 1-3 transient defending frames must NOT flip cues
+        for (i in 1..3) {
+            val held = stabilizer.update(defFrame, nowMs = 1000L + i * 90L)
+            assertNotNull("Attack cue must persist during transient flip #$i", held.passLane)
+            assertNull("Defend cue must not flash during transient flip #$i", held.cutbackThreat)
+        }
+
+        // 4th consecutive defending frame flips cleanly
+        val flipped = stabilizer.update(defFrame, nowMs = 1360L)
+        assertNull(flipped.passLane)
+        assertNotNull(flipped.cutbackThreat)
+
+        // Persistence holds across a brief empty vision frame within 450 ms, then expires after 450 ms
+        val heldEmpty = stabilizer.update(TacticalHudCueBuilder.TacticalHudFrame(), nowMs = 1560L)
+        assertNotNull(heldEmpty.cutbackThreat)
+        val expiredEmpty = stabilizer.update(TacticalHudCueBuilder.TacticalHudFrame(), nowMs = 1900L)
+        assertNull(expiredEmpty.cutbackThreat)
+
+        // EMA smoothing blends small positional updates instead of snapping
+        stabilizer.reset()
+        val base = stabilizer.update(
+            TacticalHudCueBuilder.TacticalHudFrame(active = true, offsideLineNormX = 0.60f),
+            nowMs = 2000L
+        )
+        assertEquals(0.60f, base.offsideLineNormX!!, 0.001f)
+        val smoothed = stabilizer.update(
+            TacticalHudCueBuilder.TacticalHudFrame(active = true, offsideLineNormX = 0.68f),
+            nowMs = 2090L
+        )
+        assertEquals(0.62f, smoothed.offsideLineNormX!!, 0.002f)
+
+        // Visibility debounce holds across 5 transient off-pitch ticks, hides on 6th, hides immediately on hardHide
+        assertTrue(stabilizer.stabilizeVisibility(rawVisible = true, hardHide = false))
+        for (i in 1..5) {
+            assertTrue("Must remain visible on transient off-pitch tick #$i", stabilizer.stabilizeVisibility(rawVisible = false, hardHide = false))
+        }
+        assertFalse(stabilizer.stabilizeVisibility(rawVisible = false, hardHide = false))
+        assertTrue(stabilizer.stabilizeVisibility(rawVisible = true, hardHide = false))
+        assertFalse(stabilizer.stabilizeVisibility(rawVisible = true, hardHide = true))
+    }
+
+    @Test
+    fun conAiLetsMagneticFeetAndAgilityMoveBeatLowConvictionAttackAndBlocksOffBallDefend() {
+        val frame = sampleLandscapeAttackingFrame()
+        val moveControl = EngineContribution("MagneticFeet", ActionClass.MOVE, 260f, 108f, authority = 0.72f, confidence = 0.90f, durationHintMs = 70L)
+        val offBallDefend = EngineContribution("ThreatPriority", ActionClass.DEFEND, 240f, 108f, authority = 0.99f, confidence = 0.99f, durationHintMs = 70L)
+        val lowPass = EngineContribution("Passing", ActionClass.PASS, 350f, 92f, authority = 0.65f, confidence = 0.90f, durationHintMs = 60L)
+        val highPass = EngineContribution("Passing", ActionClass.PASS, 350f, 92f, authority = 0.92f, confidence = 0.95f, durationHintMs = 60L)
+        val agilityEvade = EngineContribution("Agility", ActionClass.EVADE, 270f, 84f, authority = 0.85f, confidence = 0.92f, durationHintMs = 80L)
+        val highShot = EngineContribution("Shot", ActionClass.SHOT, 455f, 92f, authority = 0.84f, confidence = 0.95f, durationHintMs = 70L)
+
+        // Off-ball DEFEND must NEVER override hasBall control
+        val vsDefend = ConAIEngine.arbitrate(frame, listOf(offBallDefend, moveControl), netHold = false)
+        assertEquals("MagneticFeet", vsDefend!!.engine)
+
+        // Routine PASS (<0.82 authority) must NOT starve MagneticFeet/Agility MOVE
+        val vsLowPass = ConAIEngine.arbitrate(frame, listOf(lowPass, moveControl), netHold = false)
+        assertEquals("MagneticFeet", vsLowPass!!.engine)
+
+        // High-conviction PASS (>=0.82 and higher score) may override MOVE
+        val vsHighPass = ConAIEngine.arbitrate(frame, listOf(highPass, moveControl), netHold = false)
+        assertEquals("Passing", vsHighPass!!.engine)
+
+        // Urgent Agility EVADE always wins
+        val vsEvade = ConAIEngine.arbitrate(frame, listOf(moveControl, agilityEvade, highPass), netHold = false)
+        assertEquals("Agility", vsEvade!!.engine)
+
+        // High-conviction SHOT (>=0.78) wins over MOVE
+        val vsShot = ConAIEngine.arbitrate(frame, listOf(moveControl, highShot), netHold = false)
+        assertEquals("Shot", vsShot!!.engine)
+    }
+
+    @Test
+    fun goalkeeperEngineEnforcesRushCooldownAndBlocksFakeJoystickDives() {
+        SmartAssistRepository.setAssistModeForTest(AssistMode.REACTIVE_ASSIST)
+        GoalkeeperRuntimeState.enabled = true
+        OmnipotentGoalkeeperEngine.resetCooldownForTest()
+        CentralExecutionBus.clearPending()
+
+        // First genuine 1v1 breakaway enqueues Slot 4 Rush Out (phase=100) directly onto CentralExecutionBus
+        val first = OmnipotentGoalkeeperEngine.processGoalkeeperDefensiveLayer(
+            ballX = 95f, ballY = 108f,
+            gkX = 40f, gkY = 108f,
+            nearestAttackerX = 92f, nearestAttackerY = 108f,
+            pressureButtonX = 434f, pressureButtonY = 179f,
+            joystickX = 87f, joystickY = 155f,
+            screenWidth = 480f, screenHeight = 216f,
+            isBallInDangerZone = true,
+            isGkDetected = true
+        )
+        assertTrue(first)
+        val offered = CentralExecutionBus.consume()
+        assertNotNull(offered)
+        assertEquals(100, offered!!.phase)
+        CentralExecutionBus.complete(offered.actionId)
+
+        // Second immediate call inside 1,800 ms cooldown must be suppressed
+        val second = OmnipotentGoalkeeperEngine.processGoalkeeperDefensiveLayer(
+            ballX = 95f, ballY = 108f,
+            gkX = 40f, gkY = 108f,
+            nearestAttackerX = 92f, nearestAttackerY = 108f,
+            pressureButtonX = 434f, pressureButtonY = 179f,
+            joystickX = 87f, joystickY = 155f,
+            screenWidth = 480f, screenHeight = 216f,
+            isBallInDangerZone = true,
+            isGkDetected = true
+        )
+        assertFalse(second)
+        assertNull(CentralExecutionBus.consume())
+
+        // Even inside six-yard box after cooldown reset, only phase=100 may ever be emitted (never phase=101 joystick swipe)
+        OmnipotentGoalkeeperEngine.resetCooldownForTest()
+        CentralExecutionBus.clearPending()
+        val farFromRush = OmnipotentGoalkeeperEngine.processGoalkeeperDefensiveLayer(
+            ballX = 60f, ballY = 108f,
+            gkX = 35f, gkY = 108f,
+            nearestAttackerX = 60f, nearestAttackerY = 108f,
+            pressureButtonX = 434f, pressureButtonY = 179f,
+            joystickX = 87f, joystickY = 155f,
+            screenWidth = 480f, screenHeight = 216f,
+            isBallInDangerZone = true,
+            isGkDetected = true
+        )
+        val nextOffered = CentralExecutionBus.consume()
+        assertTrue("Only phase=100 Slot 4 rush may ever be emitted, never phase=101 joystick swipe",
+            nextOffered == null || nextOffered.phase == 100)
+        if (farFromRush) {
+            assertEquals(100, nextOffered!!.phase)
+            CentralExecutionBus.complete(nextOffered.actionId)
+        }
     }
 
     // ---- Helpers ----

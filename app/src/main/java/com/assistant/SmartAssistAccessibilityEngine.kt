@@ -76,6 +76,43 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
     @Volatile var continuousJoystickStrokesEnabled: Boolean = true
     private val joystickStrokeController = ContinuousJoystickStrokeController()
     @Volatile private var activeContinuedStroke: GestureDescription.StrokeDescription? = null
+    @Volatile private var lastContinuedEndX: Float = 0f
+    @Volatile private var lastContinuedEndY: Float = 0f
+    private val continuedReleaseRunnable = Runnable {
+        releaseDanglingContinuedStroke()
+    }
+
+    private fun cancelContinuedReleaseTimer() {
+        if (::busHandler.isInitialized) {
+            try { busHandler.removeCallbacks(continuedReleaseRunnable) } catch (_: Throwable) { }
+        }
+    }
+
+    private fun scheduleContinuedReleaseTimer() {
+        if (!::busHandler.isInitialized) return
+        try {
+            busHandler.removeCallbacks(continuedReleaseRunnable)
+            busHandler.postDelayed(continuedReleaseRunnable, 45L)
+        } catch (_: Throwable) { }
+    }
+
+    private fun releaseDanglingContinuedStroke() {
+        val prev = activeContinuedStroke ?: return
+        activeContinuedStroke = null
+        joystickStrokeController.reset()
+        try {
+            if (isDispatching) return
+            if (com.assistant.execution.UiExecutionGate.blocked() || !VisionTrust.isGameForeground()) return
+            val releasePath = Path().apply {
+                moveTo(lastContinuedEndX, lastContinuedEndY)
+                lineTo(lastContinuedEndX, lastContinuedEndY)
+            }
+            val finishStroke = prev.continueStroke(releasePath, 0L, 16L, false)
+            val finishGesture = GestureDescription.Builder().addStroke(finishStroke).build()
+            dispatchGesture(finishGesture, null, null)
+        } catch (_: Throwable) { }
+    }
+
     @Synchronized private fun completeDispatch(actionId: String) {
         if (currentActionId == actionId) releaseDispatch()
     }
@@ -104,11 +141,10 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
     }
 
     /**
-     * Builds an authoritative ramp-and-hold path:
-     * Android's GestureDescription interpolates along path arc-length at constant speed.
-     * Adding a compact terminal micro-dwell at the deflected rim/button makes the stroke
-     * reach full deflection in the first ~35% of the gesture and HOLD at full deflection
-     * across the remaining ~65% so 20-30 FPS eFootball reliably registers movement & gauge fill.
+     * Builds a clean, collinear ramp-and-hold path with zero perpendicular wobble:
+     * Android's GestureDescription interpolates at constant arc-length speed. Moving straight
+     * to the target rim/button followed by a tiny collinear terminal settle keeps the exact
+     * intended animation angle so eFootball triggers crisp, noise-free built-in animations.
      */
     private fun generatePrecisionPath(startX: Float, startY: Float, endX: Float, endY: Float, screenWidth: Float = 0f, screenHeight: Float = 0f): Path {
         val path = Path()
@@ -134,20 +170,11 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
             val dy = safeEndY - safeStartY
             val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
             if (dist >= 6f) {
-                // Perpendicular unit micro-oscillation (~1.5px radius) with total dwell arc-length
-                // ~= 1.6x ramp distance so ~62% of stroke time holds squarely at full deflection.
-                val px = -dy / dist
-                val py = dx / dist
-                val wobble = 1.5f
-                val holdAx = clampX(safeEndX + px * wobble)
-                val holdAy = clampY(safeEndY + py * wobble)
-                val holdBx = clampX(safeEndX - px * wobble)
-                val holdBy = clampY(safeEndY - py * wobble)
-                val loops = ((dist * 1.6f) / (wobble * 4f)).toInt().coerceIn(3, 24)
-                for (i in 0 until loops) {
-                    path.lineTo(holdAx, holdAy)
-                    path.lineTo(holdBx, holdBy)
-                }
+                val ux = dx / dist
+                val uy = dy / dist
+                val settleX = clampX(safeEndX + ux * 0.8f)
+                val settleY = clampY(safeEndY + uy * 0.8f)
+                path.lineTo(settleX, settleY)
                 path.lineTo(safeEndX, safeEndY)
             }
         }
@@ -268,6 +295,11 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
             val screenH = com.assistant.vision.CameraProfile.sourceHeight.toFloat()
             val syncedDuration = clampDispatchDuration(request.duration)
 
+            cancelContinuedReleaseTimer()
+            val nextQueuedAction = CentralExecutionBus.peekActionClass()
+            val nextIsContinuous = joystickStrokeController.isContinuousCandidate(nextQueuedAction)
+            val allowContinued = continuousJoystickStrokesEnabled &&
+                (activeContinuedStroke != null || nextIsContinuous)
             val plan = joystickStrokeController.planNext(
                 actionClass = request.actionClass,
                 startX = screenStartX,
@@ -275,7 +307,7 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
                 endX = screenEndX,
                 endY = screenEndY,
                 nowMs = System.currentTimeMillis(),
-                enabled = continuousJoystickStrokesEnabled
+                enabled = allowContinued
             )
             val stroke: GestureDescription.StrokeDescription = when (plan.kind) {
                 ContinuousJoystickStrokeController.StrokePlanKind.CONTINUE_CHAIN,
@@ -299,7 +331,13 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
                     GestureDescription.StrokeDescription(oneShotPath, 0L, syncedDuration)
                 }
             }
-            activeContinuedStroke = if (plan.willContinue) stroke else null
+            if (plan.willContinue) {
+                activeContinuedStroke = stroke
+                lastContinuedEndX = plan.toX
+                lastContinuedEndY = plan.toY
+            } else {
+                activeContinuedStroke = null
+            }
 
             val gesture = GestureDescription.Builder()
                 .addStroke(stroke)
@@ -320,10 +358,14 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
                 object : GestureResultCallback() {
                     override fun onCompleted(gestureDescription: GestureDescription?) {
                         RuntimeLogger.log("Direct dispatch gesture completed actionId=${request.actionId}", "SMART_ASSIST")
+                        if (plan.willContinue && activeContinuedStroke != null) {
+                            scheduleContinuedReleaseTimer()
+                        }
                         completeDispatch(request.actionId)
                     }
 
                     override fun onCancelled(gestureDescription: GestureDescription?) {
+                        cancelContinuedReleaseTimer()
                         activeContinuedStroke = null
                         joystickStrokeController.reset()
                         RuntimeLogger.log("Direct dispatch gesture cancelled actionId=${request.actionId}", "SMART_ASSIST")
@@ -341,6 +383,7 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
             )
 
             if (!accepted) {
+                cancelContinuedReleaseTimer()
                 activeContinuedStroke = null
                 joystickStrokeController.reset()
                 lastRejectReason = GestureExecutionAuthority.lastRejectReason
@@ -353,6 +396,7 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
 
             accepted
         } catch (t: Throwable) {
+            cancelContinuedReleaseTimer()
             activeContinuedStroke = null
             joystickStrokeController.reset()
             cancelTracking(request.actionId, "exception")
@@ -618,6 +662,10 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
                     UserTouchState.setTouching(true)
                     PhysicalTouchState.onAccessibilityTouch(true, nowMs)
                     RuntimeDecisionLoop.invalidateGestureEnvelopeOnManualTouch()
+                    CentralExecutionBus.clearPending()
+                    cancelContinuedReleaseTimer()
+                    activeContinuedStroke = null
+                    joystickStrokeController.reset()
                 }
                 RuntimeLogger.log("TOUCH_MASK_DIAG type=TOUCH_INTERACTION_START a11yEchoActive=${TouchSourceDiscriminator.isA11yEchoActive(nowMs)} isTouching=${UserTouchState.isTouching()}", "SMART_ASSIST")
             }

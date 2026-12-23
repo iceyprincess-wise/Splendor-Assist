@@ -479,15 +479,30 @@ class MagneticFeetAndInputUpgradeTest {
         assertEquals(30L, adjust.durationHintMs)
         assertTrue("Posture MOVE authority must stay <= 0.72f so Agility V5 leads, got ${adjust.authority}", adjust.authority <= 0.72f)
 
-        // Moderate pass misalignment (requiresAdjustTouch = 0f, user not pressing kick) -> crisp 24ms PASS (not 60ms!)
+        // Moderate pass misalignment (requiresAdjustTouch = 0f, user not pressing kick):
+        // - In REACTIVE_ASSIST: suppressed (null) to avoid unsolicited PASS taps.
+        // - In BUTTON_HUB: crisp 24ms PASS (not 60ms!).
         val moderateOut = floatArrayOf(310f, 138f, 0.55f, 0f)
-        val kick = KickingPostureContributor.buildContributionFromNative(
-            frame = frameStationary, carrierId = 7, carrierX = 200f, carrierY = 144f,
-            targetX = 320f, targetY = 144f, isShot = false, kickingBuffer = moderateOut
-        )
-        assertNotNull(kick)
-        assertEquals(ActionClass.PASS, kick!!.actionClass)
-        assertEquals(24L, kick.durationHintMs)
+        val prevMode = SmartAssistRepository.assistMode()
+        try {
+            SmartAssistRepository.setAssistModeForTest(AssistMode.REACTIVE_ASSIST)
+            assertNull(
+                KickingPostureContributor.buildContributionFromNative(
+                    frame = frameStationary, carrierId = 7, carrierX = 200f, carrierY = 144f,
+                    targetX = 320f, targetY = 144f, isShot = false, kickingBuffer = moderateOut
+                )
+            )
+            SmartAssistRepository.setAssistModeForTest(AssistMode.BUTTON_HUB)
+            val kick = KickingPostureContributor.buildContributionFromNative(
+                frame = frameStationary, carrierId = 7, carrierX = 200f, carrierY = 144f,
+                targetX = 320f, targetY = 144f, isShot = false, kickingBuffer = moderateOut
+            )
+            assertNotNull(kick)
+            assertEquals(ActionClass.PASS, kick!!.actionClass)
+            assertEquals(24L, kick.durationHintMs)
+        } finally {
+            SmartAssistRepository.setAssistModeForTest(prevMode)
+        }
     }
 
     @Test

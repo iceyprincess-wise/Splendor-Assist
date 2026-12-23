@@ -30,11 +30,11 @@ object AppContributorRegistration {
         // Domain 2: Shooting & Posture
         "Shot", "TrueShot", "KickingPosture",
         // Domain 3: Ball Control & Agility (close-control micro-deflections)
-        "MagneticFeet", "MAGNETIC_FEET", "Agility", "SharpTouchTiming",
-        // Domain 4: Defending & Interception (controlled defender)
-        "OurInterception", "InstantIntercept", "LegGapBlocker", "PlayerSwitch",
-        // Domain 5: Goalkeeper (honest threat/rush coverage)
-        "ThreatPriority", "PanicSave"
+        "MagneticFeet", "MAGNETIC_FEET", "Agility",
+        // Domain 4: Defending & Interception (single controlled-defender vector)
+        "OurInterception", "InstantIntercept", "LegGapBlocker", "PlayerSwitch"
+        // Domain 5 (Goalkeeper): handled cleanly by genuine Slot 4 GK Rush Out
+        // (phase=100, 1800ms cooldown) in OmnipotentGoalkeeperEngine — zero joystick hijack.
     )
 
     // HIGH: Completeness invariant - explicit set of expected names

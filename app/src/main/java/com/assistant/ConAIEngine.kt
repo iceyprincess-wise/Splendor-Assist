@@ -142,15 +142,47 @@ object ConAIEngine {
         }
         if (validCandidates.isEmpty()) return null
 
-        val tacticalCandidates = validCandidates.filter {
-            it.actionClass != ActionClass.MOVE && it.actionClass != ActionClass.NONE
-        }
-
-        if (frame.hasBall && tacticalCandidates.isNotEmpty()) {
-            val bestTactical = tacticalCandidates.maxByOrNull { it.weight * it.authority }
-            if (bestTactical != null && bestTactical.authority >= 0.30f) {
+        if (frame.hasBall) {
+            val attackingTacticalCandidates = validCandidates.filter {
+                it.actionClass == ActionClass.EVADE ||
+                    it.actionClass == ActionClass.SHOT ||
+                    it.actionClass == ActionClass.PASS ||
+                    it.actionClass == ActionClass.THROUGH ||
+                    it.actionClass == ActionClass.CROSS
+            }
+            val bestMove = validCandidates
+                .filter { it.actionClass == ActionClass.MOVE }
+                .maxByOrNull { it.weight * it.authority }
+            val bestUrgentTactical = attackingTacticalCandidates
+                .filter {
+                    it.actionClass == ActionClass.EVADE ||
+                        (it.actionClass == ActionClass.SHOT && it.authority >= 0.78f)
+                }
+                .maxByOrNull { it.weight * it.authority }
+            if (bestUrgentTactical != null && bestUrgentTactical.authority >= 0.30f) {
                 metaOverrides.incrementAndGet()
-                return bestTactical
+                return bestUrgentTactical
+            }
+            val bestOtherTactical = attackingTacticalCandidates
+                .filter {
+                    it.actionClass != ActionClass.EVADE &&
+                        !(it.actionClass == ActionClass.SHOT && it.authority >= 0.78f)
+                }
+                .maxByOrNull { it.weight * it.authority }
+            val bestMoveScore = bestMove?.let { it.weight * it.authority } ?: 0f
+            if (bestOtherTactical != null &&
+                bestOtherTactical.authority >= 0.82f &&
+                bestOtherTactical.weight * bestOtherTactical.authority > bestMoveScore
+            ) {
+                metaOverrides.incrementAndGet()
+                return bestOtherTactical
+            }
+            if (bestMove != null) {
+                return bestMove
+            }
+            if (bestOtherTactical != null && bestOtherTactical.authority >= 0.30f) {
+                metaOverrides.incrementAndGet()
+                return bestOtherTactical
             }
         }
 
@@ -230,7 +262,7 @@ object ConAIEngine {
             }
         }
 
-        val hasTactical = tacticalCandidates.isNotEmpty()
+        val hasTactical = validCandidates.any { it.actionClass != ActionClass.MOVE && it.actionClass != ActionClass.NONE }
         return validCandidates.maxByOrNull { c ->
             val scale = if (c.actionClass == ActionClass.MOVE && hasTactical) 0.35f else 1.0f
             c.weight * c.authority * scale

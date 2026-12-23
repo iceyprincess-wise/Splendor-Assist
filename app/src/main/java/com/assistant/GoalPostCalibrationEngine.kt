@@ -150,7 +150,8 @@ object GoalPostCalibrationEngine {
         latestCalibration = effective
         try {
             val now = System.currentTimeMillis()
-            if (now - lastLogMs >= 1000L) {
+            val minLogIntervalMs = if (calibration.valid) 1_000L else 5_000L
+            if (now - lastLogMs >= minLogIntervalMs) {
                 lastLogMs = now
                 RuntimeLogger.log(
                     "GOAL_POSTS width=${String.format(Locale.US, "%.1f", calibration.goalWidth)} " +

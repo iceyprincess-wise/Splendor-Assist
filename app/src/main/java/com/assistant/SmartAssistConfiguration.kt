@@ -7,5 +7,5 @@ data class SmartAssistConfiguration(
     val panicThreshold: Int = 80,
     val authority: Int = 100,
     val assistMode: AssistMode = AssistMode.REACTIVE_ASSIST,
-    val visualHudOverlayEnabled: Boolean = true
+    val visualHudOverlayEnabled: Boolean = false
 )

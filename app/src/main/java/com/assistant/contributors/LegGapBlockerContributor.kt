@@ -27,6 +27,7 @@ object LegGapBlockerContributor : GameplayContributor {
     // DecoyRunContributor (item 17 D2-F01) and BodyWeightPressContributor
     // (item 15).
     @Volatile private var lastClosedReason = ""
+    @Volatile private var lastClosedLogMs = 0L
 
     override fun fastGate(frame: RuntimeFrame): Boolean =
         frame.trusted && !frame.hasBall
@@ -34,14 +35,18 @@ object LegGapBlockerContributor : GameplayContributor {
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || frame.hasBall) return null
         val window = LegGapBlockerEngine.window(frame)
-        // L-6: transition-gated read of closedReason.
+        // L-6: transition-gated + time-throttled read of closedReason.
         if (!window.open && window.closedReason != lastClosedReason) {
-            try {
-                com.assistant.diagnostic.RuntimeLogger.log(
-                    "LEG_GAP closed: ${window.closedReason}",
-                    "LEG_GAP"
-                )
-            } catch (_: Throwable) { }
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastClosedLogMs >= 5_000L) {
+                lastClosedLogMs = nowMs
+                try {
+                    com.assistant.diagnostic.RuntimeLogger.log(
+                        "LEG_GAP closed: ${window.closedReason}",
+                        "LEG_GAP"
+                    )
+                } catch (_: Throwable) { }
+            }
         }
         lastClosedReason = window.closedReason
         if (!window.open) return null

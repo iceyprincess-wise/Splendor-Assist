@@ -48,6 +48,7 @@ class TacticalHudOverlayController(
     private val windowManager: WindowManager
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val stabilizer = TacticalHudStabilizer()
     private var hudView: TacticalHudCanvasView? = null
     @Volatile private var started = false
     @Volatile private var attached = false
@@ -85,6 +86,7 @@ class TacticalHudOverlayController(
 
     fun stop() {
         started = false
+        stabilizer.reset()
         latestCueFrame = TacticalHudCueBuilder.TacticalHudFrame()
         try { OverlaySelfMask.clearPrefix(MASK_PREFIX) } catch (_: Throwable) { }
         mainHandler.post {
@@ -100,7 +102,15 @@ class TacticalHudOverlayController(
     /** Called immediately when the user switches AssistMode or toggles Visual HUD in ModMenu. */
     fun refreshVisibility() {
         if (!started) return
-        val visible = shouldDisplayHud() && latestCueFrame.active
+        val hardHide = isHardHidden()
+        if (hardHide) {
+            stabilizer.reset()
+            latestCueFrame = TacticalHudCueBuilder.TacticalHudFrame()
+        }
+        val visible = stabilizer.stabilizeVisibility(
+            rawVisible = !hardHide && isPitchVisible() && latestCueFrame.active,
+            hardHide = hardHide
+        )
         mainHandler.post {
             val v = hudView ?: return@post
             val desired = if (visible) View.VISIBLE else View.GONE
@@ -120,8 +130,10 @@ class TacticalHudOverlayController(
     /** Called from the vision coroutine right after [com.assistant.FrameAssembler.assemble]. */
     fun onRuntimeFrame(frame: RuntimeFrame?) {
         if (!started) return
-        val allowHud = shouldDisplayHud()
-        if (!allowHud) {
+        val hardHide = isHardHidden()
+        if (hardHide) {
+            stabilizer.stabilizeVisibility(rawVisible = false, hardHide = true)
+            stabilizer.reset()
             if (latestCueFrame.active) {
                 latestCueFrame = TacticalHudCueBuilder.TacticalHudFrame()
                 refreshVisibility()
@@ -132,17 +144,31 @@ class TacticalHudOverlayController(
         if (nowMs - lastDrawPostMs < MIN_REDRAW_INTERVAL_MS) return
         lastDrawPostMs = nowMs
 
-        val cues = try {
+        val allowDraw = stabilizer.stabilizeVisibility(
+            rawVisible = isPitchVisible(),
+            hardHide = false
+        )
+        if (!allowDraw) {
+            if (latestCueFrame.active) {
+                stabilizer.reset()
+                latestCueFrame = TacticalHudCueBuilder.TacticalHudFrame()
+                refreshVisibility()
+            }
+            return
+        }
+
+        val rawCues = try {
             TacticalHudCueBuilder.build(frame)
         } catch (_: Throwable) {
             TacticalHudCueBuilder.TacticalHudFrame()
         }
+        val cues = stabilizer.update(rawCues, nowMs)
         latestCueFrame = cues
 
         mainHandler.post {
             if (!started) return@post
             val v = hudView ?: return@post
-            if (!cues.active || !shouldDisplayHud()) {
+            if (!cues.active || isHardHidden()) {
                 if (v.visibility != View.GONE) {
                     v.visibility = View.GONE
                     v.clearCues()
@@ -158,30 +184,31 @@ class TacticalHudOverlayController(
         }
     }
 
-    private fun shouldDisplayHud(): Boolean {
+    private fun isHardHidden(): Boolean {
         val hudRequested = try {
             SmartAssistRepository.visualHudOverlayEnabled() ||
                 SmartAssistRepository.assistMode() == AssistMode.VISUAL_HUD_ONLY
         } catch (_: Throwable) { false }
-        if (!hudRequested) return false
+        if (!hudRequested) return true
         val inGame = try { VisionTrust.isGameForeground() } catch (_: Throwable) { false }
         val enabled = try { SmartAssistRepository.enabled() } catch (_: Throwable) { false }
         val modOpen = try { OverlayService.isModMenuOpen() } catch (_: Throwable) { false }
         val inSettings = ControlMappingTrainer.uiMode == ControlMappingTrainer.UiMode.SETTINGS
-        if (!inGame || !enabled || modOpen || inSettings) return false
+        if (!inGame || !enabled || modOpen || inSettings) return true
         val screenState = try {
             MatchScreenClassifier.current().state
         } catch (_: Throwable) {
             MatchScreenClassifier.ScreenState.UNKNOWN
         }
-        val hardNonPitch = screenState == MatchScreenClassifier.ScreenState.SETTINGS_CONFIG ||
+        return screenState == MatchScreenClassifier.ScreenState.SETTINGS_CONFIG ||
             screenState == MatchScreenClassifier.ScreenState.PAUSE_OVERLAY ||
             screenState == MatchScreenClassifier.ScreenState.GAME_PLAN ||
             screenState == MatchScreenClassifier.ScreenState.MENU
-        if (hardNonPitch) return false
-        return MatchScreenClassifier.isLiveMatch() ||
-            try { PitchColorModel.current().isPitchFrame } catch (_: Throwable) { false }
     }
+
+    private fun isPitchVisible(): Boolean =
+        MatchScreenClassifier.isLiveMatch() ||
+            try { PitchColorModel.current().isPitchFrame } catch (_: Throwable) { false }
 
     private fun publishSelfMask(viewW: Int, viewH: Int, cues: TacticalHudCueBuilder.TacticalHudFrame) {
         if (viewW <= 0 || viewH <= 0 || !cues.active) {
@@ -252,57 +279,57 @@ class TacticalHudOverlayController(
 
         private val passLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 2.6f * density
+            strokeWidth = 2.1f * density
             strokeCap = Paint.Cap.ROUND
-            color = Color.argb(176, 0, 230, 118)
+            color = Color.argb(132, 0, 230, 118)
         }
         private val throughLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 3.0f * density
+            strokeWidth = 2.3f * density
             strokeCap = Paint.Cap.ROUND
-            color = Color.argb(188, 0, 229, 255)
+            color = Color.argb(140, 0, 229, 255)
         }
         private val pressAmberPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 2.6f * density
+            strokeWidth = 2.0f * density
             strokeCap = Paint.Cap.ROUND
-            color = Color.argb(184, 255, 179, 0)
+            color = Color.argb(136, 255, 179, 0)
         }
         private val pressRedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 3.0f * density
+            strokeWidth = 2.2f * density
             strokeCap = Paint.Cap.ROUND
-            color = Color.argb(198, 255, 82, 82)
+            color = Color.argb(148, 255, 82, 82)
         }
         private val offsidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 1.8f * density
-            color = Color.argb(148, 255, 213, 79)
+            strokeWidth = 1.6f * density
+            color = Color.argb(120, 255, 213, 79)
             pathEffect = DashPathEffect(floatArrayOf(8f * density, 7f * density), 0f)
         }
         private val threatPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 2.6f * density
+            strokeWidth = 2.1f * density
             strokeCap = Paint.Cap.ROUND
-            color = Color.argb(180, 255, 82, 82)
+            color = Color.argb(138, 255, 82, 82)
             pathEffect = DashPathEffect(floatArrayOf(10f * density, 6f * density), 0f)
         }
         private val goalCornerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 2.8f * density
-            color = Color.argb(194, 0, 229, 255)
+            strokeWidth = 2.2f * density
+            color = Color.argb(145, 0, 229, 255)
         }
         private val gkAlertPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 3.2f * density
-            color = Color.argb(208, 255, 109, 0)
+            strokeWidth = 2.4f * density
+            color = Color.argb(150, 255, 109, 0)
         }
         private val gkLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             textAlign = Paint.Align.CENTER
-            textSize = 11f * density
+            textSize = 10.5f * density
             isFakeBoldText = true
-            color = Color.argb(220, 255, 179, 0)
+            color = Color.argb(155, 255, 179, 0)
         }
 
         fun updateCues(cues: TacticalHudCueBuilder.TacticalHudFrame) {
@@ -403,6 +430,6 @@ class TacticalHudOverlayController(
 
     companion object {
         private const val MASK_PREFIX = "tactical_hud"
-        private const val MIN_REDRAW_INTERVAL_MS = 55L
+        private const val MIN_REDRAW_INTERVAL_MS = 90L
     }
 }
