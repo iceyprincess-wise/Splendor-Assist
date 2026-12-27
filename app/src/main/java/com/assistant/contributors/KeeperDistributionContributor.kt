@@ -33,15 +33,20 @@ object KeeperDistributionContributor : GameplayContributor {
         if (decision.kind == KeeperDistributionKind.NONE ||
             decision.kind == KeeperDistributionKind.HOLD
         ) return null
-        return EngineContribution(
-            engine = engineName,
+        val world = frame.worldState ?: com.assistant.ActionPhaseEstimator.deriveStateless(frame)
+        return ActionIntent(
+            intent = ActionIntentType.PASS,
             actionClass = ActionClass.PASS,
-            targetX = decision.targetX.coerceIn(0f, frame.captureWidth),
-            targetY = decision.targetY.coerceIn(0f, frame.captureHeight),
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = 0.65f,
             authority = 0.65f,
-            confidence = frame.confidence,
+            targetX = decision.targetX.coerceIn(0f, world.captureWidth),
+            targetY = decision.targetY.coerceIn(0f, world.captureHeight),
             durationHintMs = if (decision.kind == KeeperDistributionKind.THROW) 40L else 50L,
-            targetEntityId = decision.targetEntityId
-        )
+            targetEntityId = decision.targetEntityId,
+            actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = "gk-distribution-pass"
+        ).toContribution()
     }
 }

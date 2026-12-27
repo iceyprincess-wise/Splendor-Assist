@@ -59,31 +59,28 @@ object AnticipationContributor : GameplayContributor {
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || frame.hasBall) return null
-        if (!frame.captureWidth.isFinite() || !frame.captureHeight.isFinite() ||
-            frame.captureWidth <= 0f || frame.captureHeight <= 0f
+        val world = frame.worldState ?: com.assistant.ActionPhaseEstimator.deriveStateless(frame)
+        if (!world.captureWidth.isFinite() || !world.captureHeight.isFinite() ||
+            world.captureWidth <= 0f || world.captureHeight <= 0f
         ) return null
 
-        // The carrier: nearest opponent to the ball, owning it within
-        // the repo's 60 px possession rule (WingBlock pattern). No
-        // carrier with the ball => no lane to intercept, no drag to
-        // read — the in-flight case belongs to InstantIntercept (F2).
         val carrier = frame.entities.filter { !it.teammate }
             .minByOrNull { e ->
-                (e.x - frame.ballX) * (e.x - frame.ballX) +
-                    (e.y - frame.ballY) * (e.y - frame.ballY)
+                (e.x - world.ball.x) * (e.x - world.ball.x) +
+                    (e.y - world.ball.y) * (e.y - world.ball.y)
             } ?: return null
-        val carrierDist = hypot(carrier.x - frame.ballX, carrier.y - frame.ballY)
+        val carrierDist = hypot(carrier.x - world.ball.x, carrier.y - world.ball.y)
         if (carrierDist > BallOwnershipEngine.MAX_OWNERSHIP_DISTANCE) return null
 
         val teammates = frame.entities.filter { it.teammate }
         if (teammates.isEmpty()) return null
-        val keeperId = if (frame.goalkeeperVisible) {
+        val keeperId = if (world.goal.goalkeeperVisible) {
             val nearestKeeper = teammates.minByOrNull { e ->
-                (e.x - frame.goalkeeperX) * (e.x - frame.goalkeeperX) +
-                    (e.y - frame.goalkeeperY) * (e.y - frame.goalkeeperY)
+                (e.x - world.goal.goalkeeperX) * (e.x - world.goal.goalkeeperX) +
+                    (e.y - world.goal.goalkeeperY) * (e.y - world.goal.goalkeeperY)
             }
             nearestKeeper?.takeIf { e ->
-                hypot(e.x - frame.goalkeeperX, e.y - frame.goalkeeperY) <=
+                hypot(e.x - world.goal.goalkeeperX, e.y - world.goal.goalkeeperY) <=
                     KEEPER_IDENTITY_RADIUS_PX
             }?.id
         } else null
@@ -93,10 +90,10 @@ object AnticipationContributor : GameplayContributor {
         val controlled = frame.defenderId?.let { id -> outfield.firstOrNull { it.id == id } }
             ?: frame.cursorId?.let { id -> outfield.firstOrNull { it.id == id } }
             ?: outfield.minByOrNull { e ->
-                (e.x - frame.ballX) * (e.x - frame.ballX) + (e.y - frame.ballY) * (e.y - frame.ballY)
+                (e.x - world.ball.x) * (e.x - world.ball.x) + (e.y - world.ball.y) * (e.y - world.ball.y)
             } ?: return null
 
-        // F4 cutback cover first — an imminent 1v1 outranks a lane.
+        val phase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN
         val dragged = outfield
             .filter { e ->
                 hypot(e.x - carrier.x, e.y - carrier.y) <=
@@ -107,26 +104,28 @@ object AnticipationContributor : GameplayContributor {
             val cover = CutbackAnticipationEngine.analyze(
                 carrier.velocityXPerSecond, carrier.velocityYPerSecond,
                 dragged, outfield,
-                frame.goalkeeperX, frame.goalkeeperY, frame.goalkeeperVisible,
-                frame.ballX, frame.attackDirection,
-                frame.captureWidth, frame.captureHeight
+                world.goal.goalkeeperX, world.goal.goalkeeperY, world.goal.goalkeeperVisible,
+                world.ball.x, world.attackDirection,
+                world.captureWidth, world.captureHeight
             )
             if (cover != null) {
-                return EngineContribution(
-                    engine = engineName,
+                return ActionIntent(
+                    intent = ActionIntentType.TRACK,
                     actionClass = ActionClass.DEFEND,
+                    sourceEngine = engineName,
+                    confidence = world.confidence,
+                    urgency = 1.0f,
+                    authority = 1.0f,
                     targetX = cover.targetX,
                     targetY = cover.targetY,
-                    authority = 1.0f,
-                    confidence = frame.confidence,
                     durationHintMs = 40L,
-                    targetEntityId = controlled.id
-                )
+                    targetEntityId = controlled.id,
+                    actionPhase = phase,
+                    expectedEffect = "anticipation-cutback-cover"
+                ).toContribution()
             }
         }
 
-        // F3 lane intercept — the controlled defender pre-moves to where
-        // the pass is GOING.
         val receivers = frame.entities.filter { !it.teammate && it.id != carrier.id }
         val carrierSpeed = hypot(carrier.velocityXPerSecond, carrier.velocityYPerSecond)
         val carrierHeading = if (carrierSpeed > 10f) {
@@ -135,24 +134,27 @@ object AnticipationContributor : GameplayContributor {
         val lanes = OpponentPassLaneEngine.analyze(
             carrier.x, carrier.y, receivers, controlled,
             carrierHeadingRadians = carrierHeading,
-            captureWidth = frame.captureWidth
+            captureWidth = world.captureWidth
         )
         val best = lanes.firstOrNull { it.reachable } ?: return null
-        // Nearest gate among outfield players (exclude goalkeeper from lane steal).
         val nearest = outfield.minByOrNull { e ->
             (e.x - best.interceptX) * (e.x - best.interceptX) +
                 (e.y - best.interceptY) * (e.y - best.interceptY)
         }
         if (nearest?.id != controlled.id) return null
-        return EngineContribution(
-            engine = engineName,
+        return ActionIntent(
+            intent = ActionIntentType.INTERCEPT,
             actionClass = ActionClass.DEFEND,
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = 1.0f,
+            authority = 1.0f,
             targetX = best.interceptX,
             targetY = best.interceptY,
-            authority = 1.0f,
-            confidence = frame.confidence,
             durationHintMs = 40L,
-            targetEntityId = controlled.id
-        )
+            targetEntityId = controlled.id,
+            actionPhase = phase,
+            expectedEffect = "anticipation-lane-intercept"
+        ).toContribution()
     }
 }

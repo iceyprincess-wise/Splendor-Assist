@@ -53,14 +53,20 @@ object PanicSaveContributor : GameplayContributor {
         val trimMs = ((pulse?.localDispatchMs ?: 0L) / 25L).coerceIn(0L, 6L)
         val durationMs = (26L - trimMs).coerceIn(20L, 26L)
 
-        return EngineContribution(
-            engine = engineName,
+        val world = frame.worldState ?: com.assistant.ActionPhaseEstimator.deriveStateless(frame)
+        val authority = ((decision.priority / 150f) * fluidMultiplier).coerceIn(0f, 1f)
+        return ActionIntent(
+            intent = ActionIntentType.GK_ACTION,
             actionClass = ActionClass.KEEPER,
-            targetX = frame.ballX.coerceAtLeast(0f),
-            targetY = frame.ballY.coerceAtLeast(0f),
-            authority = ((decision.priority / 150f) * fluidMultiplier).coerceIn(0f, 1f),
-            confidence = frame.confidence,
-            durationHintMs = durationMs
-        )
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = authority,
+            authority = authority,
+            targetX = world.ball.x.coerceAtLeast(0f),
+            targetY = world.ball.y.coerceAtLeast(0f),
+            durationHintMs = durationMs,
+            actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = "gk-panic-save"
+        ).toContribution()
     }
 }

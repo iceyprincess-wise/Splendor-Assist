@@ -26,14 +26,19 @@ object ClearanceContributor : GameplayContributor {
         if (!frame.trusted || !frame.hasBall) return null
         val decision = ClearanceEngine.decide(frame)
         if (!decision.clear) return null
-        return EngineContribution(
-            engine = engineName,
+        val world = frame.worldState ?: com.assistant.ActionPhaseEstimator.deriveStateless(frame)
+        return ActionIntent(
+            intent = ActionIntentType.CLEAR,
             actionClass = ActionClass.SHOT,
-            targetX = decision.targetX.coerceIn(0f, frame.captureWidth),
-            targetY = decision.targetY.coerceIn(0f, frame.captureHeight),
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = 0.80f,
             authority = 0.80f,
-            confidence = frame.confidence,
-            durationHintMs = 35L
-        )
+            targetX = decision.targetX.coerceIn(0f, world.captureWidth),
+            targetY = decision.targetY.coerceIn(0f, world.captureHeight),
+            durationHintMs = 35L,
+            actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = "clearance-upfield"
+        ).toContribution()
     }
 }

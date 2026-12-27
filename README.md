@@ -76,11 +76,12 @@ ActionOutcomeVerifier + EngineExecutionTelemetry (5-stage funnel) + EngineLogger
   - `KickingPostureContributor` + `native_kicking_posture.c` upgraded (proportional ramp `60°→110°+`, `15 px/s` facing noise floor, exact `sqrtf`, atomic `passTarget.valid` eliminating ball-position fallback, bounded `SceneTracker` carrier fallback, `* 20f` fallback cadence, tangential user-intent harmony, truthful 20 FPS duration hints `62L`/`64L`/`68L`, `ActionIntent.toContribution()`).
   - `SmartAssistUltimateCorrectorEngine` thread-local zero-filled buffers with finite guards.
   - `RuntimeDecisionLoop.chooseRequest()` dead double-clamp fixed so `MOVE`/`DEFEND` hints are respected inside valid bounds (`62L..82L`, `68L..88L`).
+  - All **34 registered contributors** (`AppContributorRegistration.EXPECTED_CONTRIBUTOR_COUNT = 34`) migrated onto canonical `FootballWorldState` + `ActionIntent.toContribution()` (unregistered legacy `BodyWeightPressContributor` and `PhysicalBargeContributor` excluded).
+  - `FrameAssembler.fuseKinematicsVelocity(...)` blends tracked `PlayerMotionProducer` kinematics with single-frame projections instead of blindly overwriting them (70/30 steady motion, 40/60 sharp turns, preserving tracked velocity when projection is zero, plus `* 20f` ball re-acquisition fallback).
+  - Live-v399 device log fixes (`P0-1` through `P2-8`): upstream `PerSourceTouchPolicy` authorization check for all non-`bypassOverFinger` `SMART_ASSIST` requests (`no-touch-auth`), upstream `MatchScreenClassifier` non-match-screen gate + tightened 1-frame dark `MENU` exit, 20-FPS `ControlMappingTrainer.baseMs` baselines (`64f..74f`, `130f` for long holds), `GestureBudgetGate.drainReadyIntent()` stale deferred-intent expiry even while `fingerBlocking == true` (`MOVE` interval `110L`), `SmartAssistAccessibilityEngine` `85L` continued-release timer and current `request.actionClass` check, `REACTIVE_ASSIST` routed through `collectForEngines(REACTIVE_5_DOMAIN_ENGINES)`, `GestureExecutionAuthority.emitTouchTrace()` explicit `origin`, and `HybridExecutionTerminal.lastRouteRejectReason()` separating routine budget/dedup drops from `bus-rejected` decision errors.
   - Real 5-stage funnel telemetry wired across `GameplayEngineRegistry`, `RuntimeDecisionLoop`, `SmartAssistAccessibilityEngine`, `ActionOutcomeVerifier`, `EngineStateClassifier`, and `EngineLogger`.
-- **Remaining roadmap waves** (not yet upgraded against `FootballWorldState`):
-  - Remaining individual contributors (MagneticFeet, passing, shooting, midfield, defence, GK) migrating incrementally to `FootballWorldState` + `ActionIntent`.
-  - Replacing `FrameAssembler` single-frame velocity overwrite with full temporal tracking validation.
-  - Real-device eFootball 2027 match validation of gesture acceptance and visual animation response.
+- **Remaining roadmap items**:
+  - Real-device eFootball 2027 match validation of the post-v399 build (verifying reduced `touch-gate`/`match-state`/`AOV-EXPIRED` counts, increased `START_CONTINUED`/`CONTINUE_CHAIN` ratio, and actual on-screen gesture acceptance / animation response).
 
 ## Build, Proof & Test Commands
 

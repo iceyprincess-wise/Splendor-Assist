@@ -106,24 +106,32 @@ object CrossContributor : GameplayContributor {
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || !frame.hasBall) return null
         if (frame.viableLaneCount <= 0) return null
-        if (frame.bestLaneConfidence < 0.30f) return null
+        val world = frame.worldState ?: ActionPhaseEstimator.deriveStateless(frame)
+        if (!world.passTarget.valid) return null
+        if (world.passTarget.bestLaneConfidence < 0.30f) return null
 
-        val strength = (frame.bestLaneConfidence * 100f).toInt().coerceIn(0, 100)
+        val strength = (world.passTarget.bestLaneConfidence * 100f).toInt().coerceIn(0, 100)
         val result = CrossPrecisionEngine.calculate(
-            frame.passTargetX,
-            frame.passTargetY,
+            world.passTarget.targetX,
+            world.passTarget.targetY,
             strength
         )
+        val authority = result.confidence.coerceIn(0f, 1f)
 
-        return EngineContribution(
-            engine = engineName,
+        return com.assistant.runtime.ActionIntent(
+            intent = com.assistant.runtime.ActionIntentType.CROSS,
             actionClass = ActionClass.CROSS,
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = authority,
+            authority = authority,
             targetX = result.crossX.coerceAtLeast(0f),
             targetY = result.crossY.coerceAtLeast(0f),
-            authority = result.confidence.coerceIn(0f, 1f),
-            confidence = frame.confidence,
-            durationHintMs = 45L
-        )
+            durationHintMs = 45L,
+            targetEntityId = world.passTarget.receiverId,
+            actionPhase = world.controlledPlayer?.actionPhase ?: com.assistant.runtime.ActionPhase.UNKNOWN,
+            expectedEffect = "cross-precision-delivery"
+        ).toContribution()
     }
 }
 

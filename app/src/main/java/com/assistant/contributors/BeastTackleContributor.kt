@@ -34,15 +34,20 @@ object BeastTackleContributor : GameplayContributor {
         if (!frame.trusted || frame.hasBall) return null
         val window = BeastTackleEngine.window(frame)
         if (!window.open) return null
-        return EngineContribution(
-            engine = engineName,
+        val world = frame.worldState ?: com.assistant.ActionPhaseEstimator.deriveStateless(frame)
+        return ActionIntent(
+            intent = ActionIntentType.TACKLE,
             actionClass = ActionClass.TACKLE,
-            targetX = frame.ballX.coerceAtLeast(0f),
-            targetY = frame.ballY.coerceAtLeast(0f),
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = 0.90f,
             authority = 0.90f,
-            confidence = frame.confidence,
-            durationHintMs = 20L
-        )
+            targetX = world.ball.x.coerceAtLeast(0f),
+            targetY = world.ball.y.coerceAtLeast(0f),
+            durationHintMs = 20L,
+            actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = "standing-tackle-win-ball"
+        ).toContribution()
     }
 
     override fun reset() {

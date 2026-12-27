@@ -315,12 +315,17 @@ object EngineExecutionTelemetry {
         c.blocked.incrementAndGet()
         c.lastBlockedReason = reason.ifBlank { "unknown" }
         when {
-            reason == "no-touch-move" -> c.blockedNoTouch.incrementAndGet()
+            reason == "no-touch-move" || reason == "no-touch-auth" -> c.blockedNoTouch.incrementAndGet()
             reason == "intent-held" || reason == "user-pass-channel" -> c.blockedIntentHeld.incrementAndGet()
             reason == "intent-opposed" -> c.blockedIntentOpposed.incrementAndGet()
             reason == "reactive-cooldown" -> c.blockedCooldown.incrementAndGet()
             reason == "choose-null" -> c.blockedChooseNull.incrementAndGet()
-            reason == "budget-deferred" || reason == "bus-or-budget-rejected" -> c.blockedBusOrBudget.incrementAndGet()
+            reason == "budget-deferred" ||
+                reason == "budget-finger-down" ||
+                reason == "budget-paced" ||
+                reason == "dedup-drop" ||
+                reason == "bus-rejected" ||
+                reason == "bus-or-budget-rejected" -> c.blockedBusOrBudget.incrementAndGet()
             reason.startsWith("dispatch:") -> c.blockedDispatch.incrementAndGet()
         }
     }

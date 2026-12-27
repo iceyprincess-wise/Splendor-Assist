@@ -92,7 +92,7 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
         if (!::busHandler.isInitialized) return
         try {
             busHandler.removeCallbacks(continuedReleaseRunnable)
-            busHandler.postDelayed(continuedReleaseRunnable, 45L)
+            busHandler.postDelayed(continuedReleaseRunnable, 85L)
         } catch (_: Throwable) { }
     }
 
@@ -296,10 +296,9 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
             val syncedDuration = clampDispatchDuration(request.duration)
 
             cancelContinuedReleaseTimer()
-            val nextQueuedAction = CentralExecutionBus.peekActionClass()
-            val nextIsContinuous = joystickStrokeController.isContinuousCandidate(nextQueuedAction)
+            val currentIsContinuous = joystickStrokeController.isContinuousCandidate(request.actionClass)
             val allowContinued = continuousJoystickStrokesEnabled &&
-                (activeContinuedStroke != null || nextIsContinuous)
+                (activeContinuedStroke != null || currentIsContinuous)
             val plan = joystickStrokeController.planNext(
                 actionClass = request.actionClass,
                 startX = screenStartX,

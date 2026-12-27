@@ -68,40 +68,42 @@ object SecondBallContributor : GameplayContributor {
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || frame.hasBall) return null
-        if (frame.captureWidth <= 0f || frame.captureHeight <= 0f) return null
-        if (!frame.ballX.isFinite() || !frame.ballY.isFinite()) return null
-        val ballSpeed = sqrt(
-            frame.ballVelocityXPerSecond * frame.ballVelocityXPerSecond +
-                frame.ballVelocityYPerSecond * frame.ballVelocityYPerSecond
-        )
+        val world = frame.worldState ?: com.assistant.ActionPhaseEstimator.deriveStateless(frame)
+        if (world.captureWidth <= 0f || world.captureHeight <= 0f) return null
+        if (!world.ball.x.isFinite() || !world.ball.y.isFinite()) return null
+        val ballSpeed = world.ball.speedPxPerSec
         if (!ballSpeed.isFinite() || ballSpeed > LOOSE_BALL_MAX_SPEED_PX_PER_S) return null
         val nearestSq = frame.entities.minOfOrNull { e ->
-            val dx = e.x - frame.ballX
-            val dy = e.y - frame.ballY
+            val dx = e.x - world.ball.x
+            val dy = e.y - world.ball.y
             dx * dx + dy * dy
         } ?: return null
         val maxDist = BallOwnershipEngine.MAX_OWNERSHIP_DISTANCE
         if (nearestSq <= maxDist * maxDist) return null
         val controlled = frame.entities.firstOrNull { it.id == frame.defenderId && it.teammate }
             ?: frame.entities.filter { it.teammate }.minByOrNull { e ->
-                (e.x - frame.ballX) * (e.x - frame.ballX) +
-                    (e.y - frame.ballY) * (e.y - frame.ballY)
+                (e.x - world.ball.x) * (e.x - world.ball.x) +
+                    (e.y - world.ball.y) * (e.y - world.ball.y)
             } ?: return null
         val authority = if (frame.dragOutHeld) {
-            (frame.defenderDensity * 0.9f).coerceIn(0.05f, 0.50f)
+            (world.defenderDensity * 0.9f).coerceIn(0.05f, 0.50f)
         } else {
             0.50f
         }
-        return EngineContribution(
-            engine = engineName,
+        return ActionIntent(
+            intent = ActionIntentType.RECOVER,
             actionClass = ActionClass.DEFEND,
-            targetX = frame.ballX.coerceIn(0f, frame.captureWidth),
-            targetY = frame.ballY.coerceIn(0f, frame.captureHeight),
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = authority,
             authority = authority,
-            confidence = frame.confidence,
+            targetX = world.ball.x.coerceIn(0f, world.captureWidth),
+            targetY = world.ball.y.coerceIn(0f, world.captureHeight),
             durationHintMs = 40L,
             targetEntityId = controlled.id,
-            defenseMode = DefenseMode.PRESS
-        )
+            defenseMode = DefenseMode.PRESS,
+            actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = "second-ball-recovery"
+        ).toContribution()
     }
 }

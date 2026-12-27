@@ -35,30 +35,33 @@ object CrossDeliveryContributor : GameplayContributor {
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || !frame.hasBall) return null
-        if (frame.viableLaneCount <= 0) return null
-        if (frame.bestLaneConfidence < MIN_LANE_CONFIDENCE) return null
-        if (!frame.goalDetected || frame.goalConfidence < MIN_GOAL_CONFIDENCE) return null
-        if (frame.goalWidth <= 1f) return null
+        val world = frame.worldState ?: com.assistant.ActionPhaseEstimator.deriveStateless(frame)
+        val pass = world.passTarget
+        val goal = world.goal
+        if (!pass.valid || pass.viableLaneCount <= 0) return null
+        if (pass.bestLaneConfidence < MIN_LANE_CONFIDENCE) return null
+        if (!goal.detected || goal.confidence < MIN_GOAL_CONFIDENCE) return null
+        if (goal.width <= 1f) return null
 
         // The lane target must land in the box region in front of the goal.
-        val reach = frame.goalWidth * BOX_REACH_GOAL_WIDTHS
+        val reach = goal.width * BOX_REACH_GOAL_WIDTHS
         val targetToGoal = hypot(
-            frame.passTargetX - frame.goalCenterX,
-            frame.passTargetY - frame.goalCenterY
+            pass.targetX - goal.centerX,
+            pass.targetY - goal.centerY
         )
         if (targetToGoal > reach) return null
 
         // Point-blank delivery is a shot's frame, not a cross's.
         val ballTravel = hypot(
-            frame.passTargetX - frame.ballX,
-            frame.passTargetY - frame.ballY
+            pass.targetX - world.ball.x,
+            pass.targetY - world.ball.y
         )
         if (ballTravel < MIN_CROSS_DISTANCE_PX) return null
 
         // Delivering closer to the goal centre is worth more (boxCloseness); zone balance is not an input here.
         val boxCloseness = (1f - targetToGoal / reach).coerceIn(0f, 1f)
         val authority =
-            (0.40f + 0.30f * boxCloseness + 0.20f * frame.bestLaneConfidence)
+            (0.40f + 0.30f * boxCloseness + 0.20f * pass.bestLaneConfidence)
                 .coerceIn(0f, 1f)
 
         // G-H (batch 4): cross-variant selection — low / driven / early /
@@ -68,24 +71,30 @@ object CrossDeliveryContributor : GameplayContributor {
         // type (a viable shooting lane), the frame's own signal.
         val variant = CrossVariantEngine.select(
             frame,
-            frame.passTargetX,
-            frame.passTargetY,
+            pass.targetX,
+            pass.targetY,
             shootingViable = frame.crossType == CrossType.SHOT
         )
-        val finalTargetX = (variant?.targetX ?: frame.passTargetX).coerceAtLeast(0f)
-        val finalTargetY = (variant?.targetY ?: frame.passTargetY).coerceAtLeast(0f)
+        val finalTargetX = (variant?.targetX ?: pass.targetX).coerceAtLeast(0f)
+        val finalTargetY = (variant?.targetY ?: pass.targetY).coerceAtLeast(0f)
         val durationHint = variant?.durationHintMs ?: 50L
+        val confidence = (world.confidence *
+            (0.5f * pass.bestLaneConfidence + 0.5f * goal.confidence))
+            .coerceIn(0f, 1f)
 
-        return EngineContribution(
-            engine = engineName,
+        return ActionIntent(
+            intent = ActionIntentType.CROSS,
             actionClass = ActionClass.CROSS,
+            sourceEngine = engineName,
+            confidence = confidence,
+            urgency = authority,
+            authority = authority,
             targetX = finalTargetX,
             targetY = finalTargetY,
-            authority = authority,
-            confidence = (frame.confidence *
-                (0.5f * frame.bestLaneConfidence + 0.5f * frame.goalConfidence))
-                .coerceIn(0f, 1f),
-            durationHintMs = durationHint
-        )
+            durationHintMs = durationHint,
+            targetEntityId = pass.receiverId,
+            actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = "cross-delivery-variant"
+        ).toContribution()
     }
 }

@@ -116,7 +116,7 @@ object GestureBudgetGate {
             ActionClass.PRESSURE_CALL -> 140L
             ActionClass.DEFEND -> if (request.source == ExecutionSource.INTERCEPTION) 140L else 145L
             ActionClass.EVADE -> 130L
-            ActionClass.MOVE -> 135L
+            ActionClass.MOVE -> 110L
             else -> when (request.source) {
                 ExecutionSource.INTERCEPTION -> 140L
                 ExecutionSource.STUTTER -> 220L
@@ -219,21 +219,31 @@ object GestureBudgetGate {
      * no intent is buffered, or the buffered intent exceeded [DEFERRED_INTENT_TTL_MS].
      */
     fun drainReadyIntent(nowMs: Long = System.currentTimeMillis()): ExecutionRequest? {
-        if (isFingerBlocking(nowMs)) return null
-        val candidate: ExecutionRequest
+        val fingerBlocking = isFingerBlocking(nowMs)
+        var expiredActionId: String? = null
+        val candidate: ExecutionRequest?
         synchronized(lock) {
             val pending = deferredRequest ?: return null
-            deferredRequest = null
             val ageMs = nowMs - deferredAtMs
             if (ageMs < 0L || ageMs > DEFERRED_INTENT_TTL_MS) {
-                AntiLatencyHub.notifyActionCancelled(pending.actionId, "deferred-expired")
-                return null
+                deferredRequest = null
+                deferredValue = 0
+                deferredAtMs = 0L
+                expiredActionId = pending.actionId
+                candidate = null
+            } else if (fingerBlocking) {
+                candidate = null
+            } else {
+                deferredRequest = null
+                deferredValue = 0
+                deferredAtMs = 0L
+                candidate = pending
             }
-            // Refresh createdAtNanos only within bus staleness budget so a crisp 60ms-held
-            // intent isn't falsely stale-dropped on the exact millisecond of finger lift.
-            candidate = pending
         }
-        deferredDrainedCount.incrementAndGet()
+        expiredActionId?.let { AntiLatencyHub.notifyActionCancelled(it, "deferred-expired") }
+        if (candidate != null) {
+            deferredDrainedCount.incrementAndGet()
+        }
         return candidate
     }
 

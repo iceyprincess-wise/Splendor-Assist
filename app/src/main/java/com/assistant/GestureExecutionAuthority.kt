@@ -344,7 +344,16 @@ object GestureExecutionAuthority {
         } catch (_: Throwable) { "matchState=unavailable" }
     }
 
-    private fun emitTouchTrace(actionId: String, seq: Long, state: String, reason: String, backend: String, evidence: String, sourceName: String) {
+    private fun emitTouchTrace(
+        actionId: String,
+        seq: Long,
+        state: String,
+        reason: String,
+        backend: String,
+        evidence: String,
+        sourceName: String,
+        origin: String = lastOrigin
+    ) {
         val now = System.currentTimeMillis()
         if (state == "rejected") {
             if (reason == lastRejectTraceReason && now - lastRejectTraceMs < 1_000L) return
@@ -354,7 +363,7 @@ object GestureExecutionAuthority {
         try {
             RuntimeLogger.log(
                 "TOUCH_TRACE actionId=$actionId seq=$seq state=$state reason=$reason " +
-                "engine=$lastOrigin source=$sourceName " +
+                "engine=$origin source=$sourceName " +
                 "touchOverlap=${PhysicalTouchState.state(now)} touchAuthorizing=${UserTouchState.isUserTouchAuthorizing()} " +
                 "appGestureActive=${TouchSourceDiscriminator.isAppGestureActive(now)} " +
                 "backend=$backend evidence=$evidence " +
@@ -388,7 +397,7 @@ object GestureExecutionAuthority {
             rejected.incrementAndGet()
             lastRejectReason = "strict-button-hub-only"
             notifyRejected(actionIdParam, "strict-button-hub-only")
-            emitTouchTrace(actionId = actionIdParam ?: "none", seq = -1L, state = "rejected", reason = "strict-button-hub-only", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
+            emitTouchTrace(actionId = actionIdParam ?: "none", seq = -1L, state = "rejected", reason = "strict-button-hub-only", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name, origin = origin)
             return false
         }
         if (!com.assistant.VisionTrust.isExecutionPackageAllowed()) {
@@ -396,7 +405,7 @@ object GestureExecutionAuthority {
             rejectedPackageDeny.incrementAndGet()
             lastRejectReason = "package-deny"
             notifyRejected(actionIdParam, "package-deny")
-            emitTouchTrace(actionId = actionIdParam ?: "none", seq = -1L, state = "rejected", reason = "package-deny", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
+            emitTouchTrace(actionId = actionIdParam ?: "none", seq = -1L, state = "rejected", reason = "package-deny", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name, origin = origin)
             return false
         }
         if (!com.assistant.VisionTrust.isGameForeground()) {
@@ -404,7 +413,7 @@ object GestureExecutionAuthority {
             rejectedGameNotForeground.incrementAndGet()
             lastRejectReason = "game-not-foreground"
             notifyRejected(actionIdParam, "game-not-foreground")
-            emitTouchTrace(actionId = actionIdParam ?: "none", seq = -1L, state = "rejected", reason = "game-not-foreground", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
+            emitTouchTrace(actionId = actionIdParam ?: "none", seq = -1L, state = "rejected", reason = "game-not-foreground", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name, origin = origin)
             return false
         }
         if (isInjectionLocked()) {
@@ -412,7 +421,7 @@ object GestureExecutionAuthority {
             rejectedInjectionLocked.incrementAndGet()
             lastRejectReason = "injection-locked"
             notifyRejected(actionIdParam, "injection-locked")
-            emitTouchTrace(actionId = actionIdParam ?: "none", seq = -1L, state = "rejected", reason = "injection-locked:${injectionLockLeg()}", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
+            emitTouchTrace(actionId = actionIdParam ?: "none", seq = -1L, state = "rejected", reason = "injection-locked:${injectionLockLeg()}", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name, origin = origin)
             return false
         }
         val gateNowMs = System.currentTimeMillis()
@@ -434,7 +443,7 @@ object GestureExecutionAuthority {
             rejectedMatchState.incrementAndGet()
             lastRejectReason = "match-state"
             notifyRejected(actionIdParam, "match-state")
-            emitTouchTrace(actionId = actionIdParam ?: "none", seq = -1L, state = "rejected", reason = "match-state", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name)
+            emitTouchTrace(actionId = actionIdParam ?: "none", seq = -1L, state = "rejected", reason = "match-state", backend = "none", evidence = "none", sourceName = (source ?: ExecutionSource.SMART_ASSIST).name, origin = origin)
             return false
         }
         if (overlayTrainingPitchOk) lastGateDenyReason = null
@@ -455,7 +464,7 @@ object GestureExecutionAuthority {
             rejectedUiGateBlocked.incrementAndGet()
             lastRejectReason = "ui-gate-blocked"
             notifyRejected(actionId, "ui-gate-blocked")
-            emitTouchTrace(actionId, traceSeq, state = "rejected", reason = "ui-gate-blocked", backend = "none", evidence = "none", sourceName = traceSource)
+            emitTouchTrace(actionId, traceSeq, state = "rejected", reason = "ui-gate-blocked", backend = "none", evidence = "none", sourceName = traceSource, origin = origin)
             return false
         }
         if (!DispatcherDesyncGuard.mayDispatch(gateNowMs)) {
@@ -463,13 +472,13 @@ object GestureExecutionAuthority {
             rejectedDesyncGuard.incrementAndGet()
             lastRejectReason = DispatcherDesyncGuard.REJECT_REASON
             notifyRejected(actionId, DispatcherDesyncGuard.REJECT_REASON)
-            emitTouchTrace(actionId, traceSeq, state = "rejected", reason = "desync-guard", backend = "none", evidence = "none", sourceName = traceSource)
+            emitTouchTrace(actionId, traceSeq, state = "rejected", reason = "desync-guard", backend = "none", evidence = "none", sourceName = traceSource, origin = origin)
             return false
         }
         val wrappedCallback = object : AccessibilityService.GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription?) {
                 TouchSourceDiscriminator.completeDispatch(actionId, System.currentTimeMillis())
-                emitTouchTrace(actionId, traceSeq, state = "completed", reason = "callback", backend = lastBackendUsed, evidence = "callback", sourceName = traceSource)
+                emitTouchTrace(actionId, traceSeq, state = "completed", reason = "callback", backend = lastBackendUsed, evidence = "callback", sourceName = traceSource, origin = origin)
                 RuntimeLogger.log("GestureExecutionAuthority gesture completed actionId=$actionId", "SMART_ASSIST")
                 val curr = currentActionTelemetry
                 if (curr != null && curr.actionId == actionId) {
@@ -485,7 +494,7 @@ object GestureExecutionAuthority {
             override fun onCancelled(gestureDescription: GestureDescription?) {
                 DispatcherDesyncGuard.noteGestureCancelled(System.currentTimeMillis())
                 TouchSourceDiscriminator.completeDispatch(actionId, System.currentTimeMillis())
-                emitTouchTrace(actionId, traceSeq, state = "cancelled", reason = "callback", backend = lastBackendUsed, evidence = "callback", sourceName = traceSource)
+                emitTouchTrace(actionId, traceSeq, state = "cancelled", reason = "callback", backend = lastBackendUsed, evidence = "callback", sourceName = traceSource, origin = origin)
                 RuntimeLogger.log("GestureExecutionAuthority gesture cancelled actionId=$actionId; cancelling outcome verification", "SMART_ASSIST")
                 ActionOutcomeVerifier.cancelDispatch(actionId)
                 notifyRejected(actionId, "os-cancelled")
@@ -522,7 +531,7 @@ object GestureExecutionAuthority {
                     "SMART_ASSIST"
                 )
             }
-            emitTouchTrace(actionId, traceSeq, state = "rejected", reason = "over-finger", backend = "none", evidence = "none", sourceName = traceSource)
+            emitTouchTrace(actionId, traceSeq, state = "rejected", reason = "over-finger", backend = "none", evidence = "none", sourceName = traceSource, origin = origin)
             return false
         }
         val liftAgeMs = nowMs - PhysicalTouchState.lastLiftMs()
@@ -540,7 +549,7 @@ object GestureExecutionAuthority {
                     "SMART_ASSIST"
                 )
             }
-            emitTouchTrace(actionId, traceSeq, state = "rejected", reason = "hold-off", backend = "none", evidence = "none", sourceName = traceSource)
+            emitTouchTrace(actionId, traceSeq, state = "rejected", reason = "hold-off", backend = "none", evidence = "none", sourceName = traceSource, origin = origin)
             return false
         }
 
@@ -562,7 +571,7 @@ object GestureExecutionAuthority {
                     "SMART_ASSIST"
                 )
             }
-            emitTouchTrace(actionId, traceSeq, state = "rejected", reason = "touch-gate", backend = "none", evidence = "none", sourceName = traceSource)
+            emitTouchTrace(actionId, traceSeq, state = "rejected", reason = "touch-gate", backend = "none", evidence = "none", sourceName = traceSource, origin = origin)
             return false
         }
 
@@ -742,7 +751,7 @@ object GestureExecutionAuthority {
                 rejectedShellFailed.incrementAndGet()
                 lastRejectReason = "shell-failed"
                 notifyRejected(actionId, "shell-failed")
-                emitTouchTrace(actionId, traceSeq, state = "failed", reason = "shell-failed", backend = backendUsed, evidence = evidence, sourceName = traceSource)
+                emitTouchTrace(actionId, traceSeq, state = "failed", reason = "shell-failed", backend = backendUsed, evidence = evidence, sourceName = traceSource, origin = origin)
             }
         }
 

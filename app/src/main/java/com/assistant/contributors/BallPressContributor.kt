@@ -46,21 +46,26 @@ object BallPressContributor : GameplayContributor {
         val staminaScale = StaminaEngine.pressScale(frame)
         val tackle = TackleTimingEngine.window(frame)
         if (tackle.beaten) return null
+        val world = frame.worldState ?: com.assistant.ActionPhaseEstimator.deriveStateless(frame)
         val authority = if (tackle.open) {
             (0.55f + 0.35f * tackle.quality).coerceIn(0f, 1f)
         } else {
-            (base + 0.25f * frame.defenderDensity.coerceIn(0f, 1f)) * staminaScale
+            (base + 0.25f * world.defenderDensity.coerceIn(0f, 1f)) * staminaScale
         }.coerceIn(0f, 1f)
 
-        return EngineContribution(
-            engine = engineName,
+        return ActionIntent(
+            intent = if (tackle.open) ActionIntentType.TACKLE else ActionIntentType.PRESS,
             actionClass = if (tackle.open) ActionClass.TACKLE else ActionClass.DEFEND,
-            targetX = frame.ballX.coerceAtLeast(0f),
-            targetY = frame.ballY.coerceAtLeast(0f),
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = authority,
             authority = authority,
-            confidence = frame.confidence,
-            durationHintMs = if (tackle.open) 20L else 35L
-        )
+            targetX = world.ball.x.coerceAtLeast(0f),
+            targetY = world.ball.y.coerceAtLeast(0f),
+            durationHintMs = if (tackle.open) 20L else 35L,
+            actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = if (tackle.open) "ball-press-tackle" else "ball-press-contain"
+        ).toContribution()
     }
 
     override fun reset() {

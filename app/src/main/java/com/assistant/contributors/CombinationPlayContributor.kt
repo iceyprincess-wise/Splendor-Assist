@@ -27,17 +27,22 @@ object CombinationPlayContributor : GameplayContributor {
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || !frame.hasBall) return null
+        val world = frame.worldState ?: com.assistant.ActionPhaseEstimator.deriveStateless(frame)
         val plan = CombinationPlayEngine.plan(frame)
         if (!plan.viable) return null
-        return EngineContribution(
-            engine = engineName,
+        return ActionIntent(
+            intent = ActionIntentType.PASS,
             actionClass = ActionClass.PASS,
-            targetX = plan.targetX.coerceIn(0f, frame.captureWidth),
-            targetY = plan.targetY.coerceIn(0f, frame.captureHeight),
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = 0.55f,
             authority = 0.55f,
-            confidence = frame.confidence,
+            targetX = plan.targetX.coerceIn(0f, world.captureWidth),
+            targetY = plan.targetY.coerceIn(0f, world.captureHeight),
             durationHintMs = 45L,
-            targetEntityId = plan.runnerId
-        )
+            targetEntityId = plan.runnerId,
+            actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = "one-two-combination-pass"
+        ).toContribution()
     }
 }

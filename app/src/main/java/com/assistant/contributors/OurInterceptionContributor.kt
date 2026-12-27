@@ -58,7 +58,8 @@ object OurInterceptionContributor : GameplayContributor {
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || frame.hasBall) return null
-        if (frame.captureWidth <= 0f || frame.captureHeight <= 0f) return null
+        val world = frame.worldState ?: com.assistant.ActionPhaseEstimator.deriveStateless(frame)
+        if (world.captureWidth <= 0f || world.captureHeight <= 0f) return null
 
         // Carrier: the ball owner when it is an opponent; a loose ball
         // (no owner) falls back to the opponent nearest the ball.
@@ -69,14 +70,14 @@ object OurInterceptionContributor : GameplayContributor {
             ownerEntity != null && !ownerEntity.teammate -> ownerEntity
             ownerEntity == null -> frame.entities.filter { !it.teammate }
                 .minByOrNull { e ->
-                    (e.x - frame.ballX) * (e.x - frame.ballX) +
-                        (e.y - frame.ballY) * (e.y - frame.ballY)
+                    (e.x - world.ball.x) * (e.x - world.ball.x) +
+                        (e.y - world.ball.y) * (e.y - world.ball.y)
                 }
             else -> null // we own it (hasBall is false but owner is ours) — no lane to cut
         } ?: return null
         val carrierDist = hypot(
-            (carrier.x - frame.ballX).toDouble(),
-            (carrier.y - frame.ballY).toDouble()
+            (carrier.x - world.ball.x).toDouble(),
+            (carrier.y - world.ball.y).toDouble()
         ).toFloat()
         if (carrierDist > CARRIER_POSSESSION_RADIUS_PX) return null
 
@@ -100,15 +101,6 @@ object OurInterceptionContributor : GameplayContributor {
             ).toFloat()
         } else null
 
-        // The mirror race, every defender: collect (defender, lane),
-        // apply the race veto, then take the fastest arrival first.
-        // Intent commit (gated by intentWeight, default 0f): when the
-        // weight is set, the pre-move commits to the carrier's most
-        // likely target (predictTarget) instead of the fastest arrival
-        // — but ONLY among lanes that already passed the same race
-        // veto, and only when such a candidate exists; otherwise the
-        // pick is exactly today's fastest arrival. At the 0f default
-        // the target is never computed and the pick is unchanged.
         data class Candidate(
             val defenderId: Int,
             val lane: OpponentPassLaneEngine.LaneIntercept,
@@ -124,8 +116,6 @@ object OurInterceptionContributor : GameplayContributor {
             } else null
             for (lane in lanes) {
                 if (!lane.predictedIntercept) continue
-                // Race veto: cannot arrive (defender time past ball
-                // time + buffer) => never offered, however good the lane.
                 if (lane.defenderTimeSec > lane.ballTimeSec +
                     OpponentPassLaneEngine.SAFE_PASS_BUFFER_SEC
                 ) continue
@@ -138,17 +128,22 @@ object OurInterceptionContributor : GameplayContributor {
         val best = candidates.filter { it.isPredictedTarget }
             .minByOrNull { it.lane.defenderTimeSec }
             ?: candidates.minByOrNull { it.lane.defenderTimeSec } ?: return null
+        val authority = best.lane.risk.coerceIn(0f, 1f)
 
-        return EngineContribution(
-            engine = engineName,
+        return ActionIntent(
+            intent = ActionIntentType.INTERCEPT,
             actionClass = ActionClass.DEFEND,
-            targetX = best.lane.interceptX.coerceIn(0f, frame.captureWidth),
-            targetY = best.lane.interceptY.coerceIn(0f, frame.captureHeight),
-            authority = best.lane.risk.coerceIn(0f, 1f),
-            confidence = frame.confidence,
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = authority,
+            authority = authority,
+            targetX = best.lane.interceptX.coerceIn(0f, world.captureWidth),
+            targetY = best.lane.interceptY.coerceIn(0f, world.captureHeight),
             durationHintMs = 40L,
             targetEntityId = best.defenderId,
-            defenseMode = DefenseMode.PRESS
-        )
+            defenseMode = DefenseMode.PRESS,
+            actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = "intercept-opponent-pass-lane"
+        ).toContribution()
     }
 }

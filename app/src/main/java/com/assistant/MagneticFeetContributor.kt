@@ -12,8 +12,8 @@ import kotlin.math.hypot
 
 /**
  * Attacking ball-retention, first-touch trap, and dash knock-on chase contributor
- * calibrated to the 30 fps capture / 30 fps eFootball baseline (1 tick = 33.33 ms)
- * and harmonized with Agility V5 (LEAD engine).
+ * calibrated to the 60 fps deduplicated capture / 20 fps eFootball baseline (50 ms/tick)
+ * using canonical FootballWorldState + ActionIntent and harmonized with Agility V5 (LEAD engine).
  *
  * Key guarantees:
  * 1. Correct closing-speed sign: `-(ballVel · (ball - owner)/dist)` so incoming
@@ -137,8 +137,9 @@ object MagneticFeetContributor : GameplayContributor {
 
         totalCalls++
 
-        val captureW = if (frame.captureWidth > 0f) frame.captureWidth else CameraProfile.captureWidthOrFallback()
-        val captureH = if (frame.captureHeight > 0f) frame.captureHeight else CameraProfile.captureHeightOrFallback()
+        val canonicalWorld = frame.worldState ?: ActionPhaseEstimator.deriveStateless(frame)
+        val captureW = if (canonicalWorld.captureWidth > 0f) canonicalWorld.captureWidth else CameraProfile.captureWidthOrFallback()
+        val captureH = if (canonicalWorld.captureHeight > 0f) canonicalWorld.captureHeight else CameraProfile.captureHeightOrFallback()
         val minDim = minOf(captureW, captureH).coerceAtLeast(1f)
         val geomScale = (minDim / REFERENCE_MIN_DIM_PX).coerceIn(0.5f, 4.0f)
         val magneticRadius = BASE_MAGNETIC_RADIUS * geomScale
@@ -457,19 +458,23 @@ object MagneticFeetContributor : GameplayContributor {
         // targetEntityId = ownerId (carrier-relative convention matching Agility V5):
         // ensures RDL AimMotion computes relativeV = 0 instead of subtracting carrier
         // velocity over bus latency and skewing the magnetic pull direction.
-        return EngineContribution(
-            engine = engineName,
+        return ActionIntent(
+            intent = if (actionClass == ActionClass.EVADE) ActionIntentType.FIRST_TOUCH else ActionIntentType.DRIBBLE,
             actionClass = actionClass,
+            sourceEngine = engineName,
+            confidence = confidence,
+            urgency = authority,
+            authority = authority,
             targetX = targetX,
             targetY = targetY,
-            authority = authority,
-            confidence = confidence,
             durationHintMs = duration,
             aimOriginX = ownerX,
             aimOriginY = ownerY,
             aimEntityId = ownerId,
-            targetEntityId = ownerId
-        )
+            targetEntityId = ownerId,
+            actionPhase = canonicalWorld.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = if (actionClass == ActionClass.EVADE) "magnetic-first-touch-trap" else "magnetic-close-dribble"
+        ).toContribution()
     }
 
     private fun tryChaseArm(
@@ -616,19 +621,24 @@ object MagneticFeetContributor : GameplayContributor {
         prevChaseActive = true
         emittedChaseCount++
 
-        return EngineContribution(
-            engine = engineName,
+        val chaseWorld = frame.worldState ?: ActionPhaseEstimator.deriveStateless(frame)
+        return ActionIntent(
+            intent = ActionIntentType.RECEIVE,
             actionClass = ActionClass.EVADE,
+            sourceEngine = engineName,
+            confidence = confidence,
+            urgency = authority,
+            authority = authority,
             targetX = projected.first,
             targetY = projected.second,
-            authority = authority,
-            confidence = confidence,
             durationHintMs = duration,
             aimOriginX = ownerX,
             aimOriginY = ownerY,
             aimEntityId = ownerId,
-            targetEntityId = ownerId
-        )
+            targetEntityId = ownerId,
+            actionPhase = chaseWorld.controlledPlayer?.actionPhase ?: ActionPhase.APPROACH,
+            expectedEffect = "magnetic-chase-knock-on"
+        ).toContribution()
     }
 
     private fun projectTouchlineSafe(

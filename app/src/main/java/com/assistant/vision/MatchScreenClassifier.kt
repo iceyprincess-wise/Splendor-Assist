@@ -185,7 +185,7 @@ object MatchScreenClassifier {
             }
             rawState == ScreenState.PAUSE_OVERLAY ||
                 rawState == ScreenState.GAME_PLAN ||
-                (rawState == ScreenState.MENU && pitch.grassFraction < 0.08f && darkOverlay) -> {
+                (rawState == ScreenState.MENU && pitch.grassFraction < 0.02f && darkOverlay && hudCues == 0) -> {
                 liveEnterVotes = 0
                 liveExitVotes = LIVE_EXIT_STREAK
                 try { com.assistant.UserTouchState.clearAuthorization() } catch (_: Throwable) { }

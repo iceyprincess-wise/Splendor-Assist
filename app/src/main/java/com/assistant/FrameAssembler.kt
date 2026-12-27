@@ -521,9 +521,21 @@ object FrameAssembler {
         }
         val ball = if (ballSeen) predictor.project(Int.MIN_VALUE, ballX, ballY, capturedAtNanos, requestedLeadMs, width, height)
             else com.assistant.runtime.PredictedPoint(ballX, ballY, 0f, 0f)
+        val ballFallbackVx = if (ballSeen && observedFrame.ballVelocityX.isFinite() && observedFrame.ballVelocityY.isFinite() &&
+            hypot(observedFrame.ballVelocityX.toDouble(), observedFrame.ballVelocityY.toDouble()) > 0.25 &&
+            ball.vxPerSecond == 0f && ball.vyPerSecond == 0f
+        ) observedFrame.ballVelocityX * 20f else ball.vxPerSecond
+        val ballFallbackVy = if (ballSeen && observedFrame.ballVelocityX.isFinite() && observedFrame.ballVelocityY.isFinite() &&
+            hypot(observedFrame.ballVelocityX.toDouble(), observedFrame.ballVelocityY.toDouble()) > 0.25 &&
+            ball.vxPerSecond == 0f && ball.vyPerSecond == 0f
+        ) observedFrame.ballVelocityY * 20f else ball.vyPerSecond
         val projected = observedFrame.entities.map { entity ->
             val point = predictor.project(entity.id, entity.x, entity.y, capturedAtNanos, requestedLeadMs, width, height)
-            entity.copy(x = point.x, y = point.y, velocityXPerSecond = point.vxPerSecond, velocityYPerSecond = point.vyPerSecond)
+            val (fusedVx, fusedVy) = fuseKinematicsVelocity(
+                entity.velocityXPerSecond, entity.velocityYPerSecond,
+                point.vxPerSecond, point.vyPerSecond
+            )
+            entity.copy(x = point.x, y = point.y, velocityXPerSecond = fusedVx, velocityYPerSecond = fusedVy)
         }
         predictor.retain(projected.map { it.id }.toSet() + if (ballSeen) setOf(Int.MIN_VALUE) else emptySet())
         // B8: the projection shift follows the PASSING receiver now
@@ -532,7 +544,7 @@ object FrameAssembler {
         val before = observedFrame.entities.firstOrNull { it.id == receiver }
         val after = projected.firstOrNull { it.id == receiver }
         val frame = observedFrame.copy(ballX = ball.x, ballY = ball.y, entities = projected,
-            ballVelocityXPerSecond = ball.vxPerSecond, ballVelocityYPerSecond = ball.vyPerSecond,
+            ballVelocityXPerSecond = ballFallbackVx, ballVelocityYPerSecond = ballFallbackVy,
             capturedAtNanos = capturedAtNanos, predictedAtNanos = capturedAtNanos + (leadMs * 1e6f).toLong(),
             passTargetX = passTargetX + if (before != null && after != null) after.x - before.x else 0f,
             passTargetY = passTargetY + if (before != null && after != null) after.y - before.y else 0f,
@@ -677,6 +689,36 @@ object FrameAssembler {
 
     internal fun seedFrameForTest(frame: RuntimeFrame) {
         lastFrame = frame
+    }
+
+    /**
+     * Fuses SceneTracker's EMA-smoothed per-second velocity with PredictiveState's
+     * single-frame differentiation so resets/first frames never zero valid motion,
+     * steady runs damp single-frame quantization spikes (70/30 tracked/projected),
+     * and sharp turns react promptly (40/60 tracked/projected).
+     */
+    internal fun fuseKinematicsVelocity(
+        trackedVx: Float,
+        trackedVy: Float,
+        projectedVx: Float,
+        projectedVy: Float
+    ): Pair<Float, Float> {
+        val trackedValid = trackedVx.isFinite() && trackedVy.isFinite()
+        val projValid = projectedVx.isFinite() && projectedVy.isFinite()
+        val trackedSpeed = if (trackedValid) kotlin.math.hypot(trackedVx.toDouble(), trackedVy.toDouble()).toFloat() else 0f
+        val projSpeed = if (projValid) kotlin.math.hypot(projectedVx.toDouble(), projectedVy.toDouble()).toFloat() else 0f
+        return when {
+            trackedSpeed > 1f && projSpeed > 1f -> {
+                val cosAngle = (trackedVx * projectedVx + trackedVy * projectedVy) / (trackedSpeed * projSpeed)
+                val sharpTurn = projSpeed >= 40f && cosAngle.isFinite() && cosAngle < 0.5f
+                val wProj = if (sharpTurn) 0.60f else 0.30f
+                val wTrack = 1f - wProj
+                (trackedVx * wTrack + projectedVx * wProj) to (trackedVy * wTrack + projectedVy * wProj)
+            }
+            trackedSpeed > 1f -> trackedVx to trackedVy
+            projValid && projSpeed > 1f -> projectedVx to projectedVy
+            else -> 0f to 0f
+        }
     }
 
     fun reset() {

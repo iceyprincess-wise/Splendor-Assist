@@ -50,15 +50,20 @@ object LegGapBlockerContributor : GameplayContributor {
         }
         lastClosedReason = window.closedReason
         if (!window.open) return null
-        return EngineContribution(
-            engine = engineName,
+        val world = frame.worldState ?: com.assistant.ActionPhaseEstimator.deriveStateless(frame)
+        return ActionIntent(
+            intent = ActionIntentType.BLOCK,
             actionClass = ActionClass.DEFEND,
-            targetX = window.laneX.coerceIn(0f, frame.captureWidth),
-            targetY = window.laneY.coerceIn(0f, frame.captureHeight),
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = 0.70f,
             authority = 0.70f,
-            confidence = frame.confidence,
+            targetX = window.laneX.coerceIn(0f, world.captureWidth),
+            targetY = window.laneY.coerceIn(0f, world.captureHeight),
             durationHintMs = 40L,
-            targetEntityId = window.defenderId
-        )
+            targetEntityId = window.defenderId,
+            actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = "block-leg-gap-lane"
+        ).toContribution()
     }
 }

@@ -144,6 +144,8 @@ object RuntimeDecisionLoop {
     private val gestureIntentIds = AtomicLong(0L)
     @Volatile private var activeGestureEnvelope: com.assistant.execution.GestureIntentEnvelope? = null
     private val reactiveLastRoutedMs = LongArray(actionValues.size)
+    @Volatile internal var foregroundProvider: () -> Boolean = { com.assistant.VisionTrust.isGameForeground() }
+    @Volatile internal var elapsedRealtimeProvider: () -> Long = { android.os.SystemClock.elapsedRealtime() }
 
     private fun reactiveClassCooldownMs(actionClass: ActionClass?): Long = when (actionClass) {
         ActionClass.PASS, ActionClass.THROUGH, ActionClass.CROSS -> 420L
@@ -193,7 +195,7 @@ object RuntimeDecisionLoop {
         // merged idleFg hid whether the block was own UI, FORCE_OFF,
         // AUTO-not-game, or disabled. Zero behaviour change: the gate
         // blocks exactly when the old condition blocked.
-        val gameForeground = com.assistant.VisionTrust.isGameForeground()
+        val gameForeground = foregroundProvider()
         val assistEnabled = com.assistant.SmartAssistRepository.enabled()
         if (!gameForeground || !assistEnabled) {
             idleUntrusted.incrementAndGet()
@@ -281,6 +283,21 @@ object RuntimeDecisionLoop {
             return hubFired
         }
 
+        // Upstream match-screen gate (P0-2): skip contributor collection and bus flooding during menus/replays
+        // when MatchScreenClassifier has classified the screen and OCR has no live match phase.
+        val visualClassified = try { com.assistant.vision.MatchScreenClassifier.hasVisualClassification() } catch (_: Throwable) { false }
+        if (visualClassified && !com.assistant.vision.MatchScreenClassifier.isLiveMatch()) {
+            val ms = try { MatchStateEngine.current() } catch (_: Throwable) { MatchState() }
+            val ocrLive = ms.known && (ms.phase == com.assistant.runtime.MatchPhase.EARLY ||
+                ms.phase == com.assistant.runtime.MatchPhase.MID ||
+                ms.phase == com.assistant.runtime.MatchPhase.LATE)
+            if (!ocrLive) {
+                idleNoContribution.incrementAndGet()
+                lastAction = "idle-non-match-screen"
+                return false
+            }
+        }
+
         // D13: sanitize Ed's through press, if this frame carries one.
         // User-only: the gateway fires only on a fresh physical
         // press candidate + a viable through lane, and never initiates
@@ -306,10 +323,12 @@ object RuntimeDecisionLoop {
             val contributions = ArrayList<EngineContribution>()
             idleFgSinceCollect.set(0L)
             val reactiveFiveDomainOnly = SmartAssistRepository.assistMode() == AssistMode.REACTIVE_ASSIST
-            for (c in GameplayEngineRegistry.collect(frame)) {
-                if (reactiveFiveDomainOnly && c.engine !in AppContributorRegistration.REACTIVE_5_DOMAIN_ENGINES) {
-                    continue
-                }
+            val collected = if (reactiveFiveDomainOnly) {
+                GameplayEngineRegistry.collectForEngines(frame, AppContributorRegistration.REACTIVE_5_DOMAIN_ENGINES)
+            } else {
+                GameplayEngineRegistry.collect(frame)
+            }
+            for (c in collected) {
                 val ord = c.actionClass.ordinal
                 if (coolingCache[ord]) continue
                 val scaled = c.copy(confidence = c.confidence * confFactorCache[ord] * EngineCreditStore.credit(c.engine))
@@ -354,7 +373,7 @@ object RuntimeDecisionLoop {
 
             val chooseNullBefore = chooseNull.get()
             val rawRequest = chooseRequest(best, parked, frame)
-            val request = rawRequest?.copy(gestureEnvelope = mintOrRefreshGestureEnvelope(android.os.SystemClock.elapsedRealtime()))
+            val request = rawRequest?.copy(gestureEnvelope = mintOrRefreshGestureEnvelope(elapsedRealtimeProvider()))
             if (request == null) {
                 if (best != null) {
                     EngineExecutionTelemetry.recordBlocked(best.engine, "choose-null")
@@ -399,10 +418,14 @@ object RuntimeDecisionLoop {
                 }
             }
 
-            if (HybridExecutionTerminal.isMovementHold(terminalRequest) && !PerSourceTouchPolicy.isAuthorizationSatisfied(terminalRequest.source)) {
-                moveHeldNoTouch.incrementAndGet()
-                EngineExecutionTelemetry.recordBlocked(winningEngine, "no-touch-move")
-                lastAction = "idle-no-touch-move"
+            if (!terminalRequest.bypassOverFinger && !PerSourceTouchPolicy.isAuthorizationSatisfied(terminalRequest.source)) {
+                val isMoveHold = HybridExecutionTerminal.isMovementHold(terminalRequest)
+                if (isMoveHold) {
+                    moveHeldNoTouch.incrementAndGet()
+                }
+                val blockReason = if (isMoveHold) "no-touch-move" else "no-touch-auth"
+                EngineExecutionTelemetry.recordBlocked(winningEngine, blockReason)
+                lastAction = if (isMoveHold) "idle-no-touch-move" else "idle-no-touch-auth"
                 return false
             }
 
@@ -454,15 +477,18 @@ object RuntimeDecisionLoop {
             // PULSE-3: submit leg (measurement only).
             if (accepted) try { com.assistant.RuntimePulseEngine.recordSubmit(terminalRequest.actionId.hashCode(), frame.capturedAtNanos, System.nanoTime()) } catch (_: Throwable) { }
             if (!accepted) {
-                val deferred = GestureBudgetGate.isDeferred(terminalRequest.actionId)
+                val rejectReason = HybridExecutionTerminal.lastRouteRejectReason()
+                val deferred = rejectReason == "budget-deferred" || GestureBudgetGate.isDeferred(terminalRequest.actionId)
                 EngineExecutionTelemetry.recordBlocked(
                     winningEngine,
-                    if (deferred) "budget-deferred" else "bus-or-budget-rejected"
+                    if (deferred) "budget-deferred" else rejectReason.ifBlank { "bus-rejected" }
                 )
                 if (!deferred) {
                     routeRejected.incrementAndGet()
                     ActionOutcomeVerifier.cancelDispatch(terminalRequest.actionId)
-                    SmartAssistMetrics.noteDecisionError()
+                    if (rejectReason == "bus-rejected") {
+                        SmartAssistMetrics.noteDecisionError()
+                    }
                 }
             }
             if (accepted) {

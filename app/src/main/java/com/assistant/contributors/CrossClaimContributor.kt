@@ -33,14 +33,20 @@ object CrossClaimContributor : GameplayContributor {
         } catch (_: Throwable) { false }
         if (!claimAllowed) return null
 
-        return EngineContribution(
-            engine = engineName,
+        val world = frame.worldState ?: com.assistant.ActionPhaseEstimator.deriveStateless(frame)
+        val authority = (decision.priority / 150f).coerceIn(0f, 1f)
+        return ActionIntent(
+            intent = ActionIntentType.GK_ACTION,
             actionClass = ActionClass.KEEPER,
-            targetX = frame.ballX.coerceAtLeast(0f),
-            targetY = frame.ballY.coerceAtLeast(0f),
-            authority = (decision.priority / 150f).coerceIn(0f, 1f),
-            confidence = frame.confidence,
-            durationHintMs = 32L
-        )
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = authority,
+            authority = authority,
+            targetX = world.ball.x.coerceAtLeast(0f),
+            targetY = world.ball.y.coerceAtLeast(0f),
+            durationHintMs = 32L,
+            actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = "gk-cross-claim"
+        ).toContribution()
     }
 }

@@ -98,21 +98,26 @@ object TrueThroughPassContributor : GameplayContributor {
             if (offsideAlready) return null
         }
 
+        val world = frame.worldState ?: ActionPhaseEstimator.deriveStateless(frame)
         val durationMs = antiLatency.cleanseDuration(24L, isDiscreteTap = true)
-        val authority = (if (frame.bestLaneConfidence > 0f) frame.bestLaneConfidence else frame.confidence)
+        val authority = (if (world.passTarget.bestLaneConfidence > 0f) world.passTarget.bestLaneConfidence else world.confidence)
             .coerceIn(0.35f, 1f)
 
-        return EngineContribution(
-            engine = engineName,
+        return com.assistant.runtime.ActionIntent(
+            intent = com.assistant.runtime.ActionIntentType.THROUGH_PASS,
             actionClass = ActionClass.THROUGH,
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = authority,
+            authority = authority,
             targetX = predictedX,
             targetY = predictedY,
-            mode = PassMode.THROUGH_SPACE,
-            targetEntityId = target.id,
-            authority = authority,
-            confidence = frame.confidence,
             durationHintMs = durationMs,
-            latencyCompensated = true
-        )
+            targetEntityId = target.id,
+            mode = PassMode.THROUGH_SPACE,
+            latencyCompensated = true,
+            actionPhase = world.controlledPlayer?.actionPhase ?: com.assistant.runtime.ActionPhase.UNKNOWN,
+            expectedEffect = "through-ball-into-space"
+        ).toContribution()
     }
 }

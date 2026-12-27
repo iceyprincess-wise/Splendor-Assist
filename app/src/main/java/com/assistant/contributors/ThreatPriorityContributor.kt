@@ -150,14 +150,19 @@ object ThreatPriorityContributor : GameplayContributor {
         }
         if (!safeToExecute) return null
 
-        return EngineContribution(
-            engine = engineName,
+        val world = frame.worldState ?: com.assistant.ActionPhaseEstimator.deriveStateless(frame)
+        return ActionIntent(
+            intent = ActionIntentType.GK_ACTION,
             actionClass = ActionClass.DEFEND,
-            targetX = frame.ballX.coerceAtLeast(0f),
-            targetY = frame.ballY.coerceAtLeast(0f),
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = ((decision.priority / 150f) * fluidMultiplier).coerceIn(0f, 1f),
             authority = ((decision.priority / 150f) * fluidMultiplier).coerceIn(0f, 1f),
-            confidence = frame.confidence,
-            durationHintMs = 30L
-        )
+            targetX = world.ball.x.coerceAtLeast(0f),
+            targetY = world.ball.y.coerceAtLeast(0f),
+            durationHintMs = 30L,
+            actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = "threat-priority-defend"
+        ).toContribution()
     }
 }

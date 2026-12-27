@@ -21,30 +21,36 @@ object KeeperBiasContributor : GameplayContributor {
         if (!frame.trusted || frame.hasBall) return null
         val decision = ThreatPriorityContributor.decisionOf(frame) ?: return null
 
+        val world = frame.worldState ?: com.assistant.ActionPhaseEstimator.deriveStateless(frame)
         val outBuffer = outBufferLocal.get() ?: FloatArray(4)
         outBuffer.fill(0f)
         NativePorts.keeper(
             decision.zone.ordinal,
             decision.direction.ordinal,
             decision.priority,
-            frame.ballX.coerceAtLeast(0f),
-            frame.ballY.coerceAtLeast(0f),
+            world.ball.x.coerceAtLeast(0f),
+            world.ball.y.coerceAtLeast(0f),
             outBuffer
         )
 
         if (outBuffer[0] < 0.5f) return null // Invalid gate
 
-        val w = if (frame.captureWidth > 0f) frame.captureWidth else com.assistant.vision.CameraProfile.captureWidthOrFallback()
-        val h = if (frame.captureHeight > 0f) frame.captureHeight else com.assistant.vision.CameraProfile.captureHeightOrFallback()
+        val w = world.captureWidth
+        val h = world.captureHeight
+        val authority = outBuffer[3].coerceIn(0f, 1f)
 
-        return EngineContribution(
-            engine = engineName,
+        return ActionIntent(
+            intent = ActionIntentType.GK_ACTION,
             actionClass = ActionClass.KEEPER,
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = authority,
+            authority = authority,
             targetX = outBuffer[1].coerceIn(0f, w),
             targetY = outBuffer[2].coerceIn(0f, h),
-            authority = outBuffer[3].coerceIn(0f, 1f),
-            confidence = frame.confidence,
-            durationHintMs = antiLatency.cleanseDuration(28L, isDiscreteTap = false)
-        )
+            durationHintMs = antiLatency.cleanseDuration(28L, isDiscreteTap = false),
+            actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = "gk-bias-position"
+        ).toContribution()
     }
 }

@@ -31,6 +31,11 @@ object TruePassContributor : GameplayContributor {
             UserIntentVision.isPassJustRequested(140L)
         ) return null
 
+        val world = frame.worldState ?: ActionPhaseEstimator.deriveStateless(frame)
+        val passTarget = world.passTarget
+        val targetX = if (passTarget.valid) passTarget.targetX else frame.passTargetX
+        val targetY = if (passTarget.valid) passTarget.targetY else frame.passTargetY
+        val targetId = if (passTarget.valid) passTarget.receiverId else frame.passTargetId
         val scene = try { SceneTracker.current() } catch (_: Throwable) { null } ?: return null
         if (System.currentTimeMillis() - scene.timestamp !in 0L..250L) return null
         val players = scene.trackedPlayers
@@ -38,7 +43,6 @@ object TruePassContributor : GameplayContributor {
 
         var bestReceiver: TrackedPlayer? = null
         var minDistance = Float.MAX_VALUE
-        val targetId = frame.passTargetId
         if (targetId != null) {
             for (i in 0 until size) {
                 val p = players[i]
@@ -48,8 +52,8 @@ object TruePassContributor : GameplayContributor {
                 ) {
                     bestReceiver = p
                     minDistance = hypot(
-                        (p.x - frame.passTargetX).toDouble(),
-                        (p.y - frame.passTargetY).toDouble()
+                        (p.x - targetX).toDouble(),
+                        (p.y - targetY).toDouble()
                     ).toFloat()
                     break
                 }
@@ -61,7 +65,7 @@ object TruePassContributor : GameplayContributor {
             minDistance = Float.MAX_VALUE
         }
 
-        val userDir = frame.userIntentDirection
+        val userDir = world.smartAssist.userIntentDirection
         val hasUserDir = userDir != null &&
             userDir.magnitude >= JoystickKnobReader.MIN_DIRECTION_MAGNITUDE &&
             userDir.dirX.isFinite() && userDir.dirY.isFinite()
@@ -74,12 +78,12 @@ object TruePassContributor : GameplayContributor {
                     p.id != frame.ownerId &&
                     p.identityConfidence >= identityConfidenceMin
                 ) {
-                    val d = hypot((p.x - frame.passTargetX).toDouble(), (p.y - frame.passTargetY).toDouble()).toFloat()
+                    val d = hypot((p.x - targetX).toDouble(), (p.y - targetY).toDouble()).toFloat()
                     var score = -d
                     // Channel user's live stick direction toward aligned receivers.
                     if (hasUserDir) {
-                        val pdx = p.x - frame.ballX
-                        val pdy = p.y - frame.ballY
+                        val pdx = p.x - world.ball.x
+                        val pdy = p.y - world.ball.y
                         val plen = hypot(pdx.toDouble(), pdy.toDouble()).toFloat()
                         if (plen > 10f) {
                             val align = (pdx / plen) * userDir!!.dirX + (pdy / plen) * userDir.dirY
@@ -101,7 +105,7 @@ object TruePassContributor : GameplayContributor {
         for (i in 0 until size) {
             val p = players[i]
             if (!p.isUserTeam && p.lastSeenFrame == scene.frameNumber) {
-                val dBall = hypot((p.x - frame.ballX).toDouble(), (p.y - frame.ballY).toDouble()).toFloat()
+                val dBall = hypot((p.x - world.ball.x).toDouble(), (p.y - world.ball.y).toDouble()).toFloat()
                 if (dBall < nearestDefToBall) nearestDefToBall = dBall
                 if (bestReceiver != null) {
                     val dRec = hypot((p.x - bestReceiver.x).toDouble(), (p.y - bestReceiver.y).toDouble()).toFloat()
@@ -118,7 +122,7 @@ object TruePassContributor : GameplayContributor {
             for (i in 0 until entities.size) {
                 val e = entities[i]
                 if (!e.teammate) {
-                    val dBall = hypot((e.x - frame.ballX).toDouble(), (e.y - frame.ballY).toDouble()).toFloat()
+                    val dBall = hypot((e.x - world.ball.x).toDouble(), (e.y - world.ball.y).toDouble()).toFloat()
                     if (dBall < nearestDefToBall) nearestDefToBall = dBall
                 }
             }
@@ -133,17 +137,18 @@ object TruePassContributor : GameplayContributor {
 
         val r = if (bestReceiver != null && minDistance < 120f) {
             TrueTargetPassingEngine.optimizeWithAdvancedTactics(
-                frame.ballX, frame.ballY,
+                world.ball.x, world.ball.y,
                 bestReceiver.x, bestReceiver.y,
                 bestReceiver.velocityXPerSecond, bestReceiver.velocityYPerSecond,
-                frame.defenderDensity,
+                world.defenderDensity,
                 nearestDefenderToReceiver?.x, nearestDefenderToReceiver?.y,
                 mode = mode
             )
         } else {
+            if (!passTarget.valid) return null
             TrueTargetPassingEngine.optimize(
-                frame.ballX, frame.ballY,
-                frame.passTargetX, frame.passTargetY,
+                world.ball.x, world.ball.y,
+                targetX, targetY,
                 1.0f,
                 mode = mode
             )
@@ -151,7 +156,7 @@ object TruePassContributor : GameplayContributor {
 
         if (bestReceiver != null && nearestDefenderToReceiver != null &&
             TrueTargetPassingEngine.defenderWinsRace(
-                frame.ballX, frame.ballY,
+                world.ball.x, world.ball.y,
                 r.correctedX, r.correctedY,
                 nearestDefenderToReceiver.x, nearestDefenderToReceiver.y,
                 nearestDefenderToReceiver.velocityXPerSecond, nearestDefenderToReceiver.velocityYPerSecond
@@ -163,8 +168,8 @@ object TruePassContributor : GameplayContributor {
         } else 1f
         val facingFactor = if (facingWeight > 0f && frame.carrierHeadingAtRelease != 0f) {
             val passAngle = atan2(
-                (r.correctedY - frame.ballY).toDouble(),
-                (r.correctedX - frame.ballX).toDouble()
+                (r.correctedY - world.ball.y).toDouble(),
+                (r.correctedX - world.ball.x).toDouble()
             ).toFloat()
             val alignment = ((cos((frame.carrierHeadingAtRelease - passAngle).toDouble()) + 1.0) / 2.0).toFloat()
             1f - facingWeight * (1f - alignment)
@@ -173,7 +178,7 @@ object TruePassContributor : GameplayContributor {
 
         // Crisp pressure-aware release: never bloat pass power bar with holdStretchMs under
         // close press (holding Pass in eFootball delays release and gets the carrier tackled).
-        val passDist = hypot((r.correctedX - frame.ballX).toDouble(), (r.correctedY - frame.ballY).toDouble()).toFloat()
+        val passDist = hypot((r.correctedX - world.ball.x).toDouble(), (r.correctedY - world.ball.y).toDouble()).toFloat()
         val durationMs = when {
             nearestDefToBall <= CLOSE_PRESS_RADIUS_PX -> 20L
             passDist <= 140f -> 24L
@@ -181,16 +186,20 @@ object TruePassContributor : GameplayContributor {
             else -> 38L
         }
 
-        return EngineContribution(
-            engine = engineName,
+        return ActionIntent(
+            intent = ActionIntentType.PASS,
             actionClass = ActionClass.PASS,
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = authority,
+            authority = authority,
             targetX = r.correctedX,
             targetY = r.correctedY,
-            authority = authority,
-            confidence = frame.confidence,
             durationHintMs = durationMs,
             targetEntityId = bestReceiver?.id,
-            mode = mode
-        )
+            mode = mode,
+            actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = "true-pass-optimized"
+        ).toContribution()
     }
 }

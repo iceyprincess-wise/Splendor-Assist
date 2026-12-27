@@ -75,26 +75,26 @@ object SharpTouchTimingContributor : GameplayContributor {
             return null
         }
 
-        val goalAhead = frame.goalDetected &&
-            (frame.attackDirection == 0 || (frame.goalCenterX - frame.ballX) * frame.attackDirection > 0f)
+        val world = frame.worldState ?: ActionPhaseEstimator.deriveStateless(frame)
+        val goalAhead = world.goal.detected && world.goal.inAttackDirection
         val action = when {
             frame.hasBall && goalAhead -> ActionClass.SHOT
             frame.hasBall -> {
-                if (frame.viableLaneCount <= 0 || frame.passTargetX <= 0f || frame.passTargetY <= 0f) return null
+                if (world.passTarget.viableLaneCount <= 0 || !world.passTarget.valid) return null
                 ActionClass.PASS
             }
             else -> ActionClass.DEFEND
         }
 
         val targetX = when (action) {
-            ActionClass.SHOT -> frame.goalCenterX
-            ActionClass.PASS -> frame.passTargetX
-            else -> frame.ballX
+            ActionClass.SHOT -> world.goal.centerX
+            ActionClass.PASS -> world.passTarget.targetX
+            else -> world.ball.x
         }
         val targetY = when (action) {
-            ActionClass.SHOT -> frame.goalCenterY
-            ActionClass.PASS -> frame.passTargetY
-            else -> frame.ballY
+            ActionClass.SHOT -> world.goal.centerY
+            ActionClass.PASS -> world.passTarget.targetY
+            else -> world.ball.y
         }
 
         val isDiscrete = action == ActionClass.SHOT || action == ActionClass.PASS
@@ -102,17 +102,27 @@ object SharpTouchTimingContributor : GameplayContributor {
             (result.optimalFrameOffset * 16L).coerceAtLeast(16L),
             isDiscreteTap = isDiscrete
         )
+        val authority = result.timingAuthority.coerceIn(0.45f, 0.78f)
+        val intentType = when (action) {
+            ActionClass.SHOT -> ActionIntentType.SHOT
+            ActionClass.PASS -> ActionIntentType.PASS
+            else -> ActionIntentType.FIRST_TOUCH
+        }
 
-        return EngineContribution(
-            engine = engineName,
+        return ActionIntent(
+            intent = intentType,
             actionClass = action,
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = authority,
+            authority = authority,
             targetX = targetX,
             targetY = targetY,
-            authority = result.timingAuthority.coerceIn(0.45f, 0.78f),
-            confidence = frame.confidence,
             durationHintMs = cleanDur,
-            targetEntityId = if (action == ActionClass.DEFEND) activePlayer.id else null
-        )
+            targetEntityId = if (action == ActionClass.DEFEND) activePlayer.id else null,
+            actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = "sharp-touch-${action.name.lowercase()}"
+        ).toContribution()
     }
 }
 

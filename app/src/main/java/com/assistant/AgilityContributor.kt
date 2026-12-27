@@ -66,13 +66,14 @@ object AgilityContributor : GameplayContributor {
     }
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
+        val world = frame.worldState ?: ActionPhaseEstimator.deriveStateless(frame)
         val observed = observeAgility(frame) ?: run {
             burstLatch.reset()
             return null
         }
 
-        val capW = if (observed.captureWidth > 0f) observed.captureWidth else CameraProfile.captureWidthOrFallback()
-        val capH = if (observed.captureHeight > 0f) observed.captureHeight else CameraProfile.captureHeightOrFallback()
+        val capW = if (world.captureWidth > 0f) world.captureWidth else if (observed.captureWidth > 0f) observed.captureWidth else CameraProfile.captureWidthOrFallback()
+        val capH = if (world.captureHeight > 0f) world.captureHeight else if (observed.captureHeight > 0f) observed.captureHeight else CameraProfile.captureHeightOrFallback()
         val unitScale = (capW / REFERENCE_CAPTURE_WIDTH).coerceIn(0.45f, 2.5f)
         val nearUnits = BASE_NEAR_UNITS * unitScale
         val proxUnits = BASE_PROX_UNITS * unitScale
@@ -129,17 +130,23 @@ object AgilityContributor : GameplayContributor {
             )
         }
 
-        return EngineContribution(
-            engine = engineName,
-            actionClass = if (bursting) ActionClass.EVADE else ActionClass.MOVE,
+        val actionClass = if (bursting) ActionClass.EVADE else ActionClass.MOVE
+        val intentType = if (bursting) com.assistant.runtime.ActionIntentType.PROTECT_BALL else com.assistant.runtime.ActionIntentType.DRIBBLE
+        return com.assistant.runtime.ActionIntent(
+            intent = intentType,
+            actionClass = actionClass,
+            sourceEngine = engineName,
+            confidence = confidence,
+            urgency = authority,
+            authority = authority,
             targetX = calculatedTargetX,
             targetY = calculatedTargetY,
-            authority = authority,
-            confidence = confidence,
             durationHintMs = durationHintMs,
             aimOriginX = observed.x,
             aimOriginY = observed.y,
-            aimEntityId = observed.carrierId
-        )
+            aimEntityId = observed.carrierId,
+            actionPhase = world.controlledPlayer?.actionPhase ?: com.assistant.runtime.ActionPhase.UNKNOWN,
+            expectedEffect = if (bursting) "agility-burst-evade" else "agility-shield-dribble"
+        ).toContribution()
     }
 }

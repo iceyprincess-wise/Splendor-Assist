@@ -140,18 +140,31 @@ object HybridExecutionTerminal {
         }
     }
 
+    private val lastRejectReasonLocal = ThreadLocal.withInitial { "none" }
+
+    fun lastRouteRejectReason(): String = lastRejectReasonLocal.get() ?: "none"
+
     fun route(
         request: ExecutionRequest
     ): Boolean {
+        lastRejectReasonLocal.set("none")
         val bounded = clampToCapture(request)
 
         // Source-level over-finger budget & value-priority gate (eliminates 4,884 over-finger flood).
         val budgetDecision = GestureBudgetGate.evaluate(bounded)
         if (budgetDecision != GestureBudgetGate.Decision.ALLOW) {
+            val reason = when {
+                budgetDecision == GestureBudgetGate.Decision.DEFERRED_FINGER_DOWN &&
+                    GestureBudgetGate.isDeferred(bounded.actionId) -> "budget-deferred"
+                budgetDecision == GestureBudgetGate.Decision.DEFERRED_FINGER_DOWN -> "budget-finger-down"
+                else -> "budget-paced"
+            }
+            lastRejectReasonLocal.set(reason)
             return false
         }
 
         if (isDuplicateVector(bounded)) {
+            lastRejectReasonLocal.set("dedup-drop")
             com.assistant.latency.AntiLatencyHub.notifyActionCancelled(bounded.actionId, "dedup-drop")
             val now = System.currentTimeMillis()
             if (now - lastDedupLogMs >= 500L) {
@@ -164,6 +177,9 @@ object HybridExecutionTerminal {
             return false
         }
         val accepted = CentralExecutionBus.submit(bounded)
+        if (!accepted) {
+            lastRejectReasonLocal.set("bus-rejected")
+        }
         try {
             com.assistant.diagnostic.RuntimeLogger.log(dispatchLine(bounded, accepted), "Dispatch")
         } catch (_: Throwable) {

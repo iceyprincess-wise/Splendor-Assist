@@ -24,17 +24,19 @@ object TrueShotContributor : GameplayContributor {
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || !frame.hasBall) return null
-        if (!frame.goalDetected) return null
-        if (frame.attackDirection != 0 && (frame.goalCenterX - frame.ballX) * frame.attackDirection <= 0f) return null
+        val world = frame.worldState ?: ActionPhaseEstimator.deriveStateless(frame)
+        val goal = world.goal
+        if (!goal.detected) return null
+        if (!goal.inAttackDirection) return null
         val outBuffer = scratchOut.get()!!
         outBuffer.fill(0f)
 
         com.assistant.NativeBridge.nativeTrueShotCompute(
-            frame.ballX, frame.ballY,
-            frame.goalLeftX, frame.goalRightX,
-            frame.goalTopY, frame.goalBottomY,
-            frame.goalkeeperX, frame.goalkeeperVisible, frame.goalDetected,
-            frame.defenderDensity,
+            world.ball.x, world.ball.y,
+            goal.leftX, goal.rightX,
+            goal.topY, goal.bottomY,
+            goal.goalkeeperX, goal.goalkeeperVisible, goal.detected,
+            world.defenderDensity,
             com.assistant.vision.CameraProfile.captureWidthOrFallback(),
             com.assistant.vision.CameraProfile.captureHeightOrFallback(),
             outBuffer
@@ -53,17 +55,19 @@ object TrueShotContributor : GameplayContributor {
         // and keeper-stranded CHIP wants 25L (this fired 5ms long). Aim
         // stays the native outBuffer aim (B1's domain); duration only.
         val durationHintMs = ShotTypeEngine.select(frame, outBuffer[1], outBuffer[2])?.durationHintMs ?: 30L
-        return EngineContribution(
-            engine = engineName,
+        val authority = (outBuffer[3] + boost).coerceIn(0f, 1f)
+        return ActionIntent(
+            intent = ActionIntentType.SHOT,
             actionClass = ActionClass.SHOT,
+            sourceEngine = engineName,
+            confidence = minOf(world.confidence, goal.confidence).coerceIn(0f, 1f),
+            urgency = authority,
+            authority = authority,
             targetX = outBuffer[1],
             targetY = outBuffer[2],
-            authority = (outBuffer[3] + boost).coerceIn(0f, 1f),
-            // No68-F-D19: same weakest-link rule as ShotContributor after
-            // Q67-18 (D13) — a weak goal sighting must discount the shot,
-            // not be trusted at full frame confidence.
-            confidence = minOf(frame.confidence, frame.goalConfidence).coerceIn(0f, 1f),
-            durationHintMs = durationHintMs
-        )
+            durationHintMs = durationHintMs,
+            actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = "true-shot-on-target"
+        ).toContribution()
     }
 }

@@ -44,9 +44,12 @@ object TrueShotPassContributor : GameplayContributor {
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || !frame.hasBall || frame.viableLaneCount <= 0) return null
 
+        val world = frame.worldState ?: ActionPhaseEstimator.deriveStateless(frame)
+        val passTarget = world.passTarget
+        if (!passTarget.valid) return null
         val distToTarget = hypot(
-            (frame.passTargetX - frame.ballX).toDouble(),
-            (frame.passTargetY - frame.ballY).toDouble()
+            (passTarget.targetX - world.ball.x).toDouble(),
+            (passTarget.targetY - world.ball.y).toDouble()
         ).toFloat()
         if (distToTarget <= MIN_DRIVEN_DISTANCE_PX) return null
 
@@ -56,11 +59,11 @@ object TrueShotPassContributor : GameplayContributor {
         val size = players.size
 
         // Pick the receiver like TruePassContributor does: the
-        // frame.passTargetId player when fresh, else the nearest
+        // targetId player when fresh, else the nearest
         // teammate to the pass target.
         var bestReceiver: TrackedPlayer? = null
         var minDistance = Float.MAX_VALUE
-        val targetId = frame.passTargetId
+        val targetId = passTarget.receiverId
         if (targetId != null) {
             for (i in 0 until size) {
                 val p = players[i]
@@ -69,8 +72,8 @@ object TrueShotPassContributor : GameplayContributor {
                 ) {
                     bestReceiver = p
                     minDistance = hypot(
-                        (p.x - frame.passTargetX).toDouble(),
-                        (p.y - frame.passTargetY).toDouble()
+                        (p.x - passTarget.targetX).toDouble(),
+                        (p.y - passTarget.targetY).toDouble()
                     ).toFloat()
                     break
                 }
@@ -80,7 +83,7 @@ object TrueShotPassContributor : GameplayContributor {
             for (i in 0 until size) {
                 val p = players[i]
                 if (p.isUserTeam && !p.isGoalkeeper && p.lastSeenFrame == scene.frameNumber) {
-                    val d = hypot((p.x - frame.passTargetX).toDouble(), (p.y - frame.passTargetY).toDouble()).toFloat()
+                    val d = hypot((p.x - passTarget.targetX).toDouble(), (p.y - passTarget.targetY).toDouble()).toFloat()
                     if (d < minDistance) {
                         minDistance = d
                         bestReceiver = p
@@ -104,10 +107,10 @@ object TrueShotPassContributor : GameplayContributor {
         }
 
         val r = TrueTargetPassingEngine.optimizeWithAdvancedTactics(
-            frame.ballX, frame.ballY,
+            world.ball.x, world.ball.y,
             bestReceiver.x, bestReceiver.y,
             bestReceiver.velocityXPerSecond, bestReceiver.velocityYPerSecond,
-            frame.defenderDensity,
+            world.defenderDensity,
             nearestDefender?.x, nearestDefender?.y
         )
 
@@ -116,18 +119,22 @@ object TrueShotPassContributor : GameplayContributor {
         val durationHintMs = ((distToTarget / 750f) * 1000f).coerceIn(45f, 120f).toLong()
         // The 0.8 keeps this from outranking TruePass blindly: the
         // driven pass is the longer, riskier option for the same lane.
-        val authority = ((1f - r.interceptionRisk) * frame.bestLaneConfidence * 0.8f).coerceIn(0f, 1f)
+        val authority = ((1f - r.interceptionRisk) * passTarget.bestLaneConfidence * 0.8f).coerceIn(0f, 1f)
 
-        return EngineContribution(
-            engine = engineName,
+        return com.assistant.runtime.ActionIntent(
+            intent = com.assistant.runtime.ActionIntentType.PASS,
             actionClass = ActionClass.PASS,
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = authority,
+            authority = authority,
             targetX = r.correctedX,
             targetY = r.correctedY,
-            mode = PassMode.DIRECT_TO_TARGET,
+            durationHintMs = durationHintMs,
             targetEntityId = bestReceiver.id,
-            authority = authority,
-            confidence = frame.confidence,
-            durationHintMs = durationHintMs
-        )
+            mode = PassMode.DIRECT_TO_TARGET,
+            actionPhase = world.controlledPlayer?.actionPhase ?: com.assistant.runtime.ActionPhase.UNKNOWN,
+            expectedEffect = "driven-long-pass"
+        ).toContribution()
     }
 }

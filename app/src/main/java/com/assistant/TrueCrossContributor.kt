@@ -25,47 +25,47 @@ object TrueCrossContributor : GameplayContributor {
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || !frame.hasBall) return null
-        if (!frame.goalDetected) return null
-        if (frame.viableLaneCount <= 0 && frame.bestLaneConfidence <= 0f) return null
+        val world = frame.worldState ?: ActionPhaseEstimator.deriveStateless(frame)
+        if (!world.goal.detected) return null
+        if (world.passTarget.viableLaneCount <= 0 && world.passTarget.bestLaneConfidence <= 0f) return null
+        if (!world.passTarget.valid) return null
 
         val scene = try { SceneTracker.current() } catch (_: Throwable) { null }
         val receiver = scene?.trackedPlayers
             ?.filter { it.isUserTeam && !it.isGoalkeeper }
             ?.minByOrNull {
                 hypot(
-                    (it.x - frame.passTargetX).toDouble(),
-                    (it.y - frame.passTargetY).toDouble()
+                    (it.x - world.passTarget.targetX).toDouble(),
+                    (it.y - world.passTarget.targetY).toDouble()
                 )
             }
 
-        val goalCX = (frame.goalLeftX + frame.goalRightX) * 0.5f
-        val goalCY = (frame.goalTopY + frame.goalBottomY) * 0.5f
-
         val result = TrueCrossEngine.compute(
-            frame.ballX, frame.ballY,
-            receiver?.x ?: frame.passTargetX,
-            receiver?.y ?: frame.passTargetY,
+            world.ball.x, world.ball.y,
+            receiver?.x ?: world.passTarget.targetX,
+            receiver?.y ?: world.passTarget.targetY,
             receiver?.velocityXPerSecond ?: 0f,
             receiver?.velocityYPerSecond ?: 0f,
-            goalCX, goalCY,
-            frame.bestLaneConfidence.coerceAtLeast(0.1f)
+            world.goal.centerX, world.goal.centerY,
+            world.passTarget.bestLaneConfidence.coerceAtLeast(0.1f)
         ) ?: return null
 
         val boost = if (frame.enabled) 0.14f else 0f
-        return EngineContribution(
-            engine = engineName,
+        val authority = (result.confidence + boost).coerceIn(0f, 1f)
+        return ActionIntent(
+            intent = ActionIntentType.CROSS,
             actionClass = ActionClass.CROSS,
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = authority,
+            authority = authority,
             targetX = result.targetX,
             targetY = result.targetY,
-            authority = (result.confidence + boost).coerceIn(0f, 1f),
-            confidence = frame.confidence,
             durationHintMs = 42L,
-            // Hybrid PassMode (slice B): mode comes from the engine
-            // (DIRECT_TO_TARGET when the predicted point is used as-is,
-            // INTO_SPACE when blended toward goal); receiver id tags the
-            // contribution for the consumer.
-            targetEntityId = receiver?.id,
-            mode = result.mode
-        )
+            targetEntityId = receiver?.id ?: world.passTarget.receiverId,
+            mode = result.mode,
+            actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = "true-cross-to-box"
+        ).toContribution()
     }
 }

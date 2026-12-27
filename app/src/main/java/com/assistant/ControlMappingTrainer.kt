@@ -318,7 +318,9 @@ object ControlMappingTrainer {
 
     private val emaMs = FloatArray(8)
     private val emaN = IntArray(8)
-    private val baseMs = floatArrayOf(30f, 30f, 30f, 30f, 30f, 30f, 30f, 30f)
+    // 20-FPS baselines matching ActionClass ordinals (0=PASS,1=SHOT,2=CROSS,3=DEFEND,4=EVADE,5=KEEPER,6=MOVE,7=NONE).
+    // Previously hardcoded to 30f, which saturated emaMs/baseMs at 1.25f after 4 real 20-FPS dispatches.
+    private val baseMs = floatArrayOf(64f, 68f, 70f, 68f, 74f, 130f, 64f, 64f)
 
     // D13: through-press STATE recording. The app cannot see a hardware
     // press (no touch coordinates reach it), so the observable signal

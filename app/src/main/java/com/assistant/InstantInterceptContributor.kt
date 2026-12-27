@@ -131,63 +131,74 @@ object InstantInterceptContributor : GameplayContributor {
         val ownership = try { Phase3WorldStateStore.current().ownership } catch(_:Throwable) { com.assistant.BallOwnershipResult(false) }
         val owner = ownership.owner
 
+        val world = frame.worldState ?: ActionPhaseEstimator.deriveStateless(frame)
+        val capW = if (world.captureWidth > 0f) world.captureWidth else com.assistant.vision.CameraProfile.captureWidthOrFallback()
+        val capH = if (world.captureHeight > 0f) world.captureHeight else com.assistant.vision.CameraProfile.captureHeightOrFallback()
         // Fix 11 (#143): reused field buffer, zeroed before the call (see
         // the field comment — the zeroing is what keeps No68-I-D16 closed).
         nativeBuffer.fill(0f)
         NativeBridge.nativeInstantInterceptCompute(
             frame.hasBall,
             frame.trusted,
-            frame.confidence,
+            world.confidence,
             ownership.hasOwner,
             owner?.x ?: 0f,
             owner?.y ?: 0f,
             owner?.velocityX ?: 0f,
             owner?.velocityY ?: 0f,
             owner?.isUserTeam ?: false,
-            frame.ballX,
-            frame.ballY,
-            // No68-I-D20: the C code used to guess the screen size from the
-            // coordinate magnitude (1650x720 vs 288x640). Pass the real
-            // capture dimensions instead.
-            com.assistant.vision.CameraProfile.captureWidthOrFallback(),
-            com.assistant.vision.CameraProfile.captureHeightOrFallback(),
+            world.ball.x,
+            world.ball.y,
+            capW,
+            capH,
             nativeBuffer
         )
 
         if (nativeBuffer[0] <= 0.5f) return null
-        // No68-I-D21: finite check (see BuildUpPressContributor).
         if (!nativeBuffer[1].isFinite() || !nativeBuffer[2].isFinite() || !nativeBuffer[3].isFinite()) return null
 
-        // Queue item 11 (F2): buffer[4] (predicted distance) is READ now
-        // — No68-I-D19 resolved. The gate is the repo's own possession
-        // rule (BallOwnershipEngine.MAX_OWNERSHIP_DISTANCE = 60f, reused
-        // by item 10 for exactly this purpose): dist <= 60 means the
-        // owner HAS the ball, so press his predicted position (today's
-        // behaviour below). Dist > 60 means the ball is IN FLIGHT to
-        // him — cut the ball's path instead of chasing the man. The
-        // predictor must be valid (a deflection frame mixes pre- and
-        // post-bounce motion) and the cut point must lie on the known
-        // [current, predicted] segment; otherwise fall back to pressing
-        // the owner — never offer on a mixed line.
         val predictedDist = nativeBuffer[4]
+        val phase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN
         if (predictedDist.isFinite() && predictedDist > BallOwnershipEngine.MAX_OWNERSHIP_DISTANCE) {
             val pred = BallTrajectoryPredictor.current()
             if (pred.valid) {
                 val defender = frame.entities.firstOrNull { it.id == frame.defenderId && it.teammate }
-                val myX = defender?.x ?: (frame.ballX - 80f).coerceAtLeast(0f)
-                val myY = defender?.y ?: frame.ballY
+                val myX = defender?.x ?: (world.ball.x - 80f).coerceAtLeast(0f)
+                val myY = defender?.y ?: world.ball.y
                 val cut = BallPathInterceptEngine.interceptPoint(
                     pred.currentX, pred.currentY, pred.velocityX, pred.velocityY, myX, myY
                 )
                 if (cut != null) {
-                    return EngineContribution(engineName, ActionClass.DEFEND,
-                        cut.first, cut.second, nativeBuffer[3], frame.confidence, 16L)
+                    return ActionIntent(
+                        intent = ActionIntentType.INTERCEPT,
+                        actionClass = ActionClass.DEFEND,
+                        sourceEngine = engineName,
+                        confidence = world.confidence,
+                        urgency = nativeBuffer[3],
+                        authority = nativeBuffer[3],
+                        targetX = cut.first,
+                        targetY = cut.second,
+                        durationHintMs = 16L,
+                        actionPhase = phase,
+                        expectedEffect = "instant-intercept-cut-ball-path"
+                    ).toContribution()
                 }
             }
         }
 
-        return EngineContribution(engineName, ActionClass.DEFEND,
-            nativeBuffer[1], nativeBuffer[2], nativeBuffer[3], frame.confidence, 16L)
+        return ActionIntent(
+            intent = ActionIntentType.INTERCEPT,
+            actionClass = ActionClass.DEFEND,
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = nativeBuffer[3],
+            authority = nativeBuffer[3],
+            targetX = nativeBuffer[1],
+            targetY = nativeBuffer[2],
+            durationHintMs = 16L,
+            actionPhase = phase,
+            expectedEffect = "instant-intercept-press-carrier"
+        ).toContribution()
     }
 }
 

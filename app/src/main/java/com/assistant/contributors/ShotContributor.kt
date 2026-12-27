@@ -39,36 +39,38 @@ object ShotContributor : GameplayContributor {
         // via the registry). Enforce the preconditions here instead, so a
         // direct call cannot emit a zero-authority SHOT, and drop the dead
         // weights.
+        val world = frame.worldState ?: com.assistant.ActionPhaseEstimator.deriveStateless(frame)
+        val goal = world.goal
         if (!frame.hasBall || !frame.trusted) return null
-        if (frame.confidence < 0.05f) return null
-        if (!frame.goalDetected) return null
-        if (frame.goalConfidence < MIN_GOAL_CONFIDENCE) return null
-        if (frame.goalWidth <= 1f) return null
-        if (frame.attackDirection != 0 && (frame.goalCenterX - frame.ballX) * frame.attackDirection <= 0f) return null
+        if (world.confidence < 0.05f) return null
+        if (!goal.detected) return null
+        if (goal.confidence < MIN_GOAL_CONFIDENCE) return null
+        if (goal.width <= 1f) return null
+        if (!goal.inAttackDirection) return null
 
         val range = hypot(
-            frame.goalCenterX - frame.ballX,
-            frame.goalCenterY - frame.ballY
+            goal.centerX - world.ball.x,
+            goal.centerY - world.ball.y
         )
-        val maxRange = if (frame.captureWidth > 0f) MAX_SHOT_RANGE_FRACTION_OF_WIDTH * frame.captureWidth else 620f
+        val maxRange = if (world.captureWidth > 0f) MAX_SHOT_RANGE_FRACTION_OF_WIDTH * world.captureWidth else 620f
         if (range > maxRange) return null
 
         // Aim inside the mouth, away from the keeper if we can see one.
-        val inset = frame.goalWidth * MOUTH_INSET
-        val leftAim = frame.goalLeftX + inset
-        val rightAim = frame.goalRightX - inset
+        val inset = goal.width * MOUTH_INSET
+        val leftAim = goal.leftX + inset
+        val rightAim = goal.rightX - inset
         var aimX = when {
-            !frame.goalkeeperVisible -> frame.goalCenterX
-            frame.goalkeeperX <= frame.goalCenterX -> rightAim
+            !goal.goalkeeperVisible -> goal.centerX
+            goal.goalkeeperX <= goal.centerX -> rightAim
             else -> leftAim
         }
-        val goalHeight = (frame.goalBottomY - frame.goalTopY).coerceAtLeast(1f)
-        var aimY = (frame.goalBottomY - goalHeight * 0.15f).coerceIn(frame.goalTopY, frame.goalBottomY)
+        val goalHeight = (goal.bottomY - goal.topY).coerceAtLeast(1f)
+        var aimY = (goal.bottomY - goalHeight * 0.15f).coerceIn(goal.topY, goal.bottomY)
 
         val proximity = (1f - range / maxRange).coerceIn(0f, 1f)
-        val keeperBonus = if (frame.goalkeeperVisible) 0.15f else 0f
+        val keeperBonus = if (goal.goalkeeperVisible) 0.15f else 0f
         var authority =
-            (0.35f + 0.35f * proximity + 0.15f * frame.goalConfidence + keeperBonus)
+            (0.35f + 0.35f * proximity + 0.15f * goal.confidence + keeperBonus)
                 .coerceIn(0f, 1f)
 
         val shotType = ShotTypeEngine.select(frame, aimX, aimY)
@@ -84,15 +86,19 @@ object ShotContributor : GameplayContributor {
             }
         }
 
-        return EngineContribution(
-            engine = engineName,
+        return ActionIntent(
+            intent = ActionIntentType.SHOT,
             actionClass = ActionClass.SHOT,
-            targetX = aimX.coerceIn(0f, frame.captureWidth),
-            targetY = aimY.coerceIn(0f, frame.captureHeight),
+            sourceEngine = engineName,
+            confidence = minOf(world.confidence, goal.confidence).coerceIn(0f, 1f),
+            urgency = authority,
             authority = authority,
-            confidence = minOf(frame.confidence, frame.goalConfidence).coerceIn(0f, 1f),
-            durationHintMs = durationHint
-        )
+            targetX = aimX.coerceIn(0f, world.captureWidth),
+            targetY = aimY.coerceIn(0f, world.captureHeight),
+            durationHintMs = durationHint,
+            actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = "shot-open-corner"
+        ).toContribution()
     }
 
     override val antiLatency = com.assistant.latency.EngineAntiLatency(

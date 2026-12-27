@@ -200,20 +200,25 @@ object PlayerSwitchContributor : GameplayContributor {
                     if (draggedOutId >= 0) " draggedOut=$draggedOutId skipped" else "",
                 "PLAYERSWITCH"
             )
-            return EngineContribution(
-                engine = engineName,
+            val world = frame.worldState ?: com.assistant.ActionPhaseEstimator.deriveStateless(frame)
+            return ActionIntent(
+                intent = ActionIntentType.SWITCH_PLAYER,
                 actionClass = ActionClass.SWITCH,
-                targetX = desired.x.coerceIn(0f, frame.captureWidth),
-                targetY = desired.y.coerceIn(0f, frame.captureHeight),
+                sourceEngine = engineName,
+                confidence = world.confidence,
+                urgency = AUTHORITY,
                 authority = AUTHORITY,
-                confidence = frame.confidence,
+                targetX = desired.x.coerceIn(0f, world.captureWidth),
+                targetY = desired.y.coerceIn(0f, world.captureHeight),
                 durationHintMs = durationMs,
                 controlSlot = 3,
                 aimOriginX = cursor.x,
                 aimOriginY = cursor.y,
                 aimEntityId = cursor.id,
-                targetEntityId = desired.id
-            )
+                targetEntityId = desired.id,
+                actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+                expectedEffect = "switch-to-nearest-cover"
+            ).toContribution()
         } catch (_: Throwable) {
             return null
         }

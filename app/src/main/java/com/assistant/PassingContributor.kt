@@ -1,6 +1,9 @@
 package com.assistant
 
 import com.assistant.runtime.ActionClass
+import com.assistant.runtime.ActionIntent
+import com.assistant.runtime.ActionIntentType
+import com.assistant.runtime.ActionPhase
 import com.assistant.runtime.EngineCapability
 import com.assistant.runtime.EngineContribution
 import com.assistant.runtime.GameplayContributor
@@ -14,14 +17,21 @@ object PassingContributor : GameplayContributor {
 
     private const val CLOSE_PRESS_RADIUS_PX = 55f
 
-    override fun fastGate(frame: RuntimeFrame): Boolean =
-        frame.trusted && frame.hasBall && frame.passTargetX > 0f && frame.passTargetY > 0f
+    override fun fastGate(frame: RuntimeFrame): Boolean {
+        if (!frame.trusted || !frame.hasBall) return false
+        val ws = frame.worldState
+        return if (ws != null) ws.passTarget.valid
+        else (frame.passTargetX.isFinite() && frame.passTargetY.isFinite() &&
+            (frame.passTargetId != null || frame.viableLaneCount > 0 || frame.passTargetX != 0f || frame.passTargetY != 0f) &&
+            (frame.passTargetX != frame.ballX || frame.passTargetY != frame.ballY))
+    }
 
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!frame.trusted || !frame.hasBall) return null
-        val rx = frame.passTargetX
-        val ry = frame.passTargetY
-        if (rx <= 0f || ry <= 0f) return null
+        val world = frame.worldState ?: ActionPhaseEstimator.deriveStateless(frame)
+        if (!world.passTarget.valid) return null
+        val rx = world.passTarget.targetX
+        val ry = world.passTarget.targetY
         // Never double-fire on top of the user's own Pass press/tap.
         if ((frame.userIntentMask and UserIntentVision.slotBit(UserIntentVision.SLOT_PASS)) != 0 ||
             UserIntentVision.isPassJustRequested(140L)
@@ -33,11 +43,11 @@ object PassingContributor : GameplayContributor {
         for (i in 0 until entities.size) {
             val e = entities[i]
             if (!e.teammate) {
-                val d = hypot((e.x - frame.ballX).toDouble(), (e.y - frame.ballY).toDouble()).toFloat()
+                val d = hypot((e.x - world.ball.x).toDouble(), (e.y - world.ball.y).toDouble()).toFloat()
                 if (d < nearestDef) nearestDef = d
             }
         }
-        val passDist = hypot((rx - frame.ballX).toDouble(), (ry - frame.ballY).toDouble()).toFloat()
+        val passDist = hypot((rx - world.ball.x).toDouble(), (ry - world.ball.y).toDouble()).toFloat()
         // Crisp eFootball pass release: short tap (20..26 ms) releases immediately instead of
         // charging the power bar for 45+ ms while getting tackled/dispossessed.
         val durationMs = when {
@@ -45,16 +55,21 @@ object PassingContributor : GameplayContributor {
             passDist <= 180f -> 26L
             else -> 36L
         }
+        val authority = world.passTarget.bestLaneConfidence.coerceIn(0f, 1f)
 
-        return EngineContribution(
-            engine = engineName,
+        return ActionIntent(
+            intent = ActionIntentType.PASS,
             actionClass = ActionClass.PASS,
+            sourceEngine = engineName,
+            confidence = world.confidence,
+            urgency = authority,
+            authority = authority,
             targetX = rx,
             targetY = ry,
-            authority = frame.bestLaneConfidence.coerceIn(0f, 1f),
-            confidence = frame.confidence,
             durationHintMs = durationMs,
-            targetEntityId = frame.passTargetId
-        )
+            targetEntityId = world.passTarget.receiverId,
+            actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
+            expectedEffect = "pass-to-receiver"
+        ).toContribution()
     }
 }
