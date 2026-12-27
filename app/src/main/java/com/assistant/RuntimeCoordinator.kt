@@ -156,6 +156,7 @@ object RuntimeCoordinator {
         try { RuntimeDecisionLoop.reset() } catch (_: Throwable) {}
         try { com.assistant.runtime.GameplayEngineRegistry.resetAll() } catch (_: Throwable) {}
         try { FrameAssembler.reset() } catch (_: Throwable) {}
+        try { ActionPhaseEstimator.reset() } catch (_: Throwable) {}
         // Q68-53 (batch 5b): TelemetryRepository.reset() existed with no
         // caller — its first caller. Without it the repository's counters
         // survived a session reset and read stale into the next epoch.

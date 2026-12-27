@@ -12,6 +12,7 @@ object GameplayEngineRegistry {
     private val registeredNames = ConcurrentHashMap<String, Boolean>()
     private val lastContribution = ConcurrentHashMap<String, EngineContribution>()
     private val contributed = ConcurrentHashMap<String, AtomicLong>()
+    private val lastContributedMs = ConcurrentHashMap<String, AtomicLong>()
     private val failures = ConcurrentHashMap<String, AtomicLong>()
     private val collectCycles = AtomicLong(0L)
     // SPLENDOR_F31_TRUST_VISIBILITY: count frames rejected before contributors ever run.
@@ -33,7 +34,10 @@ object GameplayEngineRegistry {
      */
     fun recordDirectContribution(engineName: String, contribution: EngineContribution? = null) {
         if (!registeredNames.containsKey(engineName)) return
+        val nowMs = System.currentTimeMillis()
         contributed.computeIfAbsent(engineName) { AtomicLong(0L) }.incrementAndGet()
+        lastContributedMs.computeIfAbsent(engineName) { AtomicLong(0L) }.set(nowMs)
+        EngineExecutionTelemetry.recordContributed(engineName, nowMs)
         if (contribution != null) {
             lastContribution[engineName] = contribution
         }
@@ -136,8 +140,11 @@ object GameplayEngineRegistry {
                     contribution.aimOriginX?.isFinite() == false ||
                     contribution.aimOriginY?.isFinite() == false) continue
                 if (sessionEpoch.get() == epochAtStart) {
+                    val nowMs = System.currentTimeMillis()
                     lastContribution[c.engineName] = contribution
                     contributed.computeIfAbsent(c.engineName) { AtomicLong(0L) }.incrementAndGet()
+                    lastContributedMs.computeIfAbsent(c.engineName) { AtomicLong(0L) }.set(nowMs)
+                    EngineExecutionTelemetry.recordContributed(c.engineName, nowMs)
                 }
                 results.add(contribution)
             } catch (t: Throwable) {
@@ -187,8 +194,11 @@ object GameplayEngineRegistry {
                     contribution.aimOriginX?.isFinite() == false ||
                     contribution.aimOriginY?.isFinite() == false) continue
                 if (sessionEpoch.get() == epochAtStart) {
+                    val nowMs = System.currentTimeMillis()
                     lastContribution[c.engineName] = contribution
                     contributed.computeIfAbsent(c.engineName) { AtomicLong(0L) }.incrementAndGet()
+                    lastContributedMs.computeIfAbsent(c.engineName) { AtomicLong(0L) }.set(nowMs)
+                    EngineExecutionTelemetry.recordContributed(c.engineName, nowMs)
                 }
                 results.add(contribution)
             } catch (t: Throwable) {
@@ -209,7 +219,8 @@ object GameplayEngineRegistry {
             contributors.forEach { c -> try { c.reset() } catch (t: Throwable) { RuntimeLogger.log("Engine reset failed ${c.engineName}: ${t.message}", "RUNTIME") } }
             contributors.clear()
             registeredNames.clear()
-            lastContribution.clear(); contributed.clear(); failures.clear()
+            lastContribution.clear(); contributed.clear(); lastContributedMs.clear(); failures.clear()
+            EngineExecutionTelemetry.reset()
             collectCycles.set(0L)
             untrustedSkipped.set(0L)
             registrationGeneration.set(0L)
@@ -240,6 +251,12 @@ object GameplayEngineRegistry {
     fun contributedSnapshot(): Map<String, Long> {
         val out = HashMap<String, Long>(contributed.size)
         for ((k, v) in contributed) out[k] = v.get()
+        return out
+    }
+
+    fun lastContributedMsSnapshot(): Map<String, Long> {
+        val out = HashMap<String, Long>(lastContributedMs.size)
+        for ((k, v) in lastContributedMs) out[k] = v.get()
         return out
     }
 

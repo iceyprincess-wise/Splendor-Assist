@@ -467,7 +467,7 @@ class MagneticFeetAndInputUpgradeTest {
         assertEquals(7, carrier.id)
         assertTrue("Stationary carrier must inherit facing velocity from userIntentDirection", carrier.vy < -50f)
 
-        // Back-turned (requiresAdjustTouch = 1.0f) -> carrier-relative joystick MOVE, crisp 30ms, authority <= 0.72f
+        // Back-turned (requiresAdjustTouch = 1.0f) -> carrier-relative joystick MOVE, truthful 20 FPS 64ms, authority <= 0.72f
         val backTurnedOut = floatArrayOf(240f, 120f, 0.2f, 1.0f)
         val adjust = KickingPostureContributor.buildContributionFromNative(
             frame = frameStationary, carrierId = 7, carrierX = 200f, carrierY = 144f,
@@ -476,12 +476,12 @@ class MagneticFeetAndInputUpgradeTest {
         assertNotNull(adjust)
         assertEquals(ActionClass.MOVE, adjust!!.actionClass)
         assertEquals(7, adjust.targetEntityId)
-        assertEquals(30L, adjust.durationHintMs)
+        assertEquals(64L, adjust.durationHintMs)
         assertTrue("Posture MOVE authority must stay <= 0.72f so Agility V5 leads, got ${adjust.authority}", adjust.authority <= 0.72f)
 
         // Moderate pass misalignment (requiresAdjustTouch = 0f, user not pressing kick):
         // - In REACTIVE_ASSIST: suppressed (null) to avoid unsolicited PASS taps.
-        // - In BUTTON_HUB: crisp 24ms PASS (not 60ms!).
+        // - In BUTTON_HUB: truthful 20 FPS 62ms PASS.
         val moderateOut = floatArrayOf(310f, 138f, 0.55f, 0f)
         val prevMode = SmartAssistRepository.assistMode()
         try {
@@ -499,7 +499,7 @@ class MagneticFeetAndInputUpgradeTest {
             )
             assertNotNull(kick)
             assertEquals(ActionClass.PASS, kick!!.actionClass)
-            assertEquals(24L, kick.durationHintMs)
+            assertEquals(62L, kick.durationHintMs)
         } finally {
             SmartAssistRepository.setAssistModeForTest(prevMode)
         }

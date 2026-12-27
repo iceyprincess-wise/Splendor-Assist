@@ -13,6 +13,7 @@ import com.assistant.latency.EngineAntiLatency
 import com.assistant.overlay.interceptor.PerSourceTouchPolicy
 import com.assistant.runtime.ActionClass
 import com.assistant.runtime.EngineContribution
+import com.assistant.runtime.EngineExecutionTelemetry
 import com.assistant.runtime.GameplayEngineRegistry
 import com.assistant.runtime.RuntimeFrame
 import java.util.concurrent.atomic.AtomicLong
@@ -334,6 +335,9 @@ object RuntimeDecisionLoop {
 
             // ConAI Meta-Arbiter decision loop
             val best = ConAIEngine.arbitrate(frame, contributions, netHold)
+            if (best != null) {
+                EngineExecutionTelemetry.recordArbitrated(best.engine)
+            }
 
             if (best == null && !reactiveFiveDomainOnly) maybeTriggerParkedLane(frame)
 
@@ -352,6 +356,9 @@ object RuntimeDecisionLoop {
             val rawRequest = chooseRequest(best, parked, frame)
             val request = rawRequest?.copy(gestureEnvelope = mintOrRefreshGestureEnvelope(android.os.SystemClock.elapsedRealtime()))
             if (request == null) {
+                if (best != null) {
+                    EngineExecutionTelemetry.recordBlocked(best.engine, "choose-null")
+                }
                 if (chooseNull.get() == chooseNullBefore) {
                     idleNoContribution.incrementAndGet()
                     lastAction = "idle-no-contribution"
@@ -375,6 +382,7 @@ object RuntimeDecisionLoop {
             val terminalRequest = if (inCrowdedZone && resolvedRequest.duration > 115L) {
                 resolvedRequest.copy(duration = resolvedRequest.duration.coerceAtMost(115L))
             } else resolvedRequest
+            val winningEngine = terminalRequest.engine.ifBlank { best?.engine ?: "" }
 
             if (reactiveFiveDomainOnly) {
                 val ac = terminalRequest.actionClass
@@ -384,6 +392,7 @@ object RuntimeDecisionLoop {
                     val nowMs = System.currentTimeMillis()
                     if (lastMs > 0L && nowMs - lastMs < cdMs) {
                         idleNoContribution.incrementAndGet()
+                        EngineExecutionTelemetry.recordBlocked(winningEngine, "reactive-cooldown")
                         lastAction = "idle-reactive-cooldown"
                         return false
                     }
@@ -392,6 +401,7 @@ object RuntimeDecisionLoop {
 
             if (HybridExecutionTerminal.isMovementHold(terminalRequest) && !PerSourceTouchPolicy.isAuthorizationSatisfied(terminalRequest.source)) {
                 moveHeldNoTouch.incrementAndGet()
+                EngineExecutionTelemetry.recordBlocked(winningEngine, "no-touch-move")
                 lastAction = "idle-no-touch-move"
                 return false
             }
@@ -399,6 +409,7 @@ object RuntimeDecisionLoop {
             val requestSlot = slotForRequest(terminalRequest.actionClass)
             if (requestSlot >= 0 && frame.userIntentMask and UserIntentVision.slotBit(requestSlot) != 0) {
                 intentHeld.incrementAndGet()
+                EngineExecutionTelemetry.recordBlocked(winningEngine, "intent-held")
                 lastAction = "idle-intent-held"
                 return false
             }
@@ -410,6 +421,7 @@ object RuntimeDecisionLoop {
                 PhysicalTouchState.wasSlotRecentlyTapped(UserIntentVision.SLOT_PASS, 160L)
             ) {
                 intentHeld.incrementAndGet()
+                EngineExecutionTelemetry.recordBlocked(winningEngine, "user-pass-channel")
                 lastAction = "idle-user-pass-channel"
                 return false
             }
@@ -424,12 +436,15 @@ object RuntimeDecisionLoop {
                         val dot = (rdx / rlen) * userDir.dirX + (rdy / rlen) * userDir.dirY
                         if (dot < 0f) {
                             intentDirectionHeld.incrementAndGet()
+                            EngineExecutionTelemetry.recordBlocked(winningEngine, "intent-opposed")
                             lastAction = "idle-intent-opposed"
                             return false
                         }
                     }
                 }
             }
+
+            EngineExecutionTelemetry.recordAuthorized(winningEngine)
 
             // Register before publishing: the bus consumer runs on another thread.
             ActionOutcomeVerifier.recordDispatch(terminalRequest, frame)
@@ -439,13 +454,19 @@ object RuntimeDecisionLoop {
             // PULSE-3: submit leg (measurement only).
             if (accepted) try { com.assistant.RuntimePulseEngine.recordSubmit(terminalRequest.actionId.hashCode(), frame.capturedAtNanos, System.nanoTime()) } catch (_: Throwable) { }
             if (!accepted) {
-                if (!GestureBudgetGate.isDeferred(terminalRequest.actionId)) {
+                val deferred = GestureBudgetGate.isDeferred(terminalRequest.actionId)
+                EngineExecutionTelemetry.recordBlocked(
+                    winningEngine,
+                    if (deferred) "budget-deferred" else "bus-or-budget-rejected"
+                )
+                if (!deferred) {
                     routeRejected.incrementAndGet()
                     ActionOutcomeVerifier.cancelDispatch(terminalRequest.actionId)
                     SmartAssistMetrics.noteDecisionError()
                 }
             }
             if (accepted) {
+                EngineExecutionTelemetry.recordRouted(winningEngine)
                 terminalRequest.actionClass?.let { reactiveLastRoutedMs[it.ordinal] = System.currentTimeMillis() }
                 routed.incrementAndGet()
                 SmartAssistMetrics.noteActionTriggered()
@@ -739,18 +760,14 @@ object RuntimeDecisionLoop {
             endY = leadY.coerceAtLeast(0f),
             duration = run {
                 val raw = (ControlMappingTrainer.personalDuration(best.actionClass, best.durationHintMs) * executionBias(best.actionClass)).toLong()
-                val clean = if (isDiscrete) {
-                    antiLatency.cleanseDuration(raw, isDiscreteTap = true)
-                } else {
-                    antiLatency.cleanseDuration(raw + congestionStretchMs, isDiscreteTap = false)
-                }
+                val stretched = raw + congestionStretchMs
                 when {
-                    best.barge -> clean.coerceIn(72L, 96L)
-                    isDiscrete -> clean.coerceIn(60L, 78L)
-                    best.actionClass == ActionClass.MOVE -> clean.coerceIn(62L, 82L)
-                    best.actionClass == ActionClass.EVADE -> clean.coerceIn(72L, 92L)
-                    best.actionClass == ActionClass.DEFEND -> clean.coerceIn(68L, 88L)
-                    else -> clean
+                    best.barge -> stretched.coerceIn(72L, 96L)
+                    isDiscrete -> antiLatency.cleanseDuration(raw, isDiscreteTap = true).coerceIn(62L, 78L)
+                    best.actionClass == ActionClass.MOVE -> stretched.coerceIn(62L, 82L)
+                    best.actionClass == ActionClass.EVADE -> stretched.coerceIn(72L, 92L)
+                    best.actionClass == ActionClass.DEFEND -> stretched.coerceIn(68L, 88L)
+                    else -> antiLatency.cleanseDuration(stretched, isDiscreteTap = false)
                 }
             }
         )
@@ -859,6 +876,7 @@ object RuntimeDecisionLoop {
         gateBlocked.set(0L); staleFrame.set(0L); settingsExit.set(0L); routeRejected.set(0L); chooseNull.set(0L)
         moveHeldNoTouch.set(0L); intentHeld.set(0L); intentDirectionHeld.set(0L)
         lastAction = "none"; lastWeight = 0f; lastUpdatedMs = 0L
+        EngineExecutionTelemetry.reset()
     }
 
     fun decisionRuntimeSnapshot(): Map<String, Any> = mapOf(
@@ -887,6 +905,7 @@ object RuntimeDecisionLoop {
         "lastUpdatedMs" to lastUpdatedMs,
         "mappingUiMode" to ControlMappingTrainer.uiMode.name,
         "mappingMatchActive" to ControlMappingTrainer.matchActive,
-        "mappingTrainedSlots" to ControlMappingTrainer.trainedSlots()
+        "mappingTrainedSlots" to ControlMappingTrainer.trainedSlots(),
+        "engineFunnel" to EngineExecutionTelemetry.summarySnapshot()
     )
 }

@@ -646,7 +646,13 @@ object FrameAssembler {
             unmarkedOpponentIds = unmarkedOpponentIds,
             latency = latencySnap
         )
-        lastFrame = enriched
+        val worldState = try {
+            ActionPhaseEstimator.update(enriched, scene)
+        } catch (_: Throwable) {
+            null
+        }
+        val enrichedWithWorld = if (worldState != null) enriched.copy(worldState = worldState) else enriched
+        lastFrame = enrichedWithWorld
         // CURSOR-ID (Phase 5): the first consumer hook is observation
         // only — log the ring identity against the defenderId the
         // frame carries, so a session proves whether the "controlled
@@ -664,7 +670,7 @@ object FrameAssembler {
                 )
             }
         } catch (_: Throwable) { }
-        return enriched
+        return enrichedWithWorld
     }
 
     fun current(): RuntimeFrame? = lastFrame
@@ -683,6 +689,7 @@ object FrameAssembler {
         }
         frameCounter.set(0L)
         lastFrame = null
+        try { ActionPhaseEstimator.reset() } catch (_: Throwable) { }
     }
 
     fun frameRuntimeSnapshot(): Map<String, Any> {

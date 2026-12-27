@@ -19,4 +19,6 @@ if [ -z "${JAVA_HOME:-}" ] && [ -d "$HOME/jdk17" ]; then
     export JAVA_HOME
 fi
 python3 tools/verify-native-contracts.py || exit 1
+echo "== tools/verify-kicking-posture.py =="
+python3 tools/verify-kicking-posture.py || exit 1
 echo "ALL PROOFS PASS"

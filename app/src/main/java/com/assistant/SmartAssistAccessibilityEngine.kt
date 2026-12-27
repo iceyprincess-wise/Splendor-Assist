@@ -373,7 +373,7 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
                     }
                 },
                 null,
-                origin = "bus:${request.source}",
+                origin = request.engine.ifBlank { "bus:${request.source}" },
                 source = request.source,
                 actionIdParam = request.actionId,
                 busAcceptedParam = request.busAccepted,
@@ -387,9 +387,12 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
                 activeContinuedStroke = null
                 joystickStrokeController.reset()
                 lastRejectReason = GestureExecutionAuthority.lastRejectReason
+                com.assistant.runtime.EngineExecutionTelemetry.recordBlocked(request.engine, "dispatch:$lastRejectReason")
                 cancelTracking(request.actionId, lastRejectReason)
                 releaseDispatch()
             } else {
+                com.assistant.runtime.EngineExecutionTelemetry.recordDispatched(request.engine)
+                ActionPhaseEstimator.notifyDispatch(request.actionClass)
                 recordDispatchForRate()
                 ControlMappingTrainer.recordDispatch(request.phase, request.duration)
             }

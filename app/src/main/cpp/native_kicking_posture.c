@@ -11,14 +11,8 @@
 #define M_PI 3.14159265358979323846f
 #endif
 
-static inline float fast_inv_sqrt(float x) {
-    float xhalf = 0.5f * x;
-    union { int i; float f; } u;
-    u.f = x;
-    u.i = 0x5f3759df - (u.i >> 1);
-    u.f = u.f * (1.5f - xhalf * u.f * u.f);
-    return u.f;
-}
+/* Noise floor for reliable movement-derived heading proxy: 15.0 px/s (15^2 = 225). */
+#define MIN_FACING_SPEED_SQ 225.0f
 
 static inline float fast_atan2f(float y, float x) {
     if (x == 0.0f && y == 0.0f) return 0.0f;
@@ -63,7 +57,7 @@ Java_com_assistant_NativeBridge_nativeKickingPostureImpl(
     
     float targetAngleRad = fast_atan2f(dy, dx);
     float vMagSq = carrierVx * carrierVx + carrierVy * carrierVy;
-    float facingAngleRad = (vMagSq > 0.01f) ? fast_atan2f(carrierVy, carrierVx) : targetAngleRad;
+    float facingAngleRad = (vMagSq >= MIN_FACING_SPEED_SQ) ? fast_atan2f(carrierVy, carrierVx) : targetAngleRad;
 
     float diffRad = targetAngleRad - facingAngleRad;
     
@@ -80,18 +74,25 @@ Java_com_assistant_NativeBridge_nativeKickingPostureImpl(
     float requiresAdjustTouch = 0.0f;
 
     if (absDiffDeg > 60.0f) {
+        float ramp = (absDiffDeg - 60.0f) / 50.0f;
+        if (ramp > 1.0f) ramp = 1.0f;
         float maxCorrectionRad = 0.4363323f;
+        float appliedCorrectionRad = maxCorrectionRad * ramp;
         float sign = (diffRad > 0.0f) ? 1.0f : -1.0f;
-        float correctedAngleRad = targetAngleRad - (sign * maxCorrectionRad);
+        float correctedAngleRad = targetAngleRad - (sign * appliedCorrectionRad);
         
         float dMagSq = dx * dx + dy * dy;
-        float dist = (dMagSq > 0.0f) ? (1.0f / fast_inv_sqrt(dMagSq)) : 0.0f;
+        float dist = (dMagSq > 0.0f) ? sqrtf(dMagSq) : 0.0f;
         
         correctedX = carrierX + cosf(correctedAngleRad) * dist;
         correctedY = carrierY + sinf(correctedAngleRad) * dist;
         
-        correctedX = (correctedX < 0.0f) ? 0.0f : ((correctedX > pitchWidth) ? pitchWidth : correctedX);
-        correctedY = (correctedY < 0.0f) ? 0.0f : ((correctedY > pitchHeight) ? pitchHeight : correctedY);
+        if (pitchWidth > 0.0f) {
+            correctedX = (correctedX < 0.0f) ? 0.0f : ((correctedX > pitchWidth) ? pitchWidth : correctedX);
+        }
+        if (pitchHeight > 0.0f) {
+            correctedY = (correctedY < 0.0f) ? 0.0f : ((correctedY > pitchHeight) ? pitchHeight : correctedY);
+        }
         
         if (absDiffDeg > 110.0f) {
             requiresAdjustTouch = 1.0f;

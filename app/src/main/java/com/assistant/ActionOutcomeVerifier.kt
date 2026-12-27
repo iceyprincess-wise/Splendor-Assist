@@ -143,6 +143,7 @@ object ActionOutcomeVerifier {
                     // Clean up orphaned MOVE/EVADE entries not tracked by OutcomePolicy.
                     if (!pre.causalConfirmed && (pre.actionClass == ActionClass.MOVE || pre.actionClass == ActionClass.EVADE)) {
                         effectFailedCount++
+                        com.assistant.runtime.EngineExecutionTelemetry.recordOutcome(pre.request.engine, false)
                         val strokePx = hypot((pre.request.endX - pre.request.startX).toDouble(), (pre.request.endY - pre.request.startY).toDouble()).toInt()
                         RuntimeLogger.log(
                             "FRAME_EFFECT actionId=$id dispatchAccepted=true visualMotionObserved=${pre.visualMotionSeen} " +
@@ -169,6 +170,7 @@ object ActionOutcomeVerifier {
                 if (evidence.causalEffectConfirmed) {
                     pre.causalConfirmed = true
                     effectConfirmedCount++
+                    com.assistant.runtime.EngineExecutionTelemetry.recordOutcome(pre.request.engine, true)
                     try {
                         com.assistant.RuntimePulseEngine.recordEffectConfirmed(
                             pre.confirmAtNanos, obsNanos, pre.frame.frameId, currentFrame.frameId
@@ -280,7 +282,12 @@ object ActionOutcomeVerifier {
                 }
             }
             val engineName = takeEngine(id)
-            engineName?.let { engine -> EngineCreditStore.recordOutcome(engine, observed) }
+            engineName?.let { engine ->
+                EngineCreditStore.recordOutcome(engine, observed)
+                if (pre == null || !pre.causalConfirmed) {
+                    com.assistant.runtime.EngineExecutionTelemetry.recordOutcome(engine, causal)
+                }
+            }
             val strokePx = if (pre != null) {
                 hypot((pre.request.endX - pre.request.startX).toDouble(), (pre.request.endY - pre.request.startY).toDouble()).toInt()
             } else -1

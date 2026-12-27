@@ -19,12 +19,13 @@ import java.util.concurrent.atomic.AtomicBoolean
  * registered engine, is it ACTIVE or IDLE, what did it last do, and when
  * did the logger last see it act.
  *
- * PROVEN SOURCE OF TRUTH (live HEAD 3bebb7ce, traced, not assumed):
- * - 65 contributors registered in AppContributorRegistration
- *   (EXPECTED_CONTRIBUTOR_COUNT = 65); GameplayEngineRegistry.collect()
+ * PROVEN SOURCE OF TRUTH:
+ * - 34 contributors registered in AppContributorRegistration
+ *   (EXPECTED_CONTRIBUTOR_COUNT = 34); GameplayEngineRegistry.collect()
  *   runs them once per assembled frame from RuntimeDecisionLoop.onFrame().
- * - GameplayEngineRegistry.lastContributionSnapshot() = the latest
- *   accepted contribution per engine (WHAT it last did, no timestamp).
+ * - GameplayEngineRegistry exposes lastContributionSnapshot(), contributedSnapshot(),
+ *   lastContributedMsSnapshot(), and failuresSnapshot().
+ * - EngineExecutionTelemetry exposes per-engine 5-stage execution funnel snapshots.
  * - EngineCreditStore.diagnostics() = per-engine credit (outcome memory).
  *
  * HARD CONSTRAINTS (Ed, 2026-11-30):
@@ -66,26 +67,16 @@ import java.util.concurrent.atomic.AtomicBoolean
  * cross contributors from the frame ball position — a contract change
  * needing Ed's word, NOT built here.
  *
- * SURROUNDINGS CHECK (Ed's rule, 2026-11-30 ~23:25 WAT — verified
- * this piece, live HEAD 3bebb7ce): App.kt wiring point is :162
- * `GhostLogger.start()` inside `if (isMainProcess)` (:159), storage
- * ready since :97, so the 1-line `EngineLogger.start()` after :162
- * cannot disturb the lines around it and cannot run before storage.
- * Registry readers verified present (getRegisteredNames,
- * lastContributionSnapshot, collectCycleCount); per-engine
- * contributed/failures/lastAct snapshots are still ABSENT (the
- * unblocker is unbuilt). `engine.log` filename is unused repo-wide
- * (only the word "Engine.log" inside a MemoryMonitorEngine log line).
- * EngineStateClassifier has zero live callers besides this file.
- * Rotation target engine.log.1 is written by no other logger.
+ * SURROUNDINGS CHECK: App.kt wiring point is `GhostLogger.start()` inside
+ * `if (isMainProcess)`. Registry readers verified present
+ * (getRegisteredNames, lastContributionSnapshot, collectCycleCount,
+ * contributedSnapshot, failuresSnapshot, lastContributedMsSnapshot) alongside
+ * EngineExecutionTelemetry 5-stage funnel snapshots. `engine.log` filename is
+ * unused repo-wide. Rotation target engine.log.1 is written by no other logger.
  *
  * HONEST LIMITS (see ENGINE_LOGGER_REPORT.md for the full map):
- * - "When did engine X last act" is logger-observed (change seen at a
- *   poll), not registry-stamped: EngineContribution has no timestamp
- *   and per-engine counts/failures are private in the registry. Until
- *   the minimal registry unblocker lands (needs Ed's word), per-engine
- *   counts/failures read UNKNOWN and an engine contributing the
- *   identical value twice in a row reads IDLE.
+ * - Last-act timestamps now come from GameplayEngineRegistry.lastContributedMsSnapshot()
+ *   when present, with logger-observed change detection as fallback.
  * - Non-contributor engines have NO observable state and are NOT listed
  *   as ACTIVE/IDLE here: MagneticDashAnchor (pure static math, carried
  *   by DashAnchorContributor), MarkingEngine (private state, carried by
@@ -93,8 +84,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  *   carried by GK_DECISION lines already in Field logs — NOT re-emitted
  *   here), the ~50 keeper interceptor engines (pure functions on the GK
  *   decision path), and "troopers" (no file of that name exists in the
- *   repo — Ed must name the class). Listing any of them ACTIVE would be
- *   fabrication, so the logger reports only what the registry proves.
+ *   repo). Listing any of them ACTIVE would be fabrication, so the logger
+ *   reports only what the registry proves.
  *
  * WIRING (not done in this piece — one line, parent push decides):
  *   EngineLogger.start() next to GhostLogger.start() in App.onCreate
@@ -215,6 +206,9 @@ object EngineLogger {
         val nowMs = System.currentTimeMillis()
         val names = GameplayEngineRegistry.getRegisteredNames()
         val snapshot = GameplayEngineRegistry.lastContributionSnapshot()
+        val contributedCounts = GameplayEngineRegistry.contributedSnapshot()
+        val failureCounts = GameplayEngineRegistry.failuresSnapshot()
+        val lastContributedMs = GameplayEngineRegistry.lastContributedMsSnapshot()
         val credit = try { EngineCreditStore.diagnostics() } catch (_: Throwable) { emptyMap() }
         var active = 0
         var idle = 0
@@ -243,7 +237,8 @@ object EngineLogger {
             }
             val prev = prevSeen[name]
             val last = lastActMs[name] ?: 0L
-            val (state, newLast) = EngineStateClassifier.classify(prev, cur, nowMs, last, null)
+            val regLastAct = lastContributedMs[name]?.takeIf { it > 0L }
+            val (state, newLast) = EngineStateClassifier.classify(prev, cur, nowMs, last, regLastAct)
             if (cur != null) prevSeen[name] = cur
             if (newLast != last) lastActMs[name] = newLast
             when (state) {
@@ -258,8 +253,19 @@ object EngineLogger {
                 } else {
                     val creditVal = credit[name]?.get("effective")?.toString()
                     val ageMs = if (newLast > 0L) nowMs - newLast else null
+                    val funnel = com.assistant.runtime.EngineExecutionTelemetry.snapshotFor(name)
                     sb.append(
-                        EngineLogRow.format(ts(nowMs), name, state, ageMs, cur, creditVal)
+                        EngineLogRow.format(
+                            ts = ts(nowMs),
+                            name = name,
+                            state = state,
+                            lastActAgeMs = ageMs,
+                            c = cur,
+                            credit = creditVal,
+                            count = contributedCounts[name] ?: 0L,
+                            failures = failureCounts[name] ?: 0L,
+                            funnel = funnel
+                        )
                     ).append('\n')
                 }
             }

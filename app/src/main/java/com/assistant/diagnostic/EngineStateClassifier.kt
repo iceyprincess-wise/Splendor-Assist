@@ -100,7 +100,10 @@ object EngineLogRow {
         state: EngineState,
         lastActAgeMs: Long?,
         c: ObservedContribution?,
-        credit: String?
+        credit: String?,
+        count: Long? = null,
+        failures: Long? = null,
+        funnel: com.assistant.runtime.EngineFunnelSnapshot? = null
     ): String {
         val sb = StringBuilder()
         sb.append("ENGINE ").append(ts).append(' ').append(name).append(' ').append(state)
@@ -122,9 +125,18 @@ object EngineLogRow {
                 .append(" def=").append(c.defenseMode)
                 .append(" weight=").append(c.weight)
             if (credit != null) sb.append(" credit=").append(credit)
-            sb.append(" count=UNKNOWN failures=UNKNOWN")
-        } else {
-            sb.append(" count=UNKNOWN failures=UNKNOWN")
+        }
+        sb.append(" count=").append(count?.toString() ?: "UNKNOWN")
+            .append(" failures=").append(failures?.toString() ?: "UNKNOWN")
+        if (funnel != null) {
+            sb.append(" arb=").append(funnel.arbitrated)
+                .append(" auth=").append(funnel.authorized)
+                .append(" disp=").append(funnel.dispatched)
+                .append(" blk=").append(funnel.blocked)
+                .append(" eff=").append(funnel.effectConfirmed)
+            if (funnel.blocked > 0L) {
+                sb.append(" blkReason=").append(funnel.lastBlockedReason)
+            }
         }
         return sb.toString()
     }

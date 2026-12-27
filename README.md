@@ -1,90 +1,105 @@
-# efootball-ingame-effective-overlay-assistant-for-smartassist-users
+# Splendor-Assist
 
-App details require proper study and trace of the repository.
-There two modules: App and Core.
+An **external Android Smart Assist companion overlay** for **eFootball 2027**, built strictly on safe, standard Android APIs (`MediaProjection`, `AccessibilityService.dispatchGesture`, API 26+ `continueStroke`, API 29+ thermal APIs, API 31+ ADPF).
 
-Compulsory Agent tasked Target: Real Deep investigation and fixes of issues in repository 
+> Agent rules and verification standards live in [`AGENTS.md`](./AGENTS.md) (and [`Agent.md`](./Agent.md)).
 
-FIX Defects & 
-death paths — unreachable code, broken control flow, crashes, swallowed errors (minimum 20+ DO NOT FAKE OR FABRICATE)
+## What It Is (and Is Not)
 
-FIX Fabricated/hard-coded telemetry — hardcoded values posing as real 
-measurements, faked counters/stats (minimum 20+ DO NOT FAKE OR FABRICATE)
+- **Is**: A real-time visual perception, canonical world-state estimation, football-intelligence contributor, arbitration, input-dispatch, and closed-loop outcome-verification app that sends standard Android touch gestures cooperating with eFootball's own Smart Assist input processing.
+- **Is NOT**: A memory editor, Game Guardian clone, root hook, or game-process patcher. It has **no access** to internal eFootball or Unreal Engine APIs (`UAnimInstance`, `UAnimMontage`, `UCharacterMovementComponent`, player skeleton, or private animation state).
 
-FIX Discarded results — computations or 
-gesture results that are calculated but never actually used to affect what 
-happens on screen (minimum 20+ DO NOT FAKE OR FABRICATE)
+## Timing Model
 
-FIX Decorative flags — flags set but never read, or read but never meaningfully influencing behavior (minimum 20+ DO NOT FAKE OR FABRICATE)
+- **Capture target**: **60 FPS** screen capture (`MemoryCaptureGateEngine.targetFps`), deduplicated via `nativeFrameSame` in `OverlayService`.
+- **eFootball game tick**: **20 FPS** (`~50 ms/tick`). Real game state updates flow downstream only when frame content changes.
+- **Measured timing domains**: `TimingDomainSnapshot` separates `capturedAtNanos`, `assembledAtMs`, `frameAgeMs`, `measuredDeltaMs`, `captureTargetFps`, `estimatedGameTickMs`, and `displayRefreshHz`.
 
-📌 Refer to Agent.md for more instructions and further information.
+## Actual Module Layout
 
-DETAILS ABOUT APP:
+Two Gradle modules plus native C/C++ and verification proofs:
 
-## Audit Report: Splendor-Assist Repository
-## Introduction:
- The Splendor-Assist repository on GitHub is a project created by iceyprincess-wise, aimed at providing an overlay assistant for the football game Efootball 2027. This report provides a detailed audit of the repository, including its files, engines, and potential impact on live gameplay.
+- `core/` — Canonical runtime contracts and execution infrastructure:
+  - `core/src/main/java/com/assistant/runtime/` — `RuntimeFrame`, `FootballWorldState`, `ActionPhase`, `ActionIntent`, `SmartAssistContext`, `EngineLifecycleState`, `EngineExecutionTelemetry`, `GameplayEngineRegistry`.
+  - `core/src/main/java/com/assistant/execution/` — `PerSourceTouchPolicy`, `HybridExecutionTerminal`, `GestureBudgetGate`, `CentralExecutionBus`, `DispatchBounds`.
+  - `core/src/main/java/com/assistant/latency/` — `EngineAntiLatency`, `AntiLatencyHub`.
+- `app/` — Android service, perception, contributors, decision loop, dispatch, verification, diagnostics:
+  - Perception & world state: `OverlayService`, `VisionCore`, `SceneTracker`, `FrameAssembler`, `ActionPhaseEstimator`.
+  - Gameplay contributors: **34 registered contributors** (`AppContributorRegistration.EXPECTED_CONTRIBUTOR_COUNT = 34`), including `KickingPostureContributor`, `SmartAssistUltimateCorrectorEngine`, `MagneticFeetContributor`, attacking, passing, crossing, midfield, defending, and GK contributors.
+  - Arbitration & decision: `ConAIEngine`, `RuntimeDecisionLoop`.
+  - Input dispatch: `SmartAssistAccessibilityEngine`, `ContinuousJoystickStrokeController`, `GestureExecutionAuthority`.
+  - Closed-loop verification & telemetry: `ActionOutcomeVerifier`, `EngineCreditStore`, `diagnostic/EngineStateClassifier`, `diagnostic/EngineLogger`.
+- `app/src/main/cpp/` — Native C/C++ libraries (`native_kicking_posture.c`, `native_contract.h`, vision/preprocessing and gameplay compute routines).
+- `tools/` — Executable proofs (`run-proofs.sh`, `verify-native-contracts.py`, `verify-kicking-posture.py`, `verify-agility-physics-v5.py`, `verify-termux-aapt2.py`).
 
-## File Audit:
- The repository contains over 500 files, written in various programming languages such as Kotlin, Nix, Python, and Shell. The files are organized into several directories, including:
- * `src`: Contains the source code for the overlay assistant.
- * `res`: Contains resource files, such as images and fonts
- * `assets`: Contains asset files, such as 3D models and textures
- * `config`: Contains configuration files for the overlay assistant.
+## Runtime Architecture
 
-## Engine Audit:
- The repository contains several engines, including:
- * `GameEngine`: Responsible for rendering the game overlay.
- * `OverlayEngine`: Responsible for managing the overlay's UI and logic.
- * `NetworkEngine`: Responsible for handling network communications.
- * `AudioEngine`: Responsible for handling audio playback. 
+```text
+eFootball Screen (20 FPS game ticks)
+   ↓
+MediaProjection Capture (60 FPS target, nativeFrameSame deduplication)
+   ↓
+VisionCore + SceneTracker + FrameAssembler
+   ↓
+FootballWorldState + ActionPhaseEstimator (canonical external state)
+   ↓
+GameplayEngineRegistry (34 contributors + Smart Assist modes -> ActionIntent / EngineContribution)
+   ↓
+ConAIEngine (arbitration)
+   ↓
+RuntimeDecisionLoop (duration shaping, anti-latency, intent checks)
+   ↓
+PerSourceTouchPolicy + GestureBudgetGate + CentralExecutionBus
+   ↓
+SmartAssistAccessibilityEngine / ContinuousJoystickStrokeController
+   ↓
+GestureExecutionAuthority (dispatchGesture / Shell backends)
+   ↓
+eFootball input layer & native animations
+   ↓
+ActionOutcomeVerifier + EngineExecutionTelemetry (5-stage funnel) + EngineLogger
+```
 
-## Engine Status:
-The engines are currently in the following states:
- * `GameEngine`: Active
- * `OverlayEngine`: Active
- * `NetworkEngine`: Partially active (only handles local network communications)
- * `AudioEngine`: Static (not currently in use)
+### 5-Stage Engine Telemetry Funnel
 
-## Conditions that Can't be Met:
- The following conditions cannot be met in Efootball 2027:
- * `GameEngine`: Requires a 64-bit operating system, which may not be compatible with all users' systems.
- * `OverlayEngine`: Requires a minimum of 4GB RAM, which may not be available on all users' systems.
- * `NetworkEngine`: Requires a stable internet connection, which may not be available in all regions.
+`EngineExecutionTelemetry` separates internal calculation from physical effect:
 
-## Impact on Live Gameplay:
- The overlay assistant has the potential to impact live gameplay in several ways:
- * `GameEngine`: May cause performance issues if not optimized properly.
- * `OverlayEngine`: May cause UI lag or glitches if not properly managed.
- * `NetworkEngine`: May cause network latency or disconnections if not properly handled.
- * `AudioEngine`: May cause audio glitches or lag if not properly implemented.
+`contributed → arbitrated → authorized → routed/dispatched | blocked(reason) → effectConfirmed / effectFailed`
 
-## Weaknesses and Bottlenecks:
-The following weaknesses and bottlenecks were identified:
- * `GameEngine`: May be vulnerable to crashes or freezes if not properly optimized.
- * `OverlayEngine`: May be vulnerable to UI glitches or lag if not properly managed.
- * `NetworkEngine`: May be vulnerable to network latency or disconnections if not properly handled.
- * `AudioEngine`: May be vulnerable to audio glitches or lag if not properly implemented. 
+`EngineLogger` writes `engine.log` with real registry `count`, `failures`, `lastAct` timestamps (`lastContributedMsSnapshot()`), and per-engine funnel counters (`arb`, `auth`, `disp`, `blk`, `eff`, `blkReason`).
 
-## Fixes and Recommendations:
-The following fixes and recommendations are proposed:
- * `GameEngine`: Optimize the engine for better performance and stability
- * `OverlayEngine`: Implement proper UI management and optimization techniques.
- * `NetworkEngine`: Implement proper network handling and error checking.
- * `AudioEngine`: Implement proper audio handling and optimization techniques. 
+## Wave 1 Status & Upgrade Roadmap
 
-## Conclusion:
- The Splendor-Assist repository is a complex project that requires careful attention to detail and optimization. The engines and files within the repository have the potential to impact live gameplay, and it is essential to address the weaknesses and bottlenecks identified in this report. By implementing the proposed fixes and recommendations, the overlay assistant can be improved to provide a better user experience.
+- **Implemented in this codebase**:
+  - Canonical `FootballWorldState`, `ActionPhase`, `ActionIntent`, `SmartAssistContext`, `TimingDomainSnapshot`, `EngineLifecycleState`, and `EngineExecutionTelemetry` contracts in `:core`.
+  - `ActionPhaseEstimator` integrated into `FrameAssembler` and `RuntimeCoordinator`.
+  - `KickingPostureContributor` + `native_kicking_posture.c` upgraded (proportional ramp `60°→110°+`, `15 px/s` facing noise floor, exact `sqrtf`, atomic `passTarget.valid` eliminating ball-position fallback, bounded `SceneTracker` carrier fallback, `* 20f` fallback cadence, tangential user-intent harmony, truthful 20 FPS duration hints `62L`/`64L`/`68L`, `ActionIntent.toContribution()`).
+  - `SmartAssistUltimateCorrectorEngine` thread-local zero-filled buffers with finite guards.
+  - `RuntimeDecisionLoop.chooseRequest()` dead double-clamp fixed so `MOVE`/`DEFEND` hints are respected inside valid bounds (`62L..82L`, `68L..88L`).
+  - Real 5-stage funnel telemetry wired across `GameplayEngineRegistry`, `RuntimeDecisionLoop`, `SmartAssistAccessibilityEngine`, `ActionOutcomeVerifier`, `EngineStateClassifier`, and `EngineLogger`.
+- **Remaining roadmap waves** (not yet upgraded against `FootballWorldState`):
+  - Remaining individual contributors (MagneticFeet, passing, shooting, midfield, defence, GK) migrating incrementally to `FootballWorldState` + `ActionIntent`.
+  - Replacing `FrameAssembler` single-frame velocity overwrite with full temporal tracking validation.
+  - Real-device eFootball 2027 match validation of gesture acceptance and visual animation response.
 
-## Recommendations for Future Development:
- * Implement proper testing and debugging techniques to ensure the stability and performance of the overlay assistant.
- * Consider implementing a feedback system to allow users to report issues and provide suggestions for improvement.
- * Continuously monitor and optimize the overlay assistant to ensure it remains compatible with future updates to Efootball 2027. 
+## Build, Proof & Test Commands
 
-## Appendix:
- The following appendix provides additional information and resources related to the audit report:
- * `Engine Documentation`: Provides detailed documentation for each engine, including their purpose, functionality, and optimization techniques
- * `File Structure`: Provides a detailed overview of the file structure and organization within the repository.
- * `Troubleshooting Guide`: Provides a guide for troubleshooting common issues and errors that may occur with the overlay assistant.
+```sh
+# Executable native/JNI/Termux proofs (gcc -Wall -Werror + java -Xcheck:jni)
+sh tools/run-proofs.sh
+python3 tools/verify-agility-physics-v5.py
 
-This report is intended to provide a comprehensive overview of the Splendor-Assist repository and its potential impact on live gameplay. It is essential to carefully review and implement the proposed fixes and recommendations to ensure the overlay assistant provides a better user experience.
+# Unit tests
+./gradlew :core:testDebugUnitTest :app:testDebugUnitTest --no-daemon -Pkotlin.compiler.execution.strategy=in-process
+
+# Release lint (warningsAsErrors = true, abortOnError = true) & Kotlin compile
+./gradlew :app:lintVitalRelease :app:compileReleaseKotlin --no-daemon -Pkotlin.compiler.execution.strategy=in-process
+```
+
+CI (`.github/workflows/build-release.yml`) automatically bumps `versionCode` and builds the signed release APK on push to `main`.
+
+## Limitations
+
+- Android's public API surface does not expose eFootball's internal animation controller, player skeleton, or input queue.
+- Unit tests and host proofs validate contracts and math; they **do not** replace live on-device eFootball 2027 gameplay testing.
+- `PerSourceTouchPolicy` intentionally blocks autonomous `MOVE` gestures when touch authorization is absent to respect physical user input.

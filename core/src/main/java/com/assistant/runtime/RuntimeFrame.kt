@@ -440,7 +440,9 @@ data class RuntimeFrame(
      */
     val switchCandidateId: Int = -1,
     /** Live lock-free latency snapshot published by AntiLatencyHub for every engine consuming this frame. */
-    val latency: com.assistant.latency.LatencySnapshot = com.assistant.latency.AntiLatencyHub.current()
+    val latency: com.assistant.latency.LatencySnapshot = com.assistant.latency.AntiLatencyHub.current(),
+    /** Canonical externally inferred football world state assembled once per frame (null in legacy synthetic fixtures). */
+    val worldState: FootballWorldState? = null
 ) {
     // RF-D1/RF-D2: computed ONCE at frame construction (was a getter recomputed ~105x/frame across
     // all contributors and loops). Every field here is immutable, so caching eliminates thousands of
