@@ -96,8 +96,9 @@ object PlayerDetector {
                 if (aspectRatio < 0.24f && longSide > 22f) continue
             }
 
-            // OMEGA FIX: Dynamic Wide Camera Depth Scaling
-            val depthFactor = if (centerY < captureHeight * 0.5f) 0.25f else 1.0f
+            // OMEGA FIX: Smooth Unreal 3D perspective depth scaling by screen Y
+            val yNorm = (centerY / captureHeight.coerceAtLeast(1f)).coerceIn(0f, 1f)
+            val depthFactor = (0.30f + 0.70f * yNorm)
             val effectivePixelCount = blob.pixelCount / depthFactor
 
             val jersey = JerseyColorSegmentation.classifyAdaptive(

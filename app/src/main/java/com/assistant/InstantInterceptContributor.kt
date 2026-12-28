@@ -157,18 +157,25 @@ object InstantInterceptContributor : GameplayContributor {
         if (nativeBuffer[0] <= 0.5f) return null
         if (!nativeBuffer[1].isFinite() || !nativeBuffer[2].isFinite() || !nativeBuffer[3].isFinite()) return null
 
+        val defender = frame.defenderId?.let { id -> frame.entities.firstOrNull { it.id == id && it.teammate && !it.isGoalkeeper } }
+            ?: frame.cursorId?.let { id -> frame.entities.firstOrNull { it.id == id && it.teammate && !it.isGoalkeeper } }
+            ?: frame.entities.filter { it.teammate && !it.isGoalkeeper }
+                .minByOrNull { hypot((it.x - world.ball.x).toDouble(), (it.y - world.ball.y).toDouble()) }
+
         val predictedDist = nativeBuffer[4]
         val phase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN
         if (predictedDist.isFinite() && predictedDist > BallOwnershipEngine.MAX_OWNERSHIP_DISTANCE) {
             val pred = BallTrajectoryPredictor.current()
             if (pred.valid) {
-                val defender = frame.entities.firstOrNull { it.id == frame.defenderId && it.teammate }
                 val myX = defender?.x ?: (world.ball.x - 80f).coerceAtLeast(0f)
                 val myY = defender?.y ?: world.ball.y
                 val cut = BallPathInterceptEngine.interceptPoint(
                     pred.currentX, pred.currentY, pred.velocityX, pred.velocityY, myX, myY
                 )
                 if (cut != null) {
+                    if (defender != null && hypot((cut.first - defender.x).toDouble(), (cut.second - defender.y).toDouble()) < 3.0) {
+                        return null
+                    }
                     return ActionIntent(
                         intent = ActionIntentType.INTERCEPT,
                         actionClass = ActionClass.DEFEND,
@@ -178,7 +185,11 @@ object InstantInterceptContributor : GameplayContributor {
                         authority = nativeBuffer[3],
                         targetX = cut.first,
                         targetY = cut.second,
-                        durationHintMs = 16L,
+                        durationHintMs = 68L,
+                        aimOriginX = defender?.x,
+                        aimOriginY = defender?.y,
+                        aimEntityId = defender?.id,
+                        targetEntityId = defender?.id,
                         actionPhase = phase,
                         expectedEffect = "instant-intercept-cut-ball-path"
                     ).toContribution()
@@ -186,6 +197,9 @@ object InstantInterceptContributor : GameplayContributor {
             }
         }
 
+        if (defender != null && hypot((nativeBuffer[1] - defender.x).toDouble(), (nativeBuffer[2] - defender.y).toDouble()) < 3.0) {
+            return null
+        }
         return ActionIntent(
             intent = ActionIntentType.INTERCEPT,
             actionClass = ActionClass.DEFEND,
@@ -195,7 +209,11 @@ object InstantInterceptContributor : GameplayContributor {
             authority = nativeBuffer[3],
             targetX = nativeBuffer[1],
             targetY = nativeBuffer[2],
-            durationHintMs = 16L,
+            durationHintMs = 68L,
+            aimOriginX = defender?.x,
+            aimOriginY = defender?.y,
+            aimEntityId = defender?.id,
+            targetEntityId = defender?.id,
             actionPhase = phase,
             expectedEffect = "instant-intercept-press-carrier"
         ).toContribution()

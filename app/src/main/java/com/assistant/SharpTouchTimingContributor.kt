@@ -28,54 +28,79 @@ object SharpTouchTimingContributor : GameplayContributor {
     override fun contribute(frame: RuntimeFrame): EngineContribution? {
         if (!fastGate(frame)) return null
 
-        val scene = try { SceneTracker.current() } catch (_: Throwable) { null } ?: return null
-        val players = scene.trackedPlayers
-        val size = players.size
+        val world = frame.worldState ?: ActionPhaseEstimator.deriveStateless(frame)
+        val widthScale = (world.captureWidth / 640f).coerceIn(0.6f, 2.0f)
+        val maxRangePx = 75f * widthScale
 
-        var activePlayer: TrackedPlayer? = null
+        var playerId: Int? = null
+        var playerX = 0f
+        var playerY = 0f
+        var playerVx = 0f
+        var playerVy = 0f
         var minDist = Float.MAX_VALUE
 
-        for (i in 0 until size) {
-            val p = players[i]
-            // No68-I-D10: the keeper is not a sharp-touch actor — the old
-            // scan took the nearest user-team player INCLUDING the keeper,
-            // so a keeper-nearest frame emitted a PASS/SHOT/DEFEND from the
-            // keeper's position. KickingPosture already excludes the keeper.
-            if (p.isUserTeam && !p.isGoalkeeper) {
-                val d = hypot((p.x - frame.ballX).toDouble(), (p.y - frame.ballY).toDouble()).toFloat()
-                if (d < minDist) {
-                    minDist = d
-                    activePlayer = p
+        val scene = try { SceneTracker.current() } catch (_: Throwable) { null }
+        val sceneFresh = scene != null && (System.currentTimeMillis() - scene.timestamp) in 0L..250L
+        if (sceneFresh) {
+            val players = scene!!.trackedPlayers
+            for (i in 0 until players.size) {
+                val p = players[i]
+                if (p.isUserTeam && !p.isGoalkeeper) {
+                    val d = hypot((p.x - world.ball.x).toDouble(), (p.y - world.ball.y).toDouble()).toFloat()
+                    if (d < minDist) {
+                        minDist = d
+                        playerId = p.id
+                        playerX = p.x
+                        playerY = p.y
+                        playerVx = p.velocityX
+                        playerVy = p.velocityY
+                    }
                 }
             }
         }
 
-        // Sharp-touch timing is only meaningful when the active player is actually
-        // within striking/touch range of the ball (75 px at 640x288, not 180 px).
-        if (activePlayer == null || minDist > 75f) return null
+        // Fall back to frame.entities when SceneTracker is stale/empty or has no player in range.
+        if (playerId == null || minDist > maxRangePx) {
+            val entities = frame.entities
+            val preferredId = frame.ownerId.takeIf { frame.hasBall } ?: frame.cursorId
+            val preferred = if (preferredId != null) {
+                entities.firstOrNull { it.id == preferredId && it.teammate && !it.isGoalkeeper }
+            } else null
+            val chosen = preferred?.takeIf {
+                hypot((it.x - world.ball.x).toDouble(), (it.y - world.ball.y).toDouble()) <= maxRangePx
+            } ?: entities
+                .filter { it.teammate && !it.isGoalkeeper }
+                .minByOrNull { hypot((it.x - world.ball.x).toDouble(), (it.y - world.ball.y).toDouble()) }
+            if (chosen != null) {
+                val d = hypot((chosen.x - world.ball.x).toDouble(), (chosen.y - world.ball.y).toDouble()).toFloat()
+                if (d < minDist || playerId == null) {
+                    minDist = d
+                    playerId = chosen.id
+                    playerX = chosen.x
+                    playerY = chosen.y
+                    playerVx = chosen.velocityX
+                    playerVy = chosen.velocityY
+                }
+            }
+        }
+
+        if (playerId == null || minDist > maxRangePx) return null
 
         val result = SharpTouchTimingEngine.evaluateTiming(
-            ballX = frame.ballX,
-            ballY = frame.ballY,
+            ballX = world.ball.x,
+            ballY = world.ball.y,
             ballVx = frame.ballVelocityX,
             ballVy = frame.ballVelocityY,
-            playerX = activePlayer.x,
-            playerY = activePlayer.y,
-            playerVx = activePlayer.velocityX,
-            playerVy = activePlayer.velocityY
+            playerX = playerX,
+            playerY = playerY,
+            playerVx = playerVx,
+            playerVy = playerVy
         )
 
-        // No68-I-D11: the old gate only returned null for optimalFrameOffset
-        // > 1, so a frame the engine itself calls non-executable
-        // (!executeNow, best frame NOW, ball beyond the sweet spot and
-        // receding) still emitted a 0.3-authority contribution. Only two
-        // cases may contribute: executeNow, or the touch is optimal next
-        // frame (offset 1 — the 16 ms swipe lands on that frame).
         if (!result.executeNow && result.optimalFrameOffset != 1) {
             return null
         }
 
-        val world = frame.worldState ?: ActionPhaseEstimator.deriveStateless(frame)
         val goalAhead = world.goal.detected && world.goal.inAttackDirection
         val action = when {
             frame.hasBall && goalAhead -> ActionClass.SHOT
@@ -85,6 +110,18 @@ object SharpTouchTimingContributor : GameplayContributor {
             }
             else -> ActionClass.DEFEND
         }
+
+        // Never double-fire on top of the user's own active Pass/Shoot request.
+        if (action == ActionClass.PASS && (
+                (frame.userIntentMask and UserIntentVision.slotBit(UserIntentVision.SLOT_PASS)) != 0 ||
+                    UserIntentVision.isPassJustRequested(140L)
+                )
+        ) return null
+        if (action == ActionClass.SHOT && (
+                (frame.userIntentMask and UserIntentVision.slotBit(UserIntentVision.SLOT_SHOOT)) != 0 ||
+                    UserIntentVision.isShootJustRequested(140L)
+                )
+        ) return null
 
         val targetX = when (action) {
             ActionClass.SHOT -> world.goal.centerX
@@ -98,10 +135,11 @@ object SharpTouchTimingContributor : GameplayContributor {
         }
 
         val isDiscrete = action == ActionClass.SHOT || action == ActionClass.PASS
-        val cleanDur = antiLatency.cleanseDuration(
-            (result.optimalFrameOffset * 16L).coerceAtLeast(16L),
-            isDiscreteTap = isDiscrete
-        )
+        val durationHintMs = when {
+            isDiscrete && result.executeNow -> antiLatency.cleanseDuration(62L, isDiscreteTap = true)
+            isDiscrete -> antiLatency.cleanseDuration(66L, isDiscreteTap = true)
+            else -> 68L
+        }
         val authority = result.timingAuthority.coerceIn(0.45f, 0.78f)
         val intentType = when (action) {
             ActionClass.SHOT -> ActionIntentType.SHOT
@@ -118,8 +156,11 @@ object SharpTouchTimingContributor : GameplayContributor {
             authority = authority,
             targetX = targetX,
             targetY = targetY,
-            durationHintMs = cleanDur,
-            targetEntityId = if (action == ActionClass.DEFEND) activePlayer.id else null,
+            durationHintMs = durationHintMs,
+            aimOriginX = playerX,
+            aimOriginY = playerY,
+            aimEntityId = playerId,
+            targetEntityId = if (action == ActionClass.DEFEND) playerId else null,
             actionPhase = world.controlledPlayer?.actionPhase ?: ActionPhase.UNKNOWN,
             expectedEffect = "sharp-touch-${action.name.lowercase()}"
         ).toContribution()

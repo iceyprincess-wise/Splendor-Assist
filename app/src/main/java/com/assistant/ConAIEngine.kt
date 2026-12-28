@@ -156,7 +156,7 @@ object ConAIEngine {
             val bestUrgentTactical = attackingTacticalCandidates
                 .filter {
                     it.actionClass == ActionClass.EVADE ||
-                        (it.actionClass == ActionClass.SHOT && it.authority >= 0.78f)
+                        (it.actionClass == ActionClass.SHOT && it.authority >= 0.72f)
                 }
                 .maxByOrNull { it.weight * it.authority }
             if (bestUrgentTactical != null && bestUrgentTactical.authority >= 0.30f) {
@@ -166,12 +166,12 @@ object ConAIEngine {
             val bestOtherTactical = attackingTacticalCandidates
                 .filter {
                     it.actionClass != ActionClass.EVADE &&
-                        !(it.actionClass == ActionClass.SHOT && it.authority >= 0.78f)
+                        !(it.actionClass == ActionClass.SHOT && it.authority >= 0.72f)
                 }
                 .maxByOrNull { it.weight * it.authority }
             val bestMoveScore = bestMove?.let { it.weight * it.authority } ?: 0f
             if (bestOtherTactical != null &&
-                bestOtherTactical.authority >= 0.82f &&
+                bestOtherTactical.authority >= 0.72f &&
                 bestOtherTactical.weight * bestOtherTactical.authority > bestMoveScore
             ) {
                 metaOverrides.incrementAndGet()

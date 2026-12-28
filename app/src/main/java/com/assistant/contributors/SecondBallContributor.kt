@@ -80,7 +80,12 @@ object SecondBallContributor : GameplayContributor {
         } ?: return null
         val maxDist = BallOwnershipEngine.MAX_OWNERSHIP_DISTANCE
         if (nearestSq <= maxDist * maxDist) return null
-        val controlled = frame.entities.firstOrNull { it.id == frame.defenderId && it.teammate }
+        val controlled = frame.entities.firstOrNull { it.id == frame.defenderId && it.teammate && !it.isGoalkeeper }
+            ?: frame.entities.filter { it.teammate && !it.isGoalkeeper }.minByOrNull { e ->
+                (e.x - world.ball.x) * (e.x - world.ball.x) +
+                    (e.y - world.ball.y) * (e.y - world.ball.y)
+            }
+            ?: frame.entities.firstOrNull { it.id == frame.defenderId && it.teammate }
             ?: frame.entities.filter { it.teammate }.minByOrNull { e ->
                 (e.x - world.ball.x) * (e.x - world.ball.x) +
                     (e.y - world.ball.y) * (e.y - world.ball.y)

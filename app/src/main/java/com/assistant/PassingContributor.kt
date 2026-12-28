@@ -47,12 +47,14 @@ object PassingContributor : GameplayContributor {
                 if (d < nearestDef) nearestDef = d
             }
         }
+        val widthScale = (world.captureWidth / 640f).coerceIn(0.6f, 2.0f)
+        val closePressRadiusPx = CLOSE_PRESS_RADIUS_PX * widthScale
         val passDist = hypot((rx - world.ball.x).toDouble(), (ry - world.ball.y).toDouble()).toFloat()
         // Crisp eFootball pass release: short tap (20..26 ms) releases immediately instead of
         // charging the power bar for 45+ ms while getting tackled/dispossessed.
         val durationMs = when {
-            nearestDef <= CLOSE_PRESS_RADIUS_PX -> 20L
-            passDist <= 180f -> 26L
+            nearestDef <= closePressRadiusPx -> 20L
+            passDist <= 180f * widthScale -> 26L
             else -> 36L
         }
         val authority = world.passTarget.bestLaneConfidence.coerceIn(0f, 1f)

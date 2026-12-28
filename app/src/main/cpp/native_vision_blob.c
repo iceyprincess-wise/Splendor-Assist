@@ -169,6 +169,7 @@ Java_com_assistant_NativeBridge_nativeExtractBlobs(
             grassLum = (grassR * 13933 + grassG * 46871 + grassB * 4732) >> 16;
         }
     }
+    const int grassSum = (grassR + grassG + grassB > 0) ? (grassR + grassG + grassB) : 1;
     const int pitchBandTop = height / 7;
     const int pitchBandBot = (height * 7) / 8;
     const int darkKitMaxLum = (grassLum > 42) ? (grassLum - 32) : 10;
@@ -197,7 +198,16 @@ Java_com_assistant_NativeBridge_nativeExtractBlobs(
                 int dr = r - grassR; if (dr < 0) dr = -dr;
                 int dg = g - grassG; if (dg < 0) dg = -dg;
                 int db = b - grassB; if (db < 0) db = -db;
-                int isPitchGrass = (g > r + 6 && g > b + 8 && dr <= 28 && dg <= 30 && db <= 28);
+                int sum = r + g + b;
+                int gChromaDiff = g * grassSum - grassG * sum;
+                if (gChromaDiff < 0) gChromaDiff = -gChromaDiff;
+                int bChromaDiff = b * grassSum - grassB * sum;
+                if (bChromaDiff < 0) bChromaDiff = -bChromaDiff;
+                int isChromaGrass = (g > r + 8 && g > b + 12 && sum >= 60 &&
+                    lum >= (grassLum >> 1) && lum <= (grassLum + 55) &&
+                    gChromaDiff * 20 <= grassSum * sum &&
+                    bChromaDiff * 20 <= grassSum * sum);
+                int isPitchGrass = (g > r + 6 && g > b + 8 && dr <= 28 && dg <= 30 && db <= 28) || isChromaGrass;
                 if (isPitchGrass && kind != 4) {
                     kind = 0;
                     isForeground = 0;
@@ -205,7 +215,7 @@ Java_com_assistant_NativeBridge_nativeExtractBlobs(
                     isForeground = 1;
                 } else if (lum >= thresholdInt) {
                     isForeground = 1;
-                } else if (inPitchBand && lum <= darkKitMaxLum && lum >= 8) {
+                } else if (inPitchBand && lum <= darkKitMaxLum && lum >= 8 && !(g > r + 6 && g > b + 8)) {
                     // Dark/black/navy kits inside the playable pitch band (not grass shadow).
                     kind = 5;
                     isForeground = 1;

@@ -31,10 +31,18 @@ object PitchColorModel {
             if (!isPitchFrame) {
                 return g > r + 10 && g > b + 14 && g in 75..195 && r in 35..155 && b in 20..125
             }
-            return g > r + 6 && g > b + 8 &&
+            if (g > r + 6 && g > b + 8 &&
                 abs(r - medianR) <= tolR &&
                 abs(g - medianG) <= tolG &&
                 abs(b - medianB) <= tolB
+            ) return true
+            val sum = r + g + b
+            val grassSum = (medianR + medianG + medianB).coerceAtLeast(1)
+            val lum = (r * 77 + g * 150 + b * 29) shr 8
+            return g > r + 8 && g > b + 12 && sum >= 60 &&
+                lum >= (grassLum shr 1) && lum <= (grassLum + 55) &&
+                abs(g * grassSum - medianG * sum) * 20 <= grassSum * sum &&
+                abs(b * grassSum - medianB * sum) * 20 <= grassSum * sum
         }
 
         /** True when a pixel in the playable pitch band strongly contrasts with grass (kits, ball, lines). */

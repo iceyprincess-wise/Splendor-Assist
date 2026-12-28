@@ -119,9 +119,14 @@ object AgilityContributor : GameplayContributor {
         val calculatedTargetX = (ballX + cos(angleRad) * pushDist).toFloat().coerceIn(0f, capW)
         val calculatedTargetY = (ballY + sin(angleRad) * pushDist).toFloat().coerceIn(0f, capH)
 
-        val authority = ((stabilityBoost / 15.0f) * (0.75f + 0.25f * threatLevel)).coerceIn(0.1f, 0.95f)
+        val rawAuth = (stabilityBoost / 15.0f) * (0.75f + 0.25f * threatLevel)
+        val authority = if (bursting) rawAuth.coerceIn(0.45f, 0.95f) else rawAuth.coerceIn(0.1f, 0.76f)
         val confidence = controlRetentionBoost.coerceIn(0.1f, 1f)
-        val durationHintMs = shieldDuration.toLong().coerceIn(45L, 160L)
+        val durationHintMs = if (bursting) {
+            (72L + (threatLevel * 18f).toLong()).coerceIn(72L, 90L)
+        } else {
+            (64L + (turnAssist * 14f).toLong()).coerceIn(64L, 78L)
+        }
 
         if (bursting && !burstLatch.wasLatchedBeforeUpdate) {
             com.assistant.diagnostic.RuntimeLogger.log(

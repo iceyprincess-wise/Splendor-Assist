@@ -140,7 +140,12 @@ object FrameEffectVerifier {
             ActionClass.MOVE, ActionClass.EVADE -> {
                 val actorId = pre.ownerId.takeIf { pre.hasBall && it != null } ?: pre.cursorId ?: pre.defenderId
                 val preActor = if (actorId != null) pre.entities.firstOrNull { it.id == actorId } else null
-                val postActor = if (actorId != null) post.entities.firstOrNull { it.id == actorId } else null
+                val postActor = if (preActor != null) {
+                    resolvePostEntity(
+                        post, preActor, actorId,
+                        listOf(post.ownerId.takeIf { post.hasBall }, post.cursorId, post.defenderId)
+                    )
+                } else null
                 if (preActor != null && postActor != null) {
                     val mdx = postActor.x - preActor.x
                     val mdy = postActor.y - preActor.y
@@ -197,7 +202,9 @@ object FrameEffectVerifier {
                 }
                 val defId = pre.defenderId ?: pre.cursorId
                 val preDef = if (defId != null) pre.entities.firstOrNull { it.id == defId } else null
-                val postDef = if (defId != null) post.entities.firstOrNull { it.id == defId } else null
+                val postDef = if (preDef != null) {
+                    resolvePostEntity(post, preDef, defId, listOf(post.defenderId, post.cursorId))
+                } else null
                 if (preDef != null && postDef != null) {
                     val preDist = hypot((pre.ballX - preDef.x).toDouble(), (pre.ballY - preDef.y).toDouble()).toFloat()
                     val postDist = hypot((post.ballX - postDef.x).toDouble(), (post.ballY - postDef.y).toDouble()).toFloat()
@@ -218,5 +225,38 @@ object FrameEffectVerifier {
                 EffectEvidence(visualMotion, changed, if (changed) "state-changed" else "unclassified-no-causal-proof")
             }
         }
+    }
+
+    private fun resolvePostEntity(
+        post: RuntimeFrame,
+        preEntity: com.assistant.runtime.RuntimeEntity,
+        preferredId: Int?,
+        fallbackIds: List<Int?>
+    ): com.assistant.runtime.RuntimeEntity? {
+        if (preferredId != null) {
+            post.entities.firstOrNull { it.id == preferredId }?.let { return it }
+        }
+        for (fid in fallbackIds) {
+            if (fid == null) continue
+            val match = post.entities.firstOrNull {
+                it.id == fid && it.teammate == preEntity.teammate && !it.isGoalkeeper
+            }
+            if (match != null &&
+                hypot((match.x - preEntity.x).toDouble(), (match.y - preEntity.y).toDouble()) <= 48.0
+            ) {
+                return match
+            }
+        }
+        var nearest: com.assistant.runtime.RuntimeEntity? = null
+        var bestDist = 36.0
+        for (e in post.entities) {
+            if (e.teammate != preEntity.teammate || e.isGoalkeeper) continue
+            val d = hypot((e.x - preEntity.x).toDouble(), (e.y - preEntity.y).toDouble())
+            if (d <= bestDist) {
+                bestDist = d
+                nearest = e
+            }
+        }
+        return nearest
     }
 }

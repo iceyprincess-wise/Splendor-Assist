@@ -244,6 +244,14 @@ object ActionOutcomeVerifier {
                     targetRec.actionClass == ActionClass.CROSS ||
                     targetRec.actionClass == ActionClass.THROUGH)) {
                 val targetEntity = currentFrame.entities.firstOrNull { it.id == targetRec.targetEntityId }
+                    ?: currentFrame.entities
+                        .filter { it.teammate && !it.isGoalkeeper }
+                        .minByOrNull { e ->
+                            val dx = e.x - targetRec.targetX
+                            val dy = e.y - targetRec.targetY
+                            dx * dx + dy * dy
+                        }
+                        ?.takeIf { e -> hypot((e.x - targetRec.targetX).toDouble(), (e.y - targetRec.targetY).toDouble()) <= 75.0 }
                 if (targetEntity != null) {
                     val d = hypot(
                         (currentFrame.ballX - targetEntity.x).toDouble(),

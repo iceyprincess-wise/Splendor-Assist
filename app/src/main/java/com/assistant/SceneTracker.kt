@@ -215,7 +215,9 @@ object SceneTracker {
         val cap = if (MAX_TRACKS < 1) 1 else MAX_TRACKS
         if (trackedPlayers.size > cap) {
             trackedPlayers.sortWith(
-                compareByDescending<TrackedPlayer> { it.lastSeenFrame }
+                compareByDescending<TrackedPlayer> { it.isControlled }
+                    .thenByDescending { (frameCounter - it.lastSeenFrame) <= 2L }
+                    .thenByDescending { it.consecutiveSeen.coerceAtMost(10) }
                     .thenByDescending { it.confidence }
             )
             while (trackedPlayers.size > cap) {

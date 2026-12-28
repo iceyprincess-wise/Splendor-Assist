@@ -62,6 +62,16 @@ object OmnipotentGoalkeeperEngine {
     @Volatile private var lastDefensiveAction = DefensiveAction.NONE
     private enum class DefensiveAction { NONE, RUSH, REFLEX }
 
+    private fun isNonLiveMatchScreen(): Boolean {
+        val visualClassified = try { com.assistant.vision.MatchScreenClassifier.hasVisualClassification() } catch (_: Throwable) { false }
+        if (!visualClassified || com.assistant.vision.MatchScreenClassifier.isLiveMatch()) return false
+        val ms = try { com.assistant.MatchStateEngine.current() } catch (_: Throwable) { com.assistant.MatchState() }
+        val ocrLive = ms.known && (ms.phase == com.assistant.runtime.MatchPhase.EARLY ||
+            ms.phase == com.assistant.runtime.MatchPhase.MID ||
+            ms.phase == com.assistant.runtime.MatchPhase.LATE)
+        return !ocrLive
+    }
+
     fun processGoalkeeperDefensiveLayer(
         ballX: Float, ballY: Float,
         gkX: Float, gkY: Float,
@@ -80,6 +90,7 @@ object OmnipotentGoalkeeperEngine {
             !com.assistant.hub.ButtonHubCoordinator.isManualGkArmed()
         ) return false
         if (!foregroundProvider() || !com.assistant.SmartAssistRepository.enabled() || !GoalkeeperRuntimeState.enabled) return false
+        if (!manualOverlayOverride && isNonLiveMatchScreen()) return false
         if (!manualOverlayOverride && com.assistant.PhysicalTouchState.isDown()) return false
         val now = System.currentTimeMillis()
         if (now - lastGkLayerTimestamp < RUSH_COOLDOWN_MS) return false
@@ -284,6 +295,7 @@ object OmnipotentGoalkeeperEngine {
         // accessibility-connectivity note below, which is about dispatch
         // availability, not the user's keeper switch.
         if (!GoalkeeperRuntimeState.enabled) return
+        if (!foregroundProvider() || !com.assistant.SmartAssistRepository.enabled() || isNonLiveMatchScreen()) return
         lastDefensiveAction = DefensiveAction.NONE
         capturedWidth = width.toFloat()
         capturedHeight = height.toFloat()

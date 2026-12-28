@@ -734,17 +734,22 @@ return state
         // isVisionDegraded). Gesture shortening is untouched — the shed
         // cuts vision work, never gameplay execution.
         if (isVisionDegraded()) return GoalDetector.detect(filteredBlobs)
+        val nonLiveScreen = try {
+            com.assistant.vision.MatchScreenClassifier.hasVisualClassification() &&
+                !com.assistant.vision.MatchScreenClassifier.isLiveMatch()
+        } catch (_: Throwable) { false }
+        if (nonLiveScreen) return GoalDetector.detect(filteredBlobs)
         // At 60 FPS capture (vs 20 FPS game rendering), run full PostPairReader
         // immediately whenever the ball is in either final third (x < 30% or > 70%),
-        // on every 3rd frame (20 Hz), or when the cached read is >= 120ms old.
+        // on every 4th frame in midfield, or when the cached read is >= 180ms old.
         // Between scheduled scans, reuse the fresh reader goal or blob fallback
-        // so reader:goal tail spikes do not stall the 60 FPS pipeline.
+        // so reader:goal tail spikes do not stall the pipeline.
         val nowMs = System.currentTimeMillis()
         val tick = goalFrameCounter++
         val ballInFinalThird = ball != null && ball.detected &&
             (ball.x < frame.width * 0.30f || ball.x > frame.width * 0.70f)
         val cacheAgeMs = nowMs - lastGoalReaderMs
-        val shouldScanReader = ballInFinalThird || (tick % 3L == 0L) || lastGoalReaderMs == 0L || cacheAgeMs >= 120L
+        val shouldScanReader = ballInFinalThird || (tick % 4L == 0L) || lastGoalReaderMs == 0L || cacheAgeMs >= 180L
         if (!shouldScanReader) {
             val cached = cachedReaderGoal
             if (cached != null && cacheAgeMs in 0L..180L) return cached

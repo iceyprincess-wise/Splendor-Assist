@@ -163,11 +163,16 @@ object BallCandidateEngine {
         val resScale = if (hasScale) (capH / 288f).coerceIn(0.5f, 3.0f) else 1f
         val resScaleSq = resScale * resScale
 
+        val priorSpeed = if (lastVelocity != null && lastVelocity.first.isFinite() && lastVelocity.second.isFinite()) {
+            kotlin.math.hypot(lastVelocity.first.toDouble(), lastVelocity.second.toDouble()).toFloat()
+        } else 0f
+        val effectiveTemporalRadius = TEMPORAL_RADIUS_PX + priorSpeed.coerceIn(0f, 40f) * 1.1f
+
         val priorPoint: Pair<Float, Float>? = if (lastBall != null && lastVelocity != null &&
             lastVelocity.first.isFinite() && lastVelocity.second.isFinite()
         ) {
-            val vx = lastVelocity.first.coerceIn(-28f, 28f)
-            val vy = lastVelocity.second.coerceIn(-20f, 20f)
+            val vx = lastVelocity.first.coerceIn(-48f, 48f)
+            val vy = lastVelocity.second.coerceIn(-36f, 36f)
             Pair(lastBall.first + vx, lastBall.second + vy)
         } else {
             lastBall
@@ -198,7 +203,8 @@ object BallCandidateEngine {
 
             if (filterHud) {
                 // Exclude HUD zones (top scoreboard/pills, bottom-center radar, control clusters)
-                if (centerY < capH * 0.11f) continue
+                // while rescuing far-touchline mid-pitch play (0.36W..0.78W).
+                if (centerY < capH * 0.05f || (centerY < capH * 0.11f && (centerX < capW * 0.36f || centerX > capW * 0.78f))) continue
                 if (centerY > capH * 0.78f && centerX in (capW * 0.40f)..(capW * 0.60f)) continue
                 if (centerX < capW * 0.25f && centerY > capH * 0.56f && pixels > (45f * resScaleSq).toInt()) continue
                 if (centerX > capW * 0.72f && centerY > capH * 0.45f && pixels > (55f * resScaleSq).toInt()) continue
@@ -268,7 +274,7 @@ object BallCandidateEngine {
                     brightness * BRIGHTNESS_WEIGHT +
                     neutrality * NEUTRALITY_WEIGHT +
                     compactBallBonus +
-                    temporalBonus(centerX, centerY, priorPoint)
+                    temporalBonus(centerX, centerY, priorPoint, effectiveTemporalRadius)
                 ).coerceIn(0f, 1f)
 
             val candidate =
@@ -298,22 +304,24 @@ object BallCandidateEngine {
 
     /*
      * Batch 6b temporal prior (pure, pinned): 0 when there is no last
-     * position or the blob is outside TEMPORAL_RADIUS_PX of it, rising
+     * position or the blob is outside radiusPx of it, rising
      * linearly to TEMPORAL_BONUS at the last position. Non-finite
      * inputs earn 0 — a corrupt prior must never boost a blob.
      */
     fun temporalBonus(
         centerX: Float,
         centerY: Float,
-        lastBall: Pair<Float, Float>?
+        lastBall: Pair<Float, Float>?,
+        radiusPx: Float = TEMPORAL_RADIUS_PX
     ): Float {
         if (lastBall == null) return 0f
+        if (!radiusPx.isFinite() || radiusPx <= 0f) return 0f
         val dx = centerX - lastBall.first
         val dy = centerY - lastBall.second
         val dist = sqrt(dx * dx + dy * dy)
         if (!dist.isFinite()) return 0f
-        if (dist >= TEMPORAL_RADIUS_PX) return 0f
-        return (TEMPORAL_BONUS * (1f - dist / TEMPORAL_RADIUS_PX)).coerceIn(0f, TEMPORAL_BONUS)
+        if (dist >= radiusPx) return 0f
+        return (TEMPORAL_BONUS * (1f - dist / radiusPx)).coerceIn(0f, TEMPORAL_BONUS)
     }
 }
 

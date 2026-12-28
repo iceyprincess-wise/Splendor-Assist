@@ -118,19 +118,22 @@ object EntityAssociationEngine {
     val antiLatency = com.assistant.latency.EngineAntiLatency(engineName = "EntityAssociationEngine")
 
     private var nextTrackId = 1
+    @Volatile private var lastCameraPanX = 0f
+    @Volatile private var lastCameraPanY = 0f
+
+    fun cameraPanX(): Float = lastCameraPanX
+    fun cameraPanY(): Float = lastCameraPanY
 
     /**
-     * Test hook (no53 round): resets the spawned-track id counter so unit
-     * tests start from a known state. No production caller uses it. Tests
-     * call it in @Before so JUnit's hash method order can never flip a
-     * result.
+     * Test hook (no53 round): resets the spawned-track id counter and camera-pan
+     * estimate so unit tests start from a known state.
      */
     fun reset() {
         nextTrackId = 1
+        lastCameraPanX = 0f
+        lastCameraPanY = 0f
     }
 
-    // Batch 6d: these were labelled as if admin-configurable and the header
-    // claimed live tuning — both are plain literals, nothing can tune them.
     private val MAX_ASSOCIATION_DISTANCE: Float
         get() = 120f
     private val DUPLICATE_TRACK_DISTANCE: Float
@@ -150,6 +153,12 @@ object EntityAssociationEngine {
         return kotlin.math.sqrt(dx * dx + dy * dy)
     }
 
+    private data class MatchCandidate(
+        val trackIdx: Int,
+        val detIdx: Int,
+        val dist: Float
+    )
+
     fun associate(
         trackedPlayers: MutableList<TrackedPlayer>,
         detections: List<PlayerDetection>,
@@ -159,72 +168,102 @@ object EntityAssociationEngine {
             !it.velocityX.isFinite() || !it.velocityY.isFinite() || !it.confidence.isFinite() ||
             // B6: a non-finite px/s velocity poisons the same consumers.
             !it.velocityXPerSecond.isFinite() || !it.velocityYPerSecond.isFinite() }
-        val assigned = mutableSetOf<Int>()
         val maxDist = MAX_ASSOCIATION_DISTANCE
+        val trackCount = trackedPlayers.size
+        val matchedTrack = BooleanArray(trackCount)
+        val matchedDet = BooleanArray(detections.size)
 
-        // 1. Each track takes its nearest unassigned detection ONLY if it is
-        //    inside the gate. A far detection stays available to spawn its
-        //    own track instead of being consumed and thrown away.
-        for (track in trackedPlayers) {
-            var bestIdx = -1
-            var bestD = Float.MAX_VALUE
-            for (i in detections.indices) {
-                if (i in assigned) continue
-                val detection = detections[i]
+        // 1. Global nearest-pair association (strictly same-team), preventing
+        //    early list-order tracks from stealing another player's detection.
+        val priorPanX = lastCameraPanX
+        val priorPanY = lastCameraPanY
+        val hasPriorPan = priorPanX != 0f || priorPanY != 0f
+        val candidates = ArrayList<MatchCandidate>(minOf(trackCount * 4, 256))
+        for (ti in 0 until trackCount) {
+            val track = trackedPlayers[ti]
+            val predX = track.x + track.velocityX.coerceIn(-25f, 25f)
+            val predY = track.y + track.velocityY.coerceIn(-25f, 25f)
+            val panPredX = track.x + priorPanX
+            val panPredY = track.y + priorPanY
+            for (di in detections.indices) {
+                val detection = detections[di]
                 if (detection.isUserTeam != track.isUserTeam ||
                     !detection.x.isFinite() || !detection.y.isFinite() ||
                     !detection.confidence.isFinite() || detection.confidence <= 0f) continue
-                val d = distance(track.x, track.y, detections[i].x, detections[i].y)
-                if (d < bestD) {
-                    bestD = d
-                    bestIdx = i
+                val baseDist = minOf(
+                    distance(track.x, track.y, detection.x, detection.y),
+                    distance(predX, predY, detection.x, detection.y)
+                )
+                val d = if (hasPriorPan) {
+                    minOf(baseDist, distance(panPredX, panPredY, detection.x, detection.y))
+                } else {
+                    baseDist
+                }
+                if (d <= maxDist) {
+                    candidates.add(MatchCandidate(ti, di, d))
                 }
             }
+        }
+        candidates.sortBy { it.dist }
 
-            if (bestIdx >= 0 && bestD <= maxDist) {
-                assigned.add(bestIdx)
-                val nearest = detections[bestIdx]
+        val panDx = ArrayList<Float>(trackCount)
+        val panDy = ArrayList<Float>(trackCount)
+        for (c in candidates) {
+            if (matchedTrack[c.trackIdx] || matchedDet[c.detIdx]) continue
+            matchedTrack[c.trackIdx] = true
+            matchedDet[c.detIdx] = true
+            val track = trackedPlayers[c.trackIdx]
+            val nearest = detections[c.detIdx]
+            val prevX = track.x
+            val prevY = track.y
+            val dx = nearest.x - prevX
+            val dy = nearest.y - prevY
+            panDx.add(dx)
+            panDy.add(dy)
 
-                track.velocityX =
-                    track.velocityX * (1f - VELOCITY_SMOOTHING) +
-                    (nearest.x - track.x) * VELOCITY_SMOOTHING
-                track.velocityY =
-                    track.velocityY * (1f - VELOCITY_SMOOTHING) +
-                    (nearest.y - track.y) * VELOCITY_SMOOTHING
+            track.velocityX =
+                track.velocityX * (1f - VELOCITY_SMOOTHING) + dx * VELOCITY_SMOOTHING
+            track.velocityY =
+                track.velocityY * (1f - VELOCITY_SMOOTHING) + dy * VELOCITY_SMOOTHING
+            track.headingRadians = kotlin.math.atan2(track.velocityY, track.velocityX)
+            track.x = nearest.x
+            track.y = nearest.y
+            track.confidence = (
+                track.confidence * (1f - CONFIDENCE_SMOOTHING) +
+                nearest.confidence * CONFIDENCE_SMOOTHING
+            ).coerceIn(0f, 1f)
+            track.lastSeenFrame = frameNumber
+            track.isControlled = nearest.isControlled
+        }
 
-                track.headingRadians =
-                    kotlin.math.atan2(track.velocityY, track.velocityX)
+        // Estimate global broadcast camera pan from median shift of matched players.
+        val hasNewPan = panDx.size >= 4
+        if (hasNewPan) {
+            panDx.sort()
+            panDy.sort()
+            val mid = panDx.size / 2
+            lastCameraPanX = panDx[mid].coerceIn(-35f, 35f)
+            lastCameraPanY = panDy[mid].coerceIn(-35f, 35f)
+        } else {
+            lastCameraPanX *= 0.5f
+            lastCameraPanY *= 0.5f
+        }
 
-                track.x = nearest.x
-                track.y = nearest.y
-
-                track.confidence = (
-                    track.confidence * (1f - CONFIDENCE_SMOOTHING) +
-                    nearest.confidence * CONFIDENCE_SMOOTHING
-                ).coerceIn(0f, 1f)
-
-                track.lastSeenFrame = frameNumber
-
-                // CURSOR-ID: the ring mark is per-frame evidence —
-                // the matched detection carries it or it is absent
-                // this frame. Set fresh every pass, never OR-ed with
-                // the previous frame's value.
-                track.isControlled = nearest.isControlled
-            } else {
-                // nothing believable this frame: coast and fade
-                track.x += track.velocityX
-                track.y += track.velocityY
-                track.confidence = (track.confidence * 0.98f).coerceAtLeast(0f)
-                // CURSOR-ID: no detection matched, so no ring was
-                // seen on this track this frame — clear the mark
-                // instead of coasting a stale claim.
-                track.isControlled = false
-            }
+        // Unmatched existing tracks coast and fade.
+        for (ti in 0 until trackCount) {
+            if (matchedTrack[ti]) continue
+            val track = trackedPlayers[ti]
+            val coastVx = if (hasNewPan && kotlin.math.abs(track.velocityX) < 1f) lastCameraPanX else track.velocityX
+            val coastVy = if (hasNewPan && kotlin.math.abs(track.velocityY) < 1f) lastCameraPanY else track.velocityY
+            track.x += coastVx
+            track.y += coastVy
+            track.confidence = (track.confidence * 0.98f).coerceAtLeast(0f)
+            track.isControlled = false
         }
 
         // 2. Detections no track claimed become new tracks.
         for (i in detections.indices) {
-            if (i in assigned) continue
+            if (matchedDet[i]) continue
             val detection = detections[i]
             if (!detection.x.isFinite() || !detection.y.isFinite() ||
                 !detection.confidence.isFinite() || detection.confidence <= 0f) continue
@@ -243,9 +282,7 @@ object EntityAssociationEngine {
             )
         }
 
-        // 3. Deterministic duplicate merge: two tracks on the same spot are
-        //    one player. Stronger confidence wins; fresher sighting breaks
-        //    ties; identity-based set so equal pairs lose exactly one member.
+        // 3. Deterministic duplicate merge protecting established track IDs.
         val dupDist = DUPLICATE_TRACK_DISTANCE
         val doomed = java.util.Collections.newSetFromMap(
             java.util.IdentityHashMap<TrackedPlayer, Boolean>()
@@ -257,26 +294,27 @@ object EntityAssociationEngine {
                 val b = trackedPlayers[j]
                 if (b in doomed) continue
                 if (a.isUserTeam == b.isUserTeam && distance(a.x, a.y, b.x, b.y) < dupDist) {
+                    val aStale = (frameNumber - a.lastSeenFrame) > 2L
+                    val bStale = (frameNumber - b.lastSeenFrame) > 2L
                     val loser = when {
+                        aStale != bStale -> if (aStale) a else b
+                        a.consecutiveSeen != b.consecutiveSeen ->
+                            if (a.consecutiveSeen < b.consecutiveSeen) a else b
+                        a.id != b.id ->
+                            if (a.id > b.id) a else b
                         a.confidence != b.confidence ->
                             if (a.confidence < b.confidence) a else b
-                        a.lastSeenFrame != b.lastSeenFrame ->
-                            if (a.lastSeenFrame < b.lastSeenFrame) a else b
                         else -> b
                     }
+                    val survivor = if (loser === a) b else a
+                    survivor.confidence = maxOf(survivor.confidence, loser.confidence)
+                    if (loser.isControlled) survivor.isControlled = true
                     doomed.add(loser)
                     if (loser === a) break
                 }
             }
         }
         if (doomed.isNotEmpty()) {
-            // CURSOR-ID: a doomed ring-marked track is the same player
-            // as its survivor (same spot, same team — the ring and the
-            // shirt detections of one player). The mark transfers to
-            // the nearest surviving same-team track inside the merge
-            // radius instead of dying with the duplicate; without this
-            // the flag is lost whenever the shirt track outranks the
-            // ring track.
             for (dead in doomed) {
                 if (!dead.isControlled) continue
                 val survivor = trackedPlayers.firstOrNull {
