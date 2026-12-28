@@ -157,7 +157,7 @@ object AgentDecisionPolicy {
         val keys = listOf(
             "idleUntrusted", "idleUntrustedFg", "idleFgOwnUi", "idleFgForceOff",
             "idleFgNotGame", "idleFgDisabled", "idleUntrustedFrame", "idleUntrustedVariance",
-            "idleNoContribution", "gateBlocked", "staleFrame", "settingsExit",
+            "idleNoContribution", "idleNonMatchScreen", "gateBlocked", "staleFrame", "settingsExit",
             "routeRejected", "chooseNull", "moveHeldNoTouch", "intentHeld"
         )
         return keys.associateWith { (snap[it] as? Number)?.toLong() ?: 0L }

@@ -149,7 +149,13 @@ class SplendorReauthActivity : Activity() {
     override fun onCreate(s: Bundle?) {
         super.onCreate(s)
         try {
-            startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), 1)
+            val pm = getSystemService(MediaProjectionManager::class.java)
+            val intent = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                pm.createScreenCaptureIntent(android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay())
+            } else {
+                pm.createScreenCaptureIntent()
+            }
+            startActivityForResult(intent, 1)
         } catch (e: Exception) { finish() }
     }
     override fun onActivityResult(rc: Int, resC: Int, d: Intent?) {

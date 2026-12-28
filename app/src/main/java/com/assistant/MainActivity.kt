@@ -232,7 +232,7 @@ class MainActivity : AppCompatActivity() {
 
             projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
 
-            screenCaptureLauncher.launch(projectionManager.createScreenCaptureIntent())
+            screenCaptureLauncher.launch(createFullScreenCaptureIntent(projectionManager))
             return
         }
 
@@ -501,10 +501,18 @@ class MainActivity : AppCompatActivity() {
     }
 
 
+    private fun createFullScreenCaptureIntent(pm: MediaProjectionManager): Intent {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            pm.createScreenCaptureIntent(android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay())
+        } else {
+            pm.createScreenCaptureIntent()
+        }
+    }
+
     private fun checkMediaProjectionAndProceed() {
         permissionStage = PermissionStage.MEDIA_PROJECTION
 
-        screenCaptureLauncher.launch(projectionManager.createScreenCaptureIntent())
+        screenCaptureLauncher.launch(createFullScreenCaptureIntent(projectionManager))
     }
 
     private fun checkOverlayAndProceed() {

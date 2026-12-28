@@ -735,8 +735,7 @@ return state
         // cuts vision work, never gameplay execution.
         if (isVisionDegraded()) return GoalDetector.detect(filteredBlobs)
         val nonLiveScreen = try {
-            com.assistant.vision.MatchScreenClassifier.hasVisualClassification() &&
-                !com.assistant.vision.MatchScreenClassifier.isLiveMatch()
+            com.assistant.vision.MatchScreenClassifier.isExplicitNonMatch()
         } catch (_: Throwable) { false }
         if (nonLiveScreen) return GoalDetector.detect(filteredBlobs)
         // At 60 FPS capture (vs 20 FPS game rendering), run full PostPairReader

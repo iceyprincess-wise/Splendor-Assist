@@ -81,6 +81,7 @@ object RuntimeDecisionLoop {
     private val decisions = AtomicLong(0L)
     private val routed = AtomicLong(0L)
     private val idleNoContribution = AtomicLong(0L)
+    private val idleNonMatchScreen = AtomicLong(0L)
     private val idleUntrusted = AtomicLong(0L)
     // N3 (f58): idleUntrusted used to merge two different gates (foreground/enabled
     // vs frame.trusted/opticalVariance) into one counter with no log line, so
@@ -283,16 +284,16 @@ object RuntimeDecisionLoop {
             return hubFired
         }
 
-        // Upstream match-screen gate (P0-2): skip contributor collection and bus flooding during menus/replays
-        // when MatchScreenClassifier has classified the screen and OCR has no live match phase.
-        val visualClassified = try { com.assistant.vision.MatchScreenClassifier.hasVisualClassification() } catch (_: Throwable) { false }
-        if (visualClassified && !com.assistant.vision.MatchScreenClassifier.isLiveMatch()) {
+        // Upstream match-screen gate (P0-2): skip contributor collection and bus flooding during explicit
+        // menus/replays/pause/settings when MatchScreenClassifier has classified the screen and OCR has no live match phase.
+        val explicitNonMatch = try { com.assistant.vision.MatchScreenClassifier.isExplicitNonMatch() } catch (_: Throwable) { false }
+        if (explicitNonMatch) {
             val ms = try { MatchStateEngine.current() } catch (_: Throwable) { MatchState() }
             val ocrLive = ms.known && (ms.phase == com.assistant.runtime.MatchPhase.EARLY ||
                 ms.phase == com.assistant.runtime.MatchPhase.MID ||
                 ms.phase == com.assistant.runtime.MatchPhase.LATE)
             if (!ocrLive) {
-                idleNoContribution.incrementAndGet()
+                idleNonMatchScreen.incrementAndGet()
                 lastAction = "idle-non-match-screen"
                 return false
             }
@@ -895,7 +896,7 @@ object RuntimeDecisionLoop {
         CaptaincySkillEngine.reset()
         CrowdingZoneDetector.reset()
         lastParkedTriggerMs = 0L
-        idleNoContribution.set(0L); idleUntrusted.set(0L)
+        idleNoContribution.set(0L); idleNonMatchScreen.set(0L); idleUntrusted.set(0L)
         idleUntrustedFg.set(0L); idleUntrustedFrame.set(0L); idleUntrustedVariance.set(0L)
         idleFgOwnUi.set(0L); idleFgForceOff.set(0L); idleFgNotGame.set(0L); idleFgDisabled.set(0L)
         rampFramesRemaining = 0; rampFrameIndex = 0; idleFgSinceCollect.set(0L); lastFgBlockLogMs = 0L
@@ -918,6 +919,7 @@ object RuntimeDecisionLoop {
         "idleUntrustedFrame" to idleUntrustedFrame.get(),
         "idleUntrustedVariance" to idleUntrustedVariance.get(),
         "idleNoContribution" to idleNoContribution.get(),
+        "idleNonMatchScreen" to idleNonMatchScreen.get(),
         "gateBlocked" to gateBlocked.get(),
         "staleFrame" to staleFrame.get(),
         "settingsExit" to settingsExit.get(),

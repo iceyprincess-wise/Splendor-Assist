@@ -302,6 +302,8 @@ class OverlayService : Service(), ComponentCallbacks2 {
     private var captureIoThread: android.os.HandlerThread? = null
     private var captureIoHandler: android.os.Handler? = null
     @Volatile private var lastRecreateSurfacesMs = 0L
+    @Volatile private var lastOrientationFlipMs = 0L
+    @Volatile private var contentResizeSyncedForFlip = false
     private val RECREATE_COOLDOWN_MS = 15_000L
 
     internal fun shedMemoryLoadImpl(tier: Int) {
@@ -453,6 +455,9 @@ class OverlayService : Service(), ComponentCallbacks2 {
             fpsBusyCount = 0L
         }
         visionStuckHealArmed = false
+        lastOrientationFlipMs = 0L
+        contentResizeSyncedForFlip = false
+        try { com.assistant.vision.CaptureLetterboxGuard.reset() } catch (_: Throwable) {}
         captureState = finalState
         // f5: capture teardown must not leave the mod menu on screen.
         modMenuController?.hideLauncher()
@@ -768,6 +773,24 @@ class OverlayService : Service(), ComponentCallbacks2 {
                 // write shared state or dispatch on a stale frame.
                 if (frameGeneration != visionGeneration.get()) return@launch
                 previousVisionLayout = Triple(width, height, rowStride)
+                val letterboxHealth = try {
+                    com.assistant.vision.CaptureLetterboxGuard.inspect(
+                        visionBuffer, width, height, rowStride, pixelStride
+                    )
+                } catch (_: Throwable) { null }
+                if (letterboxHealth != null && letterboxHealth.shouldHeal) {
+                    RuntimeLogger.log(
+                        "CAPTURE_STUCK_PORTRAIT_DETECTED streak=${letterboxHealth.streak} " +
+                            "layout=${width}x${height} rightLit=${letterboxHealth.rightLit} " +
+                            "leftLit=${letterboxHealth.leftLit} attempt=${letterboxHealth.attempts} " +
+                            "— forcing VirtualDisplay detach + nudge resize + rebind",
+                        "OVERLAY"
+                    )
+                    postCaptureMaintenance("STUCK_PORTRAIT_HEAL") {
+                        abandonWedgedVision()
+                        recreateCaptureSurfaces(forceResize = true)
+                    }
+                }
                 val normalized = com.assistant.FrameNormalizer.normalize(visionBuffer, width, height, rowStride, pixelStride, capturedAtNanos)
                 stage("normalize", t0); t0 = System.nanoTime()
                 com.assistant.CrashForensics.mark(4, 2, captureFrameCount)
@@ -1242,7 +1265,7 @@ class OverlayService : Service(), ComponentCallbacks2 {
                 // next frame can start (previously the flag stayed set and
                 // every later frame was VISION_BUSY_SKIP).
                 abandonWedgedVision()
-                val result = recreateCaptureSurfacesInternal()
+                val result = recreateCaptureSurfacesInternal(forceResize = true)
                 if (result != CaptureResult.SUCCESS) {
                     RuntimeLogger.log("AGENT CAPTURE RESTART FAILED: $result", "AGENT")
                     return "RECREATE_FAILED:$result"
@@ -1589,6 +1612,37 @@ class OverlayService : Service(), ComponentCallbacks2 {
                     }, 2000L)
                 }
             }
+
+            override fun onCapturedContentResize(width: Int, height: Int) {
+                if (width <= 0 || height <= 0) return
+                val scaledW = (width * CAPTURE_SCALE).toInt() and 0xFFFFFFFE.toInt()
+                val scaledH = (height * CAPTURE_SCALE).toInt() and 0xFFFFFFFE.toInt()
+                if (scaledW < 64 || scaledH < 64) return
+                val curW = currentWidth
+                val curH = currentHeight
+                RuntimeLogger.log(
+                    "CAPTURE_CONTENT_RESIZE raw=${width}x${height} scaled=${scaledW}x${scaledH} current=${curW}x${curH}",
+                    "OVERLAY"
+                )
+                val sizeMismatch = scaledW != curW || scaledH != curH
+                val nowMs = System.currentTimeMillis()
+                val landscapePostFlipSync = !sizeMismatch &&
+                    scaledW > scaledH &&
+                    !contentResizeSyncedForFlip &&
+                    (nowMs - lastOrientationFlipMs in 0L..3000L ||
+                        com.assistant.vision.CaptureLetterboxGuard.isCurrentlyStuck())
+                if (sizeMismatch || landscapePostFlipSync) {
+                    if (landscapePostFlipSync) contentResizeSyncedForFlip = true
+                    postCaptureMaintenance("onCapturedContentResize") {
+                        abandonWedgedVision()
+                        recreateCaptureSurfaces(
+                            forceResize = true,
+                            overrideWidth = scaledW,
+                            overrideHeight = scaledH
+                        )
+                    }
+                }
+            }
         }
         projectionCallback = cb
         mediaProjection?.registerCallback(cb, Handler(Looper.getMainLooper()))
@@ -1597,16 +1651,24 @@ class OverlayService : Service(), ComponentCallbacks2 {
         recreateCaptureSurfacesInternal()
     }
 
-    private fun recreateCaptureSurfaces(): CaptureResult {
+    private fun recreateCaptureSurfaces(
+        forceResize: Boolean = false,
+        overrideWidth: Int = 0,
+        overrideHeight: Int = 0
+    ): CaptureResult {
         captureLock.lock()
         try {
-            return recreateCaptureSurfacesInternal()
+            return recreateCaptureSurfacesInternal(forceResize, overrideWidth, overrideHeight)
         } finally {
             captureLock.unlock()
         }
     }
 
-    private fun recreateCaptureSurfacesInternal(): CaptureResult {
+    private fun recreateCaptureSurfacesInternal(
+        forceResize: Boolean = false,
+        overrideWidth: Int = 0,
+        overrideHeight: Int = 0
+    ): CaptureResult {
         if (mediaProjection == null) {
             RuntimeLogger.log("recreateCaptureSurfaces: mediaProjection is null", "OVERLAY")
             return CaptureResult.INVALID_SESSION
@@ -1623,8 +1685,12 @@ class OverlayService : Service(), ComponentCallbacks2 {
         var finalWidth: Int
         var finalHeight: Int
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = windowManager.currentWindowMetrics.bounds
+        if (overrideWidth >= 64 && overrideHeight >= 64) {
+            finalWidth = overrideWidth and 0xFFFFFFFE.toInt()
+            finalHeight = overrideHeight and 0xFFFFFFFE.toInt()
+            metrics.densityDpi = resources.configuration.densityDpi
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.maximumWindowMetrics.bounds
             finalWidth = (bounds.width() * scale).toInt() and 0xFFFFFFFE.toInt()
             finalHeight = (bounds.height() * scale).toInt() and 0xFFFFFFFE.toInt()
             metrics.densityDpi = resources.configuration.densityDpi
@@ -1653,10 +1719,17 @@ class OverlayService : Service(), ComponentCallbacks2 {
         val nowMs = System.currentTimeMillis()
         // Shared cooldown: prevents 2-3x ImageReader recreates within 500ms from
         // uncoordinated callers stalling SurfaceFlinger & eFootball.
-        if (!isInitial && !dimensionsChanged && nowMs - lastRecreateSurfacesMs < RECREATE_COOLDOWN_MS) {
+        if (!isInitial && !dimensionsChanged && !forceResize && nowMs - lastRecreateSurfacesMs < RECREATE_COOLDOWN_MS) {
             return CaptureResult.SUCCESS
         }
         lastRecreateSurfacesMs = nowMs
+
+        val orientationFlipped = !isInitial && currentWidth > 0 && currentHeight > 0 &&
+            ((currentWidth < currentHeight) != (finalWidth < finalHeight))
+        if (orientationFlipped) {
+            lastOrientationFlipMs = nowMs
+            contentResizeSyncedForFlip = false
+        }
 
         com.assistant.vision.OverlaySelfMask.setCaptureScale(finalWidth, finalHeight, if (scale > 0f) (finalWidth / scale).toInt() else finalWidth, if (scale > 0f) (finalHeight / scale).toInt() else finalHeight)
         com.assistant.vision.CameraProfile.setCaptureScale(
@@ -1691,39 +1764,54 @@ class OverlayService : Service(), ComponentCallbacks2 {
             reader.setOnImageAvailableListener(imageAvailableListener, readerHandler)
             imageReader = reader
             virtualDisplay = mediaProjection?.createVirtualDisplay("HybridCoachScreen", finalWidth, finalHeight, metrics.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY, reader.surface, null, null)
+            try { com.assistant.vision.CaptureLetterboxGuard.onSurfaceRecreated(finalWidth, finalHeight, resetAttempts = true) } catch (_: Throwable) {}
         } else {
             val oldReader = imageReader
             val newReader = ImageReader.newInstance(finalWidth, finalHeight, PixelFormat.RGBA_8888, 2)
             newReader.setOnImageAvailableListener(imageAvailableListener, readerHandler)
-            
+
             imageReader = newReader
-            
-            if (dimensionsChanged) {
+
+            val shouldResize = dimensionsChanged || forceResize
+            if (shouldResize) {
+                // Detach old Surface before resize() so Android 14+/HyperOS SurfaceFlinger
+                // tears down any stale portrait/landscape projection transform cleanly.
+                try { virtualDisplay?.setSurface(null) } catch (_: Throwable) {}
+                // Defeat AOSP VirtualDisplayAdapter.resizeLocked() no-op when DisplayManager
+                // already thinks mWidth==finalWidth && mHeight==finalHeight while stuck letterboxed.
+                if (forceResize && !dimensionsChanged) {
+                    val nudgeW = (finalWidth - 2).coerceAtLeast(64)
+                    try { virtualDisplay?.resize(nudgeW, finalHeight, metrics.densityDpi) } catch (_: Throwable) {}
+                }
                 virtualDisplay?.resize(finalWidth, finalHeight, metrics.densityDpi)
             }
             virtualDisplay?.setSurface(newReader.surface)
-            
+
             val closePosted = try { readerHandler.post { try { oldReader?.close() } catch (_: Throwable) {} } } catch (_: Throwable) { false }
             if (!closePosted) { try { oldReader?.close() } catch (_: Throwable) {} }
 
-            if (dimensionsChanged) {
+            if (shouldResize) {
                 try { BallDetector.reset() } catch (_: Throwable) {}
                 try { MotionTracker.reset() } catch (_: Throwable) {}
                 try { resetFrameHistory() } catch (_: Throwable) {}
+                try { com.assistant.vision.PitchColorModel.reset() } catch (_: Throwable) {}
+                try { com.assistant.vision.RadarDetector.reset() } catch (_: Throwable) {}
+                try { com.assistant.vision.MatchScreenClassifier.reset() } catch (_: Throwable) {}
+                try { com.assistant.vision.CaptureLetterboxGuard.onSurfaceRecreated(finalWidth, finalHeight, resetAttempts = dimensionsChanged) } catch (_: Throwable) {}
             }
-            
-            RuntimeLogger.log("recreateCaptureSurfaces: ImageReader replaced via setSurface (resize=$dimensionsChanged).", "OVERLAY")
+
+            RuntimeLogger.log("recreateCaptureSurfaces: ImageReader replaced via setSurface (resize=$shouldResize, forced=$forceResize).", "OVERLAY")
         }
-        
+
         currentWidth = finalWidth
         currentHeight = finalHeight
         currentDpi = metrics.densityDpi
 
         captureState = CaptureState.ACTIVE
-        
+
         val reader = imageReader
         val vd = virtualDisplay
-        
+
         return if (reader != null && vd != null && vd.surface == reader.surface && captureState == CaptureState.ACTIVE) {
             CaptureResult.SUCCESS
         } else {
@@ -1749,7 +1837,7 @@ class OverlayService : Service(), ComponentCallbacks2 {
                             RuntimeLogger.log("KEEPALIVE: Capture stale for >10s. Proactively replacing ImageReader to prevent HyperOS silent kill.", "OVERLAY")
                             try {
                                 abandonWedgedVision()
-                                val result = recreateCaptureSurfaces()
+                                val result = recreateCaptureSurfaces(forceResize = true)
                                 if (result == CaptureResult.SUCCESS) {
                                     lastFrameProcessedMs = System.currentTimeMillis()
                                 } else {
@@ -1763,7 +1851,7 @@ class OverlayService : Service(), ComponentCallbacks2 {
                             val orientW: Int
                             val orientH: Int
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                val orientBounds = windowManager.currentWindowMetrics.bounds
+                                val orientBounds = windowManager.maximumWindowMetrics.bounds
                                 orientW = (orientBounds.width() * CAPTURE_SCALE).toInt() and 0xFFFFFFFE.toInt()
                                 orientH = (orientBounds.height() * CAPTURE_SCALE).toInt() and 0xFFFFFFFE.toInt()
                             } else {
@@ -1776,7 +1864,7 @@ class OverlayService : Service(), ComponentCallbacks2 {
                             if (orientW > 0 && orientH > 0 && (orientW != currentWidth || orientH != currentHeight)) {
                                 RuntimeLogger.log("KEEPALIVE: display size changed " + currentWidth + "x" + currentHeight + " -> " + orientW + "x" + orientH + "; recreating capture surfaces (orientation change)", "OVERLAY")
                                 abandonWedgedVision()
-                                recreateCaptureSurfaces()
+                                recreateCaptureSurfaces(forceResize = true)
                             }
                         } catch (e: Exception) {
                             RuntimeLogger.log("KEEPALIVE orientation check failed: " + e.message, "OVERLAY")
@@ -1801,6 +1889,20 @@ class OverlayService : Service(), ComponentCallbacks2 {
             postCaptureMaintenance("onConfigurationChanged") {
                 recreateCaptureSurfaces()
             }
+            // Post-animation verification: HyperOS rotation transitions can finish after
+            // onConfigurationChanged; re-verify once after 750ms so VirtualDisplay never stays portrait.
+            keepAliveHandler.postDelayed({
+                if (captureState == CaptureState.ACTIVE || captureState == CaptureState.AUTHORIZED) {
+                    postCaptureMaintenance("postRotationVerify") {
+                        if (com.assistant.vision.CaptureLetterboxGuard.isCurrentlyStuck()) {
+                            abandonWedgedVision()
+                            recreateCaptureSurfaces(forceResize = true)
+                        } else {
+                            recreateCaptureSurfaces()
+                        }
+                    }
+                }
+            }, 750L)
         }
     }
 

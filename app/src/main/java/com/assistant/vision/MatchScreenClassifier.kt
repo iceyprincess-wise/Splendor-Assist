@@ -68,6 +68,24 @@ object MatchScreenClassifier {
 
     fun hasVisualClassification(): Boolean = classifiedAnyFrame
 
+    /**
+     * Canonical explicit non-match screen predicate shared by RuntimeDecisionLoop,
+     * OmnipotentGoalkeeperEngine, VisionCore, and GestureExecutionAuthority.
+     * Fails open on UNKNOWN or before first visual classification.
+     */
+    fun isExplicitNonMatch(): Boolean {
+        if (!classifiedAnyFrame) return false
+        return when (latest.state) {
+            ScreenState.SETTINGS_CONFIG,
+            ScreenState.PAUSE_OVERLAY,
+            ScreenState.GAME_PLAN,
+            ScreenState.MENU,
+            ScreenState.REPLAY_CUTSCENE -> true
+            ScreenState.LIVE_MATCH,
+            ScreenState.UNKNOWN -> false
+        }
+    }
+
     fun reset() {
         latest = Classification()
         classifiedAnyFrame = false
@@ -202,6 +220,7 @@ object MatchScreenClassifier {
             }
         }
 
+        val prevState = latest.state
         val classification = Classification(
             state = stableState,
             confidence = conf,
@@ -213,6 +232,18 @@ object MatchScreenClassifier {
             timestampMs = System.currentTimeMillis()
         )
         latest = classification
+        if (stableState != prevState) {
+            try {
+                com.assistant.diagnostic.RuntimeLogger.log(
+                    "SCREEN_STATE $prevState -> $stableState " +
+                        "grass=${"%.2f".format(java.util.Locale.US, pitch.grassFraction)} " +
+                        "pitch=${pitch.isPitchFrame} sb=$scoreboard pills=$topRightPills " +
+                        "radar=${radar.present} btns=$buttonsPresent dark=$darkOverlay " +
+                        "layout=${width}x${height}",
+                    "VISION"
+                )
+            } catch (_: Throwable) { }
+        }
         antiLatency.recordWork(System.nanoTime() - t0)
         return classification
     }

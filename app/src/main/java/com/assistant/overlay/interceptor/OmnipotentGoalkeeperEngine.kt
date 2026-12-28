@@ -63,8 +63,8 @@ object OmnipotentGoalkeeperEngine {
     private enum class DefensiveAction { NONE, RUSH, REFLEX }
 
     private fun isNonLiveMatchScreen(): Boolean {
-        val visualClassified = try { com.assistant.vision.MatchScreenClassifier.hasVisualClassification() } catch (_: Throwable) { false }
-        if (!visualClassified || com.assistant.vision.MatchScreenClassifier.isLiveMatch()) return false
+        val explicitNonMatch = try { com.assistant.vision.MatchScreenClassifier.isExplicitNonMatch() } catch (_: Throwable) { false }
+        if (!explicitNonMatch) return false
         val ms = try { com.assistant.MatchStateEngine.current() } catch (_: Throwable) { com.assistant.MatchState() }
         val ocrLive = ms.known && (ms.phase == com.assistant.runtime.MatchPhase.EARLY ||
             ms.phase == com.assistant.runtime.MatchPhase.MID ||
