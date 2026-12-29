@@ -76,19 +76,27 @@ object OnlineParameterAdaptationEngine {
     ): OnlineParameterAdaptationResult {
         
         // 1. FAST-PATH COORDINATE & CONFIDENCE TRANSLATION
-        val invVariance = fastClamp(1f - temporal.confidenceVariance, 0f, 1f)
-        
-        val baseGain = (
+        val baseGain = if (temporal.sampleCount > 0) {
+            val invVariance = fastClamp(1f - temporal.confidenceVariance, 0f, 1f)
             calibration.calibratedConfidence * W_CALIBRATION +
-            state.confidence * W_STATE_CONF +
-            state.fieldConfidence * W_FIELD_CONF +
-            temporal.exponentialMovingAverage * W_EMA +
-            temporal.rollingMean * W_ROLLING_MEAN +
-            temporal.temporalConfidence * W_TEMPORAL_CONF +
-            invVariance * W_VARIANCE
-        )
+                state.confidence * W_STATE_CONF +
+                state.fieldConfidence * W_FIELD_CONF +
+                temporal.exponentialMovingAverage * W_EMA +
+                temporal.rollingMean * W_ROLLING_MEAN +
+                temporal.temporalConfidence * W_TEMPORAL_CONF +
+                invVariance * W_VARIANCE
+        } else {
+            // Hot capture loop skips TemporalMemoryEngine (sampleCount == 0);
+            // weight strictly live perception + empirical causal calibration signals
+            // instead of multiplying zeroed temporal stubs.
+            val stability = com.assistant.calibration.CausalCalibrationPlane.calibrationStability()
+            calibration.calibratedConfidence * 0.45f +
+                state.confidence * 0.25f +
+                state.fieldConfidence * 0.15f +
+                stability * 0.15f
+        }
 
-        val clampedGain = fastClamp(baseGain, 0f, 1f)
+        val clampedGain = if (baseGain.isFinite()) fastClamp(baseGain, 0f, 1f) else 0f
 
         // 2. No fabricated noise — clamped gain is the real adaptation signal
         val humanizedGain = clampedGain

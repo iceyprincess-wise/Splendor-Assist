@@ -318,7 +318,8 @@ object RuntimeDecisionLoop {
             for (i in actionValues.indices) {
                 val ac = actionValues[i]
                 coolingCache[i] = ActionOutcomeVerifier.cooling(ac)
-                confFactorCache[i] = ActionOutcomeVerifier.confidenceFactor(ac)
+                confFactorCache[i] = (ActionOutcomeVerifier.confidenceFactor(ac) *
+                    com.assistant.calibration.CausalCalibrationPlane.confidenceScale(ac)).coerceIn(0.55f, 1.15f)
             }
 
             val contributions = ArrayList<EngineContribution>()
@@ -332,7 +333,7 @@ object RuntimeDecisionLoop {
             for (c in collected) {
                 val ord = c.actionClass.ordinal
                 if (coolingCache[ord]) continue
-                val scaled = c.copy(confidence = c.confidence * confFactorCache[ord] * EngineCreditStore.credit(c.engine))
+                val scaled = c.copy(confidence = (c.confidence * confFactorCache[ord] * EngineCreditStore.credit(c.engine)).coerceIn(0f, 1f))
                 val reqSlot = requiredControlSlot(scaled)
                 if (reqSlot == 0 || (matchReadyForSlots && ControlMappingTrainer.isSlotTrained(reqSlot))) {
                     contributions.add(if (authorityFactor >= 1f) scaled else scaled.copy(authority = (scaled.authority * authorityFactor).coerceIn(0f, 1f)))
@@ -474,7 +475,7 @@ object RuntimeDecisionLoop {
             ActionOutcomeVerifier.recordDispatch(terminalRequest, frame)
             val accepted = HybridExecutionTerminal.route(terminalRequest)
             // G2 (item 20): timing-feedback submit leg — only when the bus accepts.
-            if (accepted) GestureTimingFeedbackEngine.recordSubmission(terminalRequest.actionId)
+            if (accepted) GestureTimingFeedbackEngine.recordSubmission(terminalRequest.actionId, terminalRequest.actionClass)
             // PULSE-3: submit leg (measurement only).
             if (accepted) try { com.assistant.RuntimePulseEngine.recordSubmit(terminalRequest.actionId.hashCode(), frame.capturedAtNanos, System.nanoTime()) } catch (_: Throwable) { }
             if (!accepted) {
@@ -787,7 +788,8 @@ object RuntimeDecisionLoop {
             endY = leadY.coerceAtLeast(0f),
             duration = run {
                 val raw = (ControlMappingTrainer.personalDuration(best.actionClass, best.durationHintMs) * executionBias(best.actionClass)).toLong()
-                val stretched = raw + congestionStretchMs
+                val calDurationOffsetMs = com.assistant.calibration.CausalCalibrationPlane.durationOffsetMs(best.actionClass)
+                val stretched = raw + congestionStretchMs + calDurationOffsetMs
                 when {
                     best.barge -> stretched.coerceIn(72L, 96L)
                     isDiscrete -> antiLatency.cleanseDuration(raw, isDiscreteTap = true).coerceIn(62L, 78L)

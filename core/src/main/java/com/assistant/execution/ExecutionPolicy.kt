@@ -68,10 +68,25 @@ object UiExecutionGate {
 
 /** Pixel macro-state correlation, never proof of internal game success. */
 class OutcomePolicy {
-    private data class Waiting(val phase: ActionClass, val ownerId: Int?, val hasBall: Boolean, val at: Long)
+    private data class Waiting(
+        val phase: ActionClass,
+        val ownerId: Int?,
+        val hasBall: Boolean,
+        val at: Long,
+        val cursorId: Int? = null,
+        var causalEvidenceSeen: Boolean = false
+    )
     private val pending = linkedMapOf<String, Waiting>()
     private val reliability = mutableMapOf<ActionClass, Float>()
-    @Synchronized fun dispatched(id: String, phase: ActionClass, ownerId: Int?, hasBall: Boolean, now: Long) {
+
+    @Synchronized fun dispatched(
+        id: String,
+        phase: ActionClass,
+        ownerId: Int?,
+        hasBall: Boolean,
+        now: Long,
+        cursorId: Int? = null
+    ) {
         if (phase == ActionClass.MOVE || phase == ActionClass.EVADE || phase == ActionClass.NONE) return
         // B24-05: the cap-64 eviction used to drop the oldest outcome
         // silently (no outcome, no reliability update). Log it so a
@@ -82,8 +97,26 @@ class OutcomePolicy {
             pending.remove(evicted)
             RuntimeLogger.log("OutcomePolicy cap evicted oldest outcome actionId=$evicted phase=$evictedPhase", "OutcomePolicy")
         }
-        pending[id] = Waiting(phase, ownerId, hasBall, now)
+        pending[id] = Waiting(phase, ownerId, hasBall, now, cursorId)
     }
+
+    /**
+     * Marks a pending policy entry as having already demonstrated action-specific
+     * causal visual evidence (e.g., defender closing gap or aligned ball impulse)
+     * so an 800 ms macro age-out does not falsely penalize the class by -0.05.
+     */
+    @Synchronized fun noteCausalEvidence(id: String) {
+        pending[id]?.causalEvidenceSeen = true
+    }
+
+    /**
+     * Drops a pending entry whose observation window was confounded by a
+     * user-held control slot, applying neither reward nor penalty.
+     */
+    @Synchronized fun dropAmbiguous(id: String) {
+        pending.remove(id)
+    }
+
     // No64-D26: KEEPER gets a 150 ms cooling window — emergency saves must
     // be re-offerable inside one play. Queue item 6 extends the 150 ms
     // window to every other action too: at the 20 fps processed rate
@@ -97,7 +130,14 @@ class OutcomePolicy {
     }
     @Synchronized fun confidenceFactor(phase: ActionClass) = reliability[phase] ?: 1f
     @Synchronized fun cancel(id: String) { pending.remove(id) }
-    @Synchronized fun observe(ownerId: Int?, hasBall: Boolean, fresh: Boolean, now: Long, observedAtNanos: Long = now): List<Pair<String, Boolean>> {
+    @Synchronized fun observe(
+        ownerId: Int?,
+        hasBall: Boolean,
+        fresh: Boolean,
+        now: Long,
+        observedAtNanos: Long = now,
+        cursorId: Int? = null
+    ): List<Pair<String, Boolean>> {
         val outcomes = mutableListOf<Pair<String, Boolean>>()
         val iterator = pending.iterator()
         while (iterator.hasNext()) {
@@ -110,8 +150,13 @@ class OutcomePolicy {
             val pixelAge = observedAtNanos - item.at
             val macro = fresh && observedAtNanos > item.at && pixelAge in 30_000_000L..800_000_000L && when(item.phase) {
                 ActionClass.PASS, ActionClass.CROSS -> item.hasBall && hasBall && item.ownerId != null && ownerId != null && ownerId != item.ownerId
-                ActionClass.DEFEND, ActionClass.KEEPER -> !item.hasBall && hasBall
+                ActionClass.THROUGH -> item.hasBall && (
+                    (hasBall && item.ownerId != null && ownerId != null && ownerId != item.ownerId) || !hasBall
+                )
+                ActionClass.DEFEND, ActionClass.KEEPER,
+                ActionClass.TACKLE, ActionClass.PRESSURE_CALL -> !item.hasBall && hasBall
                 ActionClass.SHOT -> item.hasBall && !hasBall
+                ActionClass.SWITCH -> item.cursorId != null && cursorId != null && cursorId != item.cursorId
                 else -> false // Macro correlation never authenticates a goal or internal action success.
             }
             if (!macro && age <= 800_000_000L) continue
@@ -140,7 +185,8 @@ class OutcomePolicy {
                 continue
             }
             val factor = confidenceFactor(item.phase)
-            reliability[item.phase] = (factor + if (macro) 0.02f else -0.05f).coerceIn(0.6f, 1f)
+            val resolvedSuccess = macro || item.causalEvidenceSeen
+            reliability[item.phase] = (factor + if (resolvedSuccess) 0.02f else -0.05f).coerceIn(0.6f, 1f)
             outcomes.add(id to macro); iterator.remove()
         }
         return outcomes

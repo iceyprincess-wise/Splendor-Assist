@@ -1,7 +1,9 @@
 package com.assistant
 
+import com.assistant.calibration.CausalCalibrationPlane
 import com.assistant.diagnostic.AdapterSignalBus
 import com.assistant.diagnostic.RuntimeLogger
+import com.assistant.runtime.ActionClass
 import java.util.Locale
 
 object GestureTimingFeedbackEngine {
@@ -18,17 +20,23 @@ object GestureTimingFeedbackEngine {
     // seq field exists on ExecutionRequest to carry one. Cap mirrors
     // ActionOutcomeVerifier's pending map (64, oldest evicted).
     private const val MAX_PENDING = 64
+    private val ACTION_COUNT = ActionClass.values().size
+
+    private data class PendingSubmit(val submitMs: Long, val actionClass: ActionClass?)
 
     @Volatile var avgDispatchMs = 0f; private set
     @Volatile var expiredCount = 0L; private set
     @Volatile var measuredCount = 0L; private set
     @Volatile var lastDispatchMs = 0L; private set
 
-    // G2: actionId -> submit wall-clock ms. @Synchronized: submitters run on
+    // G2: actionId -> submit wall-clock ms + ActionClass. @Synchronized: submitters run on
     // the decision/OCR/zero-latency threads while the bus thread dispatches
     // and expires; the old single AtomicLong slot was also racy across
     // concurrent submits (a second submit overwrote the first's timestamp).
-    private val pendingSubmitMs = LinkedHashMap<String, Long>()
+    private val pendingSubmitMs = LinkedHashMap<String, PendingSubmit>()
+    private val recentActionDispatchMs = LinkedHashMap<String, Float>()
+    private val classAvgDispatchMs = FloatArray(ACTION_COUNT)
+    private val classMeasuredCount = LongArray(ACTION_COUNT)
 
     /**
      * Called at every app-module submit site, ONLY when the bus accepts the
@@ -43,11 +51,12 @@ object GestureTimingFeedbackEngine {
      * fabricated sample.
      */
     @Synchronized
-    fun recordSubmission(actionId: String) {
+    @JvmOverloads
+    fun recordSubmission(actionId: String, actionClass: ActionClass? = null) {
         if (pendingSubmitMs.size >= MAX_PENDING) {
             pendingSubmitMs.remove(pendingSubmitMs.keys.first())
         }
-        pendingSubmitMs[actionId] = System.currentTimeMillis()
+        pendingSubmitMs[actionId] = PendingSubmit(System.currentTimeMillis(), actionClass)
     }
 
     /**
@@ -59,14 +68,31 @@ object GestureTimingFeedbackEngine {
      * emergency lane / BurstForensics re-assert) returns without measuring.
      */
     @Synchronized
-    fun recordDispatch(actionId: String) {
-        val submitMs = pendingSubmitMs.remove(actionId) ?: return
-        val elapsed = System.currentTimeMillis() - submitMs
+    @JvmOverloads
+    fun recordDispatch(actionId: String, fallbackActionClass: ActionClass? = null) {
+        val pending = pendingSubmitMs.remove(actionId) ?: return
+        val elapsed = System.currentTimeMillis() - pending.submitMs
         val clampedMs = elapsed.coerceIn(0L, 5000L).toFloat()
         avgDispatchMs = if (avgDispatchMs == 0f) clampedMs
                         else avgDispatchMs * (1 - EWMA_ALPHA) + clampedMs * EWMA_ALPHA
         lastDispatchMs = elapsed
         measuredCount++
+
+        val ac = pending.actionClass ?: fallbackActionClass
+        if (ac != null) {
+            val idx = ac.ordinal
+            classAvgDispatchMs[idx] = if (classMeasuredCount[idx] == 0L) {
+                clampedMs
+            } else {
+                classAvgDispatchMs[idx] * (1f - EWMA_ALPHA) + clampedMs * EWMA_ALPHA
+            }
+            classMeasuredCount[idx]++
+            CausalCalibrationPlane.recordDispatchTiming(ac, clampedMs)
+        }
+        if (recentActionDispatchMs.size >= MAX_PENDING) {
+            recentActionDispatchMs.remove(recentActionDispatchMs.keys.first())
+        }
+        recentActionDispatchMs[actionId] = clampedMs
 
         val cls = when {
             avgDispatchMs < 33f  -> "GESTURE_FAST"
@@ -86,6 +112,14 @@ object GestureTimingFeedbackEngine {
         }
     }
 
+    /** Per-class EWMA dispatch latency in ms (0f if unmeasured). */
+    @Synchronized
+    fun avgDispatchMsFor(actionClass: ActionClass): Float = classAvgDispatchMs[actionClass.ordinal]
+
+    /** Consumes the recorded submit->dispatch latency (ms) for [actionId], or -1f if unavailable. */
+    @Synchronized
+    fun takeDispatchLatencyMs(actionId: String): Float = recentActionDispatchMs.remove(actionId) ?: -1f
+
     val antiLatency = com.assistant.latency.EngineAntiLatency(
         engineName = "GestureTimingFeedbackEngine",
         maxFrameAgeMs = 150L,
@@ -97,6 +131,7 @@ object GestureTimingFeedbackEngine {
     @Synchronized
     fun cancelSubmission(actionId: String) {
         pendingSubmitMs.remove(actionId)
+        recentActionDispatchMs.remove(actionId)
     }
 
     @Synchronized
@@ -108,7 +143,7 @@ object GestureTimingFeedbackEngine {
         val it = pendingSubmitMs.entries.iterator()
         while (it.hasNext()) {
             val entry = it.next()
-            val lateMs = now - entry.value
+            val lateMs = now - entry.value.submitMs
             if (lateMs > TIMEOUT_MS) {
                 it.remove()
                 expiredCount++
@@ -132,7 +167,11 @@ object GestureTimingFeedbackEngine {
     @Synchronized
     fun reset() {
         avgDispatchMs = 0f; expiredCount = 0L; measuredCount = 0L
-        lastDispatchMs = 0L; lastExpiryLogMs = 0L; pendingSubmitMs.clear()
+        lastDispatchMs = 0L; lastExpiryLogMs = 0L
+        pendingSubmitMs.clear()
+        recentActionDispatchMs.clear()
+        classAvgDispatchMs.fill(0f)
+        classMeasuredCount.fill(0L)
     }
 }
 

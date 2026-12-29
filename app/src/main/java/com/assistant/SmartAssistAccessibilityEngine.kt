@@ -488,7 +488,7 @@ class SmartAssistAccessibilityEngine : AccessibilityService() {
             val request = CentralExecutionBus.consume()
             if (request != null) {
                 SmartAssistMetrics.recordBusConsumed(request)
-                GestureTimingFeedbackEngine.recordDispatch(request.actionId)
+                GestureTimingFeedbackEngine.recordDispatch(request.actionId, request.actionClass)
 
                 val accepted = executeDirectRequest(request)
                 if (accepted) {

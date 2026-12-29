@@ -1130,7 +1130,7 @@ class ActiveGestureController(
             )
         val accepted =
             HybridExecutionTerminal.route(request)
-        if (accepted) GestureTimingFeedbackEngine.recordSubmission(request.actionId)
+        if (accepted) GestureTimingFeedbackEngine.recordSubmission(request.actionId, request.actionClass)
         if (accepted) try { com.assistant.RuntimePulseEngine.recordSubmit(request.actionId.hashCode(), 0L, System.nanoTime()) } catch (_: Throwable) { }
 
         RuntimeLogger.log(

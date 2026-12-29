@@ -1,13 +1,15 @@
 package com.assistant
 
+import com.assistant.calibration.CausalAttribution
+import com.assistant.calibration.CausalCalibrationPlane
 import com.assistant.diagnostic.RuntimeLogger
 import com.assistant.execution.ExecutionRequest
 import com.assistant.execution.ExecutionSource
 import com.assistant.runtime.*
 import com.assistant.runtime.ActionClass
 import com.assistant.runtime.RuntimeFrame
+import java.util.Locale
 import kotlin.math.*
-import kotlinx.coroutines.cancel
 
 object ActionOutcomeVerifier {
     val antiLatency = com.assistant.latency.EngineAntiLatency(
@@ -22,8 +24,11 @@ object ActionOutcomeVerifier {
         val frame: RuntimeFrame,
         val actionClass: ActionClass?,
         val confirmAtNanos: Long,
+        val dispatchLatencyMs: Float = -1f,
         var visualMotionSeen: Boolean = false,
         var causalConfirmed: Boolean = false,
+        var causalConfirmAtNanos: Long = 0L,
+        var causalPostFrameId: Long = 0L,
         var causalReason: String = "pending"
     )
     private val pending = linkedMapOf<String, Pending>()
@@ -41,6 +46,7 @@ object ActionOutcomeVerifier {
     private val expiredUnconfirmed = mutableMapOf<String, Long>()
     private var expiredUnconfirmedCount = 0L
     @Volatile private var lastExpiredLogMs = 0L
+    @Volatile private var lastCalibrationLogNanos = 0L
 
     @Synchronized fun recordDispatch(request: ExecutionRequest, frame: RuntimeFrame) {
         if (pending.size >= 64) cancelDispatch(pending.keys.first())
@@ -64,14 +70,15 @@ object ActionOutcomeVerifier {
                 return
             }
         val confirmNow = System.nanoTime()
-        policy.dispatched(actionId, phase, item.frame.ownerId, item.frame.hasBall, confirmNow)
+        val dispatchMs = try { GestureTimingFeedbackEngine.takeDispatchLatencyMs(actionId) } catch (_: Throwable) { -1f }
+        policy.dispatched(actionId, phase, item.frame.ownerId, item.frame.hasBall, confirmNow, item.frame.cursorId)
         if (item.request.engine.isNotBlank()) {
             if (actionEngines.size >= 64) actionEngines.remove(actionEngines.keys.first())
             actionEngines[actionId] = item.request.engine
         }
         if (confirmedPreFrames.size >= 64) confirmedPreFrames.remove(confirmedPreFrames.keys.first())
         // Anchor effect latency strictly to T4 (confirmNow), NOT T3 (Pending.at).
-        confirmedPreFrames[actionId] = ConfirmedPreFrame(item.request, item.frame, phase, confirmNow)
+        confirmedPreFrames[actionId] = ConfirmedPreFrame(item.request, item.frame, phase, confirmNow, dispatchMs)
         val reqTargetId = item.request.targetEntityId
         if (reqTargetId != null) {
             if (confirmedTargets.size >= 64) confirmedTargets.remove(confirmedTargets.keys.first())
@@ -97,6 +104,23 @@ object ActionOutcomeVerifier {
     @Synchronized private fun takeEngine(actionId: String): String? = actionEngines.remove(actionId)
     fun cooling(phase: ActionClass) = policy.cooling(phase, System.nanoTime())
     fun confidenceFactor(phase: ActionClass) = policy.confidenceFactor(phase)
+
+    private fun maybeLogCalibrationSummary(nowNanos: Long) {
+        if (CausalCalibrationPlane.totalAutonomousSamples() <= 0L) return
+        if (nowNanos - lastCalibrationLogNanos < 30_000_000_000L) return
+        lastCalibrationLogNanos = nowNanos
+        try {
+            val diag = CausalCalibrationPlane.diagnostics()
+            RuntimeLogger.log(
+                "CAUSAL_CAL ok=${diag["autonomousConfirmed"]} fail=${diag["autonomousFailed"]} " +
+                    "userAssisted=${diag["userAssisted"]} untrusted=${diag["untrustedDropped"]} " +
+                    "arrOk=${diag["arrivalConfirmed"]} arrMiss=${diag["arrivalFailed"]} " +
+                    "effRate=${String.format(Locale.US, "%.2f", (diag["globalEffectRateEma"] as? Float) ?: 0f)} " +
+                    "calErr=${String.format(Locale.US, "%.2f", (diag["globalCalibrationErrorEma"] as? Float) ?: 0f)}",
+                "FEEDBACK"
+            )
+        } catch (_: Throwable) { }
+    }
 
     @Synchronized fun verify(currentFrame: RuntimeFrame) {
         if (com.assistant.execution.UiExecutionGate.blocked()) {
@@ -129,33 +153,160 @@ object ActionOutcomeVerifier {
             }
         }
 
-        // 2. HONEST CAUSAL EFFECT CHECK:
+        // 2. HONEST CAUSAL EFFECT CHECK + USER-INTENT ATTRIBUTION ISOLATION:
         //    Only counts as causalEffectConfirmed when action-specific directional, entity,
         //    cursor, or possession evidence matches the dispatched gesture. Ambient 2-8px
         //    ball drift is tracked separately as visualMotionObserved and NEVER inflates
         //    confirmed effects or RuntimePulseEngine effect latency!
+        //    When the user holds the matching control slot during the verification window,
+        //    the sample is recorded as USER_ASSISTED (zero autonomous credit/penalty leakage).
         val frameObsNanos = if (currentFrame.capturedAtNanos > 0L) currentFrame.capturedAtNanos else now
-        if (currentFrame.trusted && confirmedPreFrames.isNotEmpty()) {
+        if (confirmedPreFrames.isNotEmpty()) {
             val cIt = confirmedPreFrames.entries.iterator()
             while (cIt.hasNext()) {
                 val (id, pre) = cIt.next()
-                if (now - pre.confirmAtNanos > 900_000_000L) {
-                    // Clean up orphaned MOVE/EVADE entries not tracked by OutcomePolicy.
-                    if (!pre.causalConfirmed && (pre.actionClass == ActionClass.MOVE || pre.actionClass == ActionClass.EVADE)) {
-                        effectFailedCount++
-                        com.assistant.runtime.EngineExecutionTelemetry.recordOutcome(pre.request.engine, false)
-                        val strokePx = hypot((pre.request.endX - pre.request.startX).toDouble(), (pre.request.endY - pre.request.startY).toDouble()).toInt()
-                        RuntimeLogger.log(
-                            "FRAME_EFFECT actionId=$id dispatchAccepted=true visualMotionObserved=${pre.visualMotionSeen} " +
-                                "macroOutcomeObserved=false causalEffectConfirmed=false effectConfirmed=false policyObserved=false " +
-                                "cause=${pre.causalReason} durMs=${pre.request.duration} strokePx=$strokePx " +
-                                "actionClass=${pre.actionClass} engine=${pre.request.engine.ifBlank { "?" }} preFrame=present",
-                            "FEEDBACK"
+                val isMoveOrEvade = pre.actionClass == ActionClass.MOVE || pre.actionClass == ActionClass.EVADE
+
+                // User-intent credit-leakage guard: if the user held the matching control slot
+                // on either pre-frame or post-frame before autonomous confirmation, mark the
+                // sample USER_ASSISTED and drop from OutcomePolicy without reward or penalty.
+                if (!pre.causalConfirmed &&
+                    currentFrame.frameId > pre.frame.frameId &&
+                    CausalCalibrationPlane.isUserHoldingActionSlot(
+                        pre.actionClass, pre.frame.userIntentMask, currentFrame.userIntentMask
+                    )
+                ) {
+                    policy.dropAmbiguous(id)
+                    confirmedTargets.remove(id)
+                    val eng = takeEngine(id) ?: pre.request.engine
+                    pre.actionClass?.let { ac ->
+                        CausalCalibrationPlane.recordOutcome(
+                            actionId = id,
+                            actionClass = ac,
+                            engine = eng,
+                            preFrameId = pre.frame.frameId,
+                            postFrameId = currentFrame.frameId,
+                            perceptionConfidence = pre.frame.confidence,
+                            dispatchLatencyMs = pre.dispatchLatencyMs,
+                            timeToEffectMs = -1f,
+                            attribution = CausalAttribution.USER_ASSISTED,
+                            causeReason = "user-slot-held"
                         )
                     }
                     cIt.remove()
                     continue
                 }
+
+                if (now - pre.confirmAtNanos > 900_000_000L) {
+                    val eng = takeEngine(id) ?: pre.request.engine
+                    confirmedTargets.remove(id)
+                    if (!currentFrame.trusted) {
+                        if (pre.causalConfirmed) {
+                            // Causal evidence was already established on an earlier trusted frame,
+                            // while OutcomePolicy dropped the entry on an untrusted deadline frame.
+                            val effMs = ((pre.causalConfirmAtNanos - pre.confirmAtNanos).coerceAtLeast(0L) / 1_000_000L).toFloat()
+                            EngineCreditStore.recordOutcome(eng, true)
+                            pre.actionClass?.let { ac ->
+                                CausalCalibrationPlane.recordOutcome(
+                                    actionId = id,
+                                    actionClass = ac,
+                                    engine = eng,
+                                    preFrameId = pre.frame.frameId,
+                                    postFrameId = pre.causalPostFrameId,
+                                    perceptionConfidence = pre.frame.confidence,
+                                    dispatchLatencyMs = pre.dispatchLatencyMs,
+                                    timeToEffectMs = effMs,
+                                    attribution = CausalAttribution.AUTONOMOUS_CONFIRMED,
+                                    causeReason = pre.causalReason
+                                )
+                            }
+                        } else {
+                            pre.actionClass?.let { ac ->
+                                CausalCalibrationPlane.recordOutcome(
+                                    actionId = id,
+                                    actionClass = ac,
+                                    engine = eng,
+                                    preFrameId = pre.frame.frameId,
+                                    postFrameId = currentFrame.frameId,
+                                    perceptionConfidence = pre.frame.confidence,
+                                    dispatchLatencyMs = pre.dispatchLatencyMs,
+                                    timeToEffectMs = -1f,
+                                    attribution = CausalAttribution.UNTRUSTED_DROPPED,
+                                    causeReason = "untrusted-age-out"
+                                )
+                            }
+                        }
+                        cIt.remove()
+                        continue
+                    }
+
+                    // Clean up orphaned MOVE/EVADE entries not tracked by OutcomePolicy.
+                    if (!pre.causalConfirmed && isMoveOrEvade) {
+                        effectFailedCount++
+                        com.assistant.runtime.EngineExecutionTelemetry.recordOutcome(eng, false)
+                        EngineCreditStore.recordOutcome(eng, false)
+                        pre.actionClass?.let { ac ->
+                            CausalCalibrationPlane.recordOutcome(
+                                actionId = id,
+                                actionClass = ac,
+                                engine = eng,
+                                preFrameId = pre.frame.frameId,
+                                postFrameId = currentFrame.frameId,
+                                perceptionConfidence = pre.frame.confidence,
+                                dispatchLatencyMs = pre.dispatchLatencyMs,
+                                timeToEffectMs = -1f,
+                                attribution = CausalAttribution.AUTONOMOUS_FAILED,
+                                causeReason = pre.causalReason
+                            )
+                        }
+                        val strokePx = hypot((pre.request.endX - pre.request.startX).toDouble(), (pre.request.endY - pre.request.startY).toDouble()).toInt()
+                        RuntimeLogger.log(
+                            "FRAME_EFFECT actionId=$id dispatchAccepted=true visualMotionObserved=${pre.visualMotionSeen} " +
+                                "macroOutcomeObserved=false causalEffectConfirmed=false effectConfirmed=false policyObserved=false " +
+                                "cause=${pre.causalReason} durMs=${pre.request.duration} strokePx=$strokePx " +
+                                "actionClass=${pre.actionClass} engine=${eng.ifBlank { "?" }} preFrame=present",
+                            "FEEDBACK"
+                        )
+                    } else if (!isMoveOrEvade) {
+                        // Policy-tracked entry orphaned after OutcomePolicy dropped it on an untrusted deadline.
+                        if (pre.causalConfirmed) {
+                            val effMs = ((pre.causalConfirmAtNanos - pre.confirmAtNanos).coerceAtLeast(0L) / 1_000_000L).toFloat()
+                            EngineCreditStore.recordOutcome(eng, true)
+                            pre.actionClass?.let { ac ->
+                                CausalCalibrationPlane.recordOutcome(
+                                    actionId = id,
+                                    actionClass = ac,
+                                    engine = eng,
+                                    preFrameId = pre.frame.frameId,
+                                    postFrameId = pre.causalPostFrameId,
+                                    perceptionConfidence = pre.frame.confidence,
+                                    dispatchLatencyMs = pre.dispatchLatencyMs,
+                                    timeToEffectMs = effMs,
+                                    attribution = CausalAttribution.AUTONOMOUS_CONFIRMED,
+                                    causeReason = pre.causalReason
+                                )
+                            }
+                        } else {
+                            pre.actionClass?.let { ac ->
+                                CausalCalibrationPlane.recordOutcome(
+                                    actionId = id,
+                                    actionClass = ac,
+                                    engine = eng,
+                                    preFrameId = pre.frame.frameId,
+                                    postFrameId = currentFrame.frameId,
+                                    perceptionConfidence = pre.frame.confidence,
+                                    dispatchLatencyMs = pre.dispatchLatencyMs,
+                                    timeToEffectMs = -1f,
+                                    attribution = CausalAttribution.UNTRUSTED_DROPPED,
+                                    causeReason = "policy-dropped-untrusted"
+                                )
+                            }
+                        }
+                    }
+                    cIt.remove()
+                    continue
+                }
+                if (!currentFrame.trusted) continue
                 if (pre.causalConfirmed) continue
                 if (currentFrame.frameId <= pre.frame.frameId) continue
                 val obsNanos = if (frameObsNanos > pre.confirmAtNanos) frameObsNanos else now
@@ -169,6 +320,9 @@ object ActionOutcomeVerifier {
                 pre.causalReason = evidence.reason
                 if (evidence.causalEffectConfirmed) {
                     pre.causalConfirmed = true
+                    pre.causalConfirmAtNanos = obsNanos
+                    pre.causalPostFrameId = currentFrame.frameId
+                    policy.noteCausalEvidence(id)
                     effectConfirmedCount++
                     com.assistant.runtime.EngineExecutionTelemetry.recordOutcome(pre.request.engine, true)
                     try {
@@ -177,13 +331,29 @@ object ActionOutcomeVerifier {
                         )
                     } catch (_: Throwable) { }
                     GestureExecutionAuthority.recordEffectObserved(id, true)
-                    if (pre.actionClass == ActionClass.MOVE || pre.actionClass == ActionClass.EVADE) {
+                    if (isMoveOrEvade) {
+                        val eng = takeEngine(id) ?: pre.request.engine
+                        EngineCreditStore.recordOutcome(eng, true)
+                        pre.actionClass?.let { ac ->
+                            CausalCalibrationPlane.recordOutcome(
+                                actionId = id,
+                                actionClass = ac,
+                                engine = eng,
+                                preFrameId = pre.frame.frameId,
+                                postFrameId = currentFrame.frameId,
+                                perceptionConfidence = pre.frame.confidence,
+                                dispatchLatencyMs = pre.dispatchLatencyMs,
+                                timeToEffectMs = ageSinceConfirmMs.toFloat(),
+                                attribution = CausalAttribution.AUTONOMOUS_CONFIRMED,
+                                causeReason = pre.causalReason
+                            )
+                        }
                         val strokePx = hypot((pre.request.endX - pre.request.startX).toDouble(), (pre.request.endY - pre.request.startY).toDouble()).toInt()
                         RuntimeLogger.log(
                             "FRAME_EFFECT actionId=$id dispatchAccepted=true visualMotionObserved=${pre.visualMotionSeen} " +
                                 "macroOutcomeObserved=true causalEffectConfirmed=true effectConfirmed=true policyObserved=true " +
                                 "cause=${pre.causalReason} durMs=${pre.request.duration} strokePx=$strokePx " +
-                                "actionClass=${pre.actionClass} engine=${pre.request.engine.ifBlank { "?" }} preFrame=present",
+                                "actionClass=${pre.actionClass} engine=${eng.ifBlank { "?" }} preFrame=present",
                             "FEEDBACK"
                         )
                         cIt.remove()
@@ -192,8 +362,8 @@ object ActionOutcomeVerifier {
             }
         }
 
-        // 3. Macro game-outcome verification (possession transfer, shot release, credit updates).
-        for ((id, observed) in policy.observe(currentFrame.ownerId, currentFrame.hasBall, currentFrame.trusted, now, currentFrame.capturedAtNanos)) {
+        // 3. Macro game-outcome verification (possession transfer, shot release, cursor switch, credit + calibration updates).
+        for ((id, observed) in policy.observe(currentFrame.ownerId, currentFrame.hasBall, currentFrame.trusted, now, currentFrame.capturedAtNanos, currentFrame.cursorId)) {
             if (observed) macroObserved++ else heuristicFailure++
             val pre = confirmedPreFrames.remove(id)
             val finalEval = if (pre != null) {
@@ -219,13 +389,13 @@ object ActionOutcomeVerifier {
                 finalEval != null -> finalEval.reason
                 else -> "no-preframe"
             }
+            val obsNanos = if (pre != null && frameObsNanos > pre.confirmAtNanos) frameObsNanos else now
             if (pre != null) {
                 val macroMs = ((now - pre.confirmAtNanos) / 1_000_000L).toFloat()
                 if (macroMs > 0f && observed) com.assistant.latency.AntiLatencyHub.recordMacroOutcome(macroMs, now)
                 if (!pre.causalConfirmed) {
                     if (causal) {
                         effectConfirmedCount++
-                        val obsNanos = if (frameObsNanos > pre.confirmAtNanos) frameObsNanos else now
                         if ((obsNanos - pre.confirmAtNanos) < 550_000_000L) {
                             try {
                                 com.assistant.RuntimePulseEngine.recordEffectConfirmed(
@@ -240,6 +410,7 @@ object ActionOutcomeVerifier {
             }
             GestureExecutionAuthority.recordEffectObserved(id, causal)
             val targetRec = confirmedTargets.remove(id)
+            var arrivalOutcome: Boolean? = null
             if (targetRec != null && (targetRec.actionClass == ActionClass.PASS ||
                     targetRec.actionClass == ActionClass.CROSS ||
                     targetRec.actionClass == ActionClass.THROUGH)) {
@@ -259,17 +430,20 @@ object ActionOutcomeVerifier {
                     ).toFloat()
                     if (d <= 70f) {
                         passArrivedCount++
+                        arrivalOutcome = true
                         RuntimeLogger.log("PASS_ARRIVED actionId=$id targetId=${targetRec.targetEntityId} dist=$d", "FEEDBACK")
                     } else {
                         passNotArrivedCount++
+                        arrivalOutcome = false
                         RuntimeLogger.log("PASS_NOT_ARRIVED actionId=$id targetId=${targetRec.targetEntityId} dist=$d", "FEEDBACK")
                     }
                 } else {
                     passNotArrivedCount++
+                    arrivalOutcome = false
                     RuntimeLogger.log("PASS_NOT_ARRIVED actionId=$id targetId=${targetRec.targetEntityId} targetMissing", "FEEDBACK")
                 }
             }
-            if (targetRec != null && targetRec.actionClass == ActionClass.DEFEND) {
+            if (targetRec != null && (targetRec.actionClass == ActionClass.DEFEND || targetRec.actionClass == ActionClass.TACKLE)) {
                 val ballWonBack = (pre?.frame?.hasBall == false) && currentFrame.hasBall
                 val defenderEntity = currentFrame.entities.firstOrNull { it.id == targetRec.targetEntityId }
                 val arrived = if (ballWonBack) {
@@ -283,18 +457,49 @@ object ActionOutcomeVerifier {
                 } else false
                 if (arrived) {
                     defendArrivedCount++
+                    arrivalOutcome = true
                     RuntimeLogger.log("DEFEND_ARRIVED actionId=$id targetId=${targetRec.targetEntityId} ballWonBack=$ballWonBack", "FEEDBACK")
                 } else {
                     defendNotArrivedCount++
+                    arrivalOutcome = false
                     RuntimeLogger.log("DEFEND_NOT_ARRIVED actionId=$id targetId=${targetRec.targetEntityId} targetMissing=${defenderEntity == null}", "FEEDBACK")
                 }
             }
             val engineName = takeEngine(id)
-            engineName?.let { engine ->
-                EngineCreditStore.recordOutcome(engine, observed)
+            val resolvedEngine = engineName ?: pre?.request?.engine.orEmpty()
+            if (resolvedEngine.isNotBlank()) {
+                // Feed EngineCreditStore with the verified causal verdict (not macro-only observed)
+                // so causally confirmed DEFEND/PASS/THROUGH/TACKLE/SWITCH actions are credited honestly.
+                EngineCreditStore.recordOutcome(resolvedEngine, causal)
                 if (pre == null || !pre.causalConfirmed) {
-                    com.assistant.runtime.EngineExecutionTelemetry.recordOutcome(engine, causal)
+                    com.assistant.runtime.EngineExecutionTelemetry.recordOutcome(resolvedEngine, causal)
                 }
+            }
+            val ac = pre?.actionClass ?: targetRec?.actionClass
+            if (ac != null) {
+                val effMs = if (causal && pre != null) {
+                    val anchorNanos = if (pre.causalConfirmed && pre.causalConfirmAtNanos > pre.confirmAtNanos) {
+                        pre.causalConfirmAtNanos
+                    } else {
+                        obsNanos
+                    }
+                    ((anchorNanos - pre.confirmAtNanos).coerceAtLeast(0L) / 1_000_000L).toFloat()
+                } else {
+                    -1f
+                }
+                CausalCalibrationPlane.recordOutcome(
+                    actionId = id,
+                    actionClass = ac,
+                    engine = resolvedEngine,
+                    preFrameId = pre?.frame?.frameId ?: -1L,
+                    postFrameId = currentFrame.frameId,
+                    perceptionConfidence = pre?.frame?.confidence ?: currentFrame.confidence,
+                    dispatchLatencyMs = pre?.dispatchLatencyMs ?: -1f,
+                    timeToEffectMs = effMs,
+                    attribution = if (causal) CausalAttribution.AUTONOMOUS_CONFIRMED else CausalAttribution.AUTONOMOUS_FAILED,
+                    causeReason = causeLabel,
+                    arrivalConfirmed = arrivalOutcome
+                )
             }
             val strokePx = if (pre != null) {
                 hypot((pre.request.endX - pre.request.startX).toDouble(), (pre.request.endY - pre.request.startY).toDouble()).toInt()
@@ -304,15 +509,17 @@ object ActionOutcomeVerifier {
                     "macroOutcomeObserved=$observed causalEffectConfirmed=$causal " +
                     "effectConfirmed=$causal policyObserved=$observed cause=$causeLabel " +
                     "durMs=${pre?.request?.duration ?: -1L} strokePx=$strokePx " +
-                    "actionClass=${pre?.actionClass ?: "NONE"} engine=${engineName ?: pre?.request?.engine?.ifBlank { "?" } ?: "?"} " +
+                    "actionClass=${pre?.actionClass ?: "NONE"} engine=${resolvedEngine.ifBlank { "?" }} " +
                     "preFrame=${if (pre != null) "present" else "missing"}",
                 "FEEDBACK"
             )
             RuntimeLogger.log("${if (observed) "Macro_State_Correlation" else "Heuristic_Gesture_Failure"} actionId=$id", "FEEDBACK")
         }
+
+        maybeLogCalibrationSummary(now)
     }
 
-    @Synchronized fun reset() { pending.clear(); confirmedPreFrames.clear(); confirmedTargets.clear(); actionEngines.clear(); policy.reset(); dispatched = 0; macroObserved = 0; heuristicFailure = 0; visualMotionCount = 0; effectConfirmedCount = 0; effectFailedCount = 0; passArrivedCount = 0; passNotArrivedCount = 0; defendArrivedCount = 0; defendNotArrivedCount = 0; expiredUnconfirmed.clear(); expiredUnconfirmedCount = 0 }
+    @Synchronized fun reset() { pending.clear(); confirmedPreFrames.clear(); confirmedTargets.clear(); actionEngines.clear(); policy.reset(); dispatched = 0; macroObserved = 0; heuristicFailure = 0; visualMotionCount = 0; effectConfirmedCount = 0; effectFailedCount = 0; passArrivedCount = 0; passNotArrivedCount = 0; defendArrivedCount = 0; defendNotArrivedCount = 0; expiredUnconfirmed.clear(); expiredUnconfirmedCount = 0; lastCalibrationLogNanos = 0L }
     @Synchronized fun diagnostics(): Map<String, Any> = mapOf("dispatched" to dispatched,
         "macroObserved" to macroObserved, "heuristicFailure" to heuristicFailure,
         "visualMotionObserved" to visualMotionCount,
@@ -324,5 +531,6 @@ object ActionOutcomeVerifier {
         "trainingDone" to ControlMappingTrainer.isTrainingDone(),
         "expiredUnconfirmed" to expiredUnconfirmedCount,
         "expiredByClass" to expiredUnconfirmed.toMap(),
+        "causalCalibration" to CausalCalibrationPlane.diagnostics(),
         "pending" to pending.size, "evidenceKind" to "separated-dispatch-motion-macro-causal")
 }

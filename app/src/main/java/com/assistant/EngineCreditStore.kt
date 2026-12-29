@@ -118,4 +118,10 @@ object EngineCreditStore {
             mapOf("effective" to credit(engine), "stored" to (credit[engine] ?: 1f))
         }
     }
+
+    /** Clears in-memory credit state (used by unit tests and explicit calibration resets). */
+    @Synchronized fun reset() {
+        credit.clear()
+        lastUpdatedMs.clear()
+    }
 }

@@ -570,7 +570,9 @@ recordReader("sceneTracker", tSceneTracker)
   val preferredPassingLaneLearningResult = prevWorld.preferredPassingLaneLearningResult
   val shootingHabitLearningResult = prevWorld.shootingHabitLearningResult
   val formationAdaptationResult = prevWorld.formationAdaptationResult
-  val runtimeConfidenceCalibrationResult = prevWorld.runtimeConfidenceCalibrationResult
+  val runtimeConfidenceCalibrationResult = RuntimeConfidenceCalibrationResult(
+      calibratedConfidence = com.assistant.calibration.CausalCalibrationPlane.calibratedConfidence(state.confidence)
+  )
 
       // Embedded per-engine congestion feed (no separate performance engine):
       // prefer explicit networkRttMs when measured, else live RuntimePulseEngine

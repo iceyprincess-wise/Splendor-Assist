@@ -346,7 +346,7 @@ object ButtonHubCoordinator {
 
         if (routed) {
             hubDispatched.incrementAndGet()
-            GestureTimingFeedbackEngine.recordSubmission(request.actionId)
+            GestureTimingFeedbackEngine.recordSubmission(request.actionId, request.actionClass)
             try {
                 RuntimePulseEngine.recordSubmit(
                     request.actionId.hashCode(),
